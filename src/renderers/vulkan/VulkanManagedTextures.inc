@@ -449,6 +449,9 @@ void initializeManagedTextureCommands(){
         const auto token=weak.lock();
         if(!token||!token->owner)throw JSTypeError("Native Vulkan framebuffer owner has been retired");
         return token->owner->readManagedFramebuffer(command);
+    },[weak](const VulkanTextureCommands::CopyTexSubImage& command){
+        const auto token=weak.lock();if(!token||!token->owner)throw JSTypeError("Native Vulkan framebuffer owner has been retired");
+        return token->owner->copyManagedFramebufferToTexture(command);
     });
 }
 TextureRef managedSampledTexture(std::uint32_t unit,std::uint32_t target){

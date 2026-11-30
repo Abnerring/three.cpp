@@ -1,3 +1,9 @@
+# 2026-12-01 传统 Vulkan 纹理复制和整数同步读回
+
+固定上游 `11738a9d55e502fb484cefffcea3a66dc44e9fe9`。传统 renderer 采用上游的 `copyFramebufferToTexture`、`copyTextureToTexture`、`initTexture` 和 `initRenderTarget` 逻辑。Vulkan 支持读取所选帧缓冲颜色附件、复制单采样同格式深度和模板，以及将整数颜色附件读入原生类型或对应的 32 位 RGBA 整数数组。
+
+已知差异包括 3D 纹理非零 mip 复制、跨分量复制的格式校验、越界读回时保留目标值，以及像素打包行长与偏移检查。 下一步接通 `readRenderTargetPixelsAsync` 的像素打包缓冲与 fence，修复这些差异，再验证后处理与窗口呈现。现代 Renderer/TSL 的绘制、计算和存储仍待接入 Vulkan。
+
 # 2026-12-01 传统 Vulkan 的多渲染目标与同步读回
 
 固定上游 `11738a9d55e502fb484cefffcea3a66dc44e9fe9`。Vulkan 按 `drawBuffers` 保留片元输出位置，分别管理颜色附件的图像布局和混合。四倍 MSAA 沿用 three.js 的逐附件解析和恢复顺序。颜色 blit 读取 `readBuffer` 选定的附件并写入已启用的颜色附件。`readRenderTargetPixels` 沿用上游检查、附件索引和绑定恢复，`gl.readPixels` 写入 TypedArray 并尊重像素打包布局。

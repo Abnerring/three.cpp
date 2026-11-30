@@ -3407,6 +3407,7 @@ struct VulkanRenderer::Impl {
 #include "renderers/vulkan/VulkanManagedDraw.inc"
 #include "renderers/vulkan/VulkanManagedTextures.inc"
 #include "renderers/vulkan/VulkanManagedFramebuffers.inc"
+#include "renderers/vulkan/VulkanManagedTextureCopies.inc"
 #include "renderers/vulkan/VulkanManagedVertexInput.inc"
 #include "renderers/vulkan/VulkanManagedProgramDraw.inc"
 #include "renderers/vulkan/VulkanManagedContext.inc"

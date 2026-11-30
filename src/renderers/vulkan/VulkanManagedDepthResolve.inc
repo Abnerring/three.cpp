@@ -155,3 +155,70 @@ void recordManagedDepthResolve(VkCommandBuffer commands, const ManagedDepthResol
     api.vkCmdBeginRenderPass(commands, &begin, VK_SUBPASS_CONTENTS_INLINE);
     api.vkCmdEndRenderPass(commands);
 }
+
+void recordManagedDepthCopy(VkCommandBuffer commands, const GpuTarget& source, const GpuTarget& destination,
+    VkImageAspectFlags aspects, const std::array<int, 4>& sourceRect, const std::array<int, 4>& destinationRect,
+    bool directCopy) {
+    constexpr auto sourceLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    constexpr auto destinationLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    constexpr auto transferStage = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    constexpr auto shaderStages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    constexpr auto attachmentStages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    constexpr auto attachmentAccess = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    const auto barrier = [&](const GpuTarget& target, VkImageLayout from, VkImageLayout to,
+        VkAccessFlags fromAccess, VkAccessFlags toAccess, VkPipelineStageFlags fromStage, VkPipelineStageFlags toStage) {
+        managedFramebufferBarrier(target.depth.image, target.managedDepthAspects, from, to, fromAccess, toAccess,
+            fromStage, toStage, target.managedDepthMip, target.managedDepthLayer, commands);
+    };
+    const auto idleLayout = [](const GpuTarget& target) {
+        return target.managedDepthTexture ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    };
+    const auto idleStage = [&](const GpuTarget& target) {
+        return target.managedDepthTexture ? shaderStages : attachmentStages;
+    };
+    const auto idleAccess = [&](const GpuTarget& target) {
+        return target.managedDepthTexture ? VkAccessFlags(VK_ACCESS_SHADER_READ_BIT) : attachmentAccess;
+    };
+    const auto prepare = [&](const GpuTarget& target, VkImageLayout layout, VkAccessFlags access) {
+        if (target.managedDepthRenderbuffer && !target.managedDepthRenderbuffer->initialized) {
+            barrier(target, VK_IMAGE_LAYOUT_UNDEFINED, destinationLayout, 0, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, transferStage);
+            const VkClearDepthStencilValue clear{reversedDepth ? 0.f : 1.f, 0};
+            const VkImageSubresourceRange range{target.managedDepthAspects, 0, 1, 0, 1};
+            api.vkCmdClearDepthStencilImage(commands, target.depth.image, destinationLayout, &clear, 1, &range);
+            barrier(target, destinationLayout, layout, VK_ACCESS_TRANSFER_WRITE_BIT, access, transferStage, transferStage);
+        } else {
+            barrier(target, idleLayout(target), layout, idleAccess(target), access, idleStage(target), transferStage);
+        }
+    };
+    prepare(source, sourceLayout, VK_ACCESS_TRANSFER_READ_BIT);
+    prepare(destination, destinationLayout, VK_ACCESS_TRANSFER_WRITE_BIT);
+    for (const auto aspect : {VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_STENCIL_BIT}) {
+        if (!(aspects & aspect)) continue;
+        const VkImageSubresourceLayers src{aspect, source.managedDepthMip, source.managedDepthLayer, 1};
+        const VkImageSubresourceLayers dst{aspect, destination.managedDepthMip, destination.managedDepthLayer, 1};
+        if (directCopy) {
+            VkImageCopy copy{};
+            copy.srcSubresource = src;
+            copy.dstSubresource = dst;
+            copy.srcOffset = {std::min(sourceRect[0], sourceRect[2]), std::min(sourceRect[1], sourceRect[3]), 0};
+            copy.dstOffset = {std::min(destinationRect[0], destinationRect[2]), std::min(destinationRect[1], destinationRect[3]), 0};
+            copy.extent = {std::uint32_t(std::abs(sourceRect[2] - sourceRect[0])),
+                std::uint32_t(std::abs(sourceRect[3] - sourceRect[1])), 1};
+            api.vkCmdCopyImage(commands, source.depth.image, sourceLayout, destination.depth.image, destinationLayout, 1, &copy);
+        } else {
+            VkImageBlit blit{};
+            blit.srcSubresource = src;
+            blit.dstSubresource = dst;
+            blit.srcOffsets[0] = {sourceRect[0], sourceRect[1], 0};
+            blit.srcOffsets[1] = {sourceRect[2], sourceRect[3], 1};
+            blit.dstOffsets[0] = {destinationRect[0], destinationRect[1], 0};
+            blit.dstOffsets[1] = {destinationRect[2], destinationRect[3], 1};
+            api.vkCmdBlitImage(commands, source.depth.image, sourceLayout, destination.depth.image, destinationLayout, 1, &blit, VK_FILTER_NEAREST);
+        }
+    }
+    barrier(source, sourceLayout, idleLayout(source), VK_ACCESS_TRANSFER_READ_BIT,
+        idleAccess(source), transferStage, idleStage(source));
+    barrier(destination, destinationLayout, idleLayout(destination), VK_ACCESS_TRANSFER_WRITE_BIT,
+        idleAccess(destination), transferStage, idleStage(destination));
+}

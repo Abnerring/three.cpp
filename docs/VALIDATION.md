@@ -1,3 +1,10 @@
+# 2026-12-01 传统 Vulkan 纹理复制和整数同步读回
+
+- Windows 构建及 14 项定向 CTest 通过，其中 11 项使用 GPU。另单独通过渲染目标回归的 285 条断言和 82 次渲染。
+- 新 GPU 像素测试覆盖默认或独立读取帧缓冲、渲染纹理子区、未上传的 DataTexture、D16 深度子区、整数原生读回和 RGBA 整数扩展。跨格式、压缩纹理和多维纹理复制仍需专门验收。已知差异包括 3D 纹理非零 mip 复制、跨分量复制的格式校验、越界读回时保留目标值，以及像素打包行长与偏移检查。GPU 测试未启用 Vulkan 验证层。
+- 固定版 WebGLRendererScene 的 76 项差分回归通过。重新生成的 C++ 文件逐字节一致。移植审计维持 1,251 项和 0 项 AST 解析错误。
+- 构建及回归日志保存在 D:/Temp/surui/threecpp-texture-copy-build-final.log、threecpp-texture-copy-regression.log 和 threecpp-texture-copy-target-regression.log。
+
 # 2026-12-01 传统 Vulkan 的多渲染目标与同步读回
 
 - Windows 构建及 14 项 CTest 通过，其中 10 项使用 GPU。新增 MRT 测试验证双颜色输出、禁用输出槽、颜色 blit 至多个附件、四倍 MSAA 逐附件解析、采样和按索引读回。命令层通过 30 项用例和 468 条断言。GPU 测试未启用 Vulkan 验证层。

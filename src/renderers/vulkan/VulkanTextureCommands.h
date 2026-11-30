@@ -80,6 +80,13 @@ class VulkanTextureCommands {
         std::vector<std::byte> pixels;
     };
     using ReadFramebuffer=std::function<std::uint32_t(ReadPixels&)>;
+    struct CopyTexSubImage {
+        std::uint32_t target=0,readBuffer=0;
+        int level=0,xOffset=0,yOffset=0,zOffset=0,x=0,y=0,width=0,height=0;
+        std::shared_ptr<FramebufferStorage> read;
+        std::shared_ptr<Storage> destination;
+    };
+    using CopyFramebufferToTexture=std::function<std::uint32_t(const CopyTexSubImage&)>;
     // Return the supported multisample counts for this GL renderbuffer format.
     using RenderbufferSamples=std::function<std::vector<int>(std::uint32_t internalFormat)>;
     explicit VulkanTextureCommands(Factory factory,FramebufferFactory framebuffers={});
@@ -87,7 +94,7 @@ class VulkanTextureCommands {
     VulkanTextureCommands(Factory factory,FramebufferFactory framebuffers,RenderbufferFactory renderbuffers,Limits limits);
     VulkanTextureCommands(Factory factory,FramebufferFactory framebuffers,RenderbufferFactory renderbuffers,Limits limits,
                           BlitFramebuffer blitFramebuffer,RenderbufferSamples renderbufferSamples={},
-                          ReadFramebuffer readFramebuffer={});
+                          ReadFramebuffer readFramebuffer={},CopyFramebufferToTexture copyFramebufferToTexture={});
     JSValue object() const;
     // Sampling snapshots resolve the actual handle selected by native bindTexture,
     // independently of texture UUID/id, source objects, or uploaded pixel copies.

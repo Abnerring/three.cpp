@@ -215,11 +215,12 @@ function stmt(n,kind='method') {
     }
 }
 
-const publicMethods=new Set([...publicNames,'compile','readRenderTargetPixels']);
+const textureMethods=['copyFramebufferToTexture','copyTextureToTexture','initRenderTarget','initTexture'];
+const publicMethods=new Set([...publicNames,'compile','readRenderTargetPixels',...textureMethods]);
 const generated=[...publicNames.map(publicNode),...nodes.map(node=>[node.id.name,node]),
     ['prepareMaterial',prepareMaterial],publicNode('compile'),
     ['getReadableState',body.find(n=>n.type==='FunctionDeclaration'&&n.id.name==='getReadableState')],
-    publicNode('readRenderTargetPixels')].map(([name,node])=>[name,makeFunction(node)]);
+    publicNode('readRenderTargetPixels'),...textureMethods.map(publicNode)].map(([name,node])=>[name,makeFunction(node)]);
 const includes=['renderers/WebGLRendererScene.h','core/JSPromise.h','geometries/GeometryRuntime.h','renderers/WebGLRenderTarget.h','renderers/webgl/WebGLUniforms.h','math/Matrix4.h','math/Vector3.h','math/Vector4.h','math/Frustum.h','math/FrustumArray.h','math/Color.h','math/ColorManagement.h','constants.h','utils.h'];
 const imports=[['Matrix4','nativeMatrix4Constructor()'],['Vector3','nativeVector3Constructor()'],['Vector4','nativeVector4Constructor()'],['Frustum','nativeFrustumConstructor()'],['FrustumArray','nativeFrustumArrayConstructor()'],['Color','nativeColorConstructor()'],['ColorManagement','nativeColorManagement()'],['WebGLRenderTarget','nativeWebGLRenderTargetConstructor()'],['WebGLUniforms','nativeWebGLUniformsConstructor()'],['error','ThreeUtils::nativeErrorFunction()'],['warn','ThreeUtils::nativeWarnFunction()'],...['WebGLCoordinateSystem','DoubleSide','BackSide','FrontSide','HalfFloatType','UnsignedByteType','LinearMipmapLinearFilter','NoToneMapping'].map(x=>[x,x])];
 const required=['_this','objects','renderLists','renderStates','clipping','background','shadowMap','textures','state','xr','bindingStates','extensions','capabilities'];
@@ -230,6 +231,7 @@ const defaults=[
     ['currentRenderList','nullptr'],['currentRenderState','nullptr'],
     ['renderListStack','JSValue::array()',false],['renderStateStack','JSValue::array()',false],
     ['output','nullptr'],['_isContextLost','false'],['_nodesHandler','nullptr'],
+    ['_srcFramebuffer','nullptr'],['_dstFramebuffer','nullptr'],
     ['_scratchFramebuffer','nullptr'],['_currentActiveCubeFace','0'],['_currentActiveMipmapLevel','0'],
     ['_currentRenderTarget','nullptr'],['_currentMaterialId','-1'],['_currentCamera','nullptr'],
     ['_currentViewport','nativeVector4Constructor().construct()',false],

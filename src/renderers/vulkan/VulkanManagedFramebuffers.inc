@@ -15,7 +15,7 @@ struct ManagedRenderbufferFormat {
     VkImageUsageFlags usage()const{
         if(aspect==VK_IMAGE_ASPECT_COLOR_BIT)
             return VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        return VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        return VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     }
 };
 static ManagedRenderbufferFormat managedRenderbufferFormat(std::uint32_t format){
@@ -659,8 +659,9 @@ std::uint32_t blitManagedFramebuffer(const VulkanTextureCommands::Blit& blit){
             return invalidOperation;
     }
     std::shared_ptr<GpuTarget> sourceDepth,destinationDepth;
+    bool resolveDepth=false;
     if(resolveAspects){
-        if(linear||!readFramebuffer||!drawFramebuffer||blit.source!=blit.destination)return invalidOperation;
+        if(linear||!readFramebuffer||!drawFramebuffer)return invalidOperation;
         const auto supportedDepth=[](const ManagedFramebufferStorage& framebuffer){
             const auto* attachment=framebuffer.depth();
             if(!attachment)attachment=framebuffer.stencil();
@@ -669,8 +670,13 @@ std::uint32_t blitManagedFramebuffer(const VulkanTextureCommands::Blit& blit){
         if(!supportedDepth(*readFramebuffer)||!supportedDepth(*drawFramebuffer))return invalidOperation;
         sourceDepth=readFramebuffer->target({});
         destinationDepth=drawFramebuffer->target({});
-        if(sourceDepth->samples==VK_SAMPLE_COUNT_1_BIT||destinationDepth->samples!=VK_SAMPLE_COUNT_1_BIT||
-            sourceDepth->depth.image==destinationDepth->depth.image||
+        resolveDepth=sourceDepth->samples!=VK_SAMPLE_COUNT_1_BIT;
+        const bool sameSubresource=sourceDepth->depth.image==destinationDepth->depth.image&&
+            sourceDepth->managedDepthMip==destinationDepth->managedDepthMip&&
+            sourceDepth->managedDepthLayer==destinationDepth->managedDepthLayer;
+        if(destinationDepth->samples!=VK_SAMPLE_COUNT_1_BIT||sameSubresource||
+            sourceDepth->managedDepthFormat!=destinationDepth->managedDepthFormat||
+            (resolveDepth&&blit.source!=blit.destination)||
             (resolveAspects&sourceDepth->managedDepthAttachments)!=resolveAspects||
             (resolveAspects&destinationDepth->managedDepthAttachments)!=resolveAspects)return invalidOperation;
     }
@@ -704,11 +710,21 @@ std::uint32_t blitManagedFramebuffer(const VulkanTextureCommands::Blit& blit){
         src[axis]=int(std::round(edges[0]));src[axis+2]=int(std::round(edges[1]));
         dst[axis]=int(std::round(edges[2]));dst[axis+2]=int(std::round(edges[3]));
     }
+    const auto depthSourceRect=src;
+    const auto depthDestinationRect=dst;
     if(copyColor){
         src=coordinates(src,source);
         dst=coordinates(dst,destinations.front());
     }
     const auto delta=[](const auto& rectangle,int axis){return rectangle[axis+2]-rectangle[axis];};
+    const bool directDepthCopy=delta(depthSourceRect,0)==delta(depthDestinationRect,0)&&
+        delta(depthSourceRect,1)==delta(depthDestinationRect,1);
+    if(resolveAspects&&!resolveDepth&&!directDepthCopy){
+        VkFormatProperties features{};
+        api.vkGetPhysicalDeviceFormatProperties(physicalDevice,sourceDepth->managedDepthFormat,&features);
+        constexpr auto required=VK_FORMAT_FEATURE_BLIT_SRC_BIT|VK_FORMAT_FEATURE_BLIT_DST_BIT;
+        if((features.optimalTilingFeatures&required)!=required)return invalidOperation;
+    }
     const auto directCopy=[&](const ManagedTransferColor& destination){
         return source.format==destination.format&&delta(src,0)==delta(dst,0)&&delta(src,1)==delta(dst,1);
     };
@@ -724,7 +740,7 @@ std::uint32_t blitManagedFramebuffer(const VulkanTextureCommands::Blit& blit){
     }
 
     std::shared_ptr<ManagedDepthResolvePass> depthResolve;
-    if(resolveAspects){
+    if(resolveDepth){
         const auto attachment=[](const GpuTarget& target){
             return ManagedDepthResolveAttachment{target.managedDepthTexture?target.managedDepthView:target.depth.view,
                 target.managedDepthFormat,target.samples,target.managedDepthAspects,{target.width,target.height}};
@@ -804,7 +820,12 @@ std::uint32_t blitManagedFramebuffer(const VulkanTextureCommands::Blit& blit){
         restoreManagedTransferColor(commandBufferForBlit,source,readLayout,VK_ACCESS_TRANSFER_READ_BIT);
     }
     std::shared_ptr<ManagedRenderbufferImage> sourceDepthBuffer,destinationDepthBuffer;
-    if(depthResolve){
+    if(resolveAspects&&!resolveDepth){
+        sourceDepthBuffer=managedDepthRenderbuffer(*sourceDepth);
+        destinationDepthBuffer=managedDepthRenderbuffer(*destinationDepth);
+        recordManagedDepthCopy(commandBufferForBlit,*sourceDepth,*destinationDepth,resolveAspects,
+            depthSourceRect,depthDestinationRect,directDepthCopy);
+    }else if(depthResolve){
         sourceDepthBuffer=managedDepthRenderbuffer(*sourceDepth);
         destinationDepthBuffer=managedDepthRenderbuffer(*destinationDepth);
         constexpr auto depthLayout=VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -866,6 +887,7 @@ std::uint32_t blitManagedFramebuffer(const VulkanTextureCommands::Blit& blit){
 }
 struct ManagedReadFormat {
     std::uint32_t format=0,type=0,components=0,componentBytes=0;
+    bool packed=false;
 };
 
 static ManagedReadFormat managedReadFormat(VkFormat format) {
@@ -880,7 +902,59 @@ static ManagedReadFormat managedReadFormat(VkFormat format) {
     case VK_FORMAT_R32_SFLOAT:return {0x1903,0x1406,1,4};
     case VK_FORMAT_R32G32_SFLOAT:return {0x8227,0x1406,2,4};
     case VK_FORMAT_R32G32B32A32_SFLOAT:return {0x1908,0x1406,4,4};
+    case VK_FORMAT_R8_SINT:return {0x8d94,0x1400,1,1};
+    case VK_FORMAT_R8_UINT:return {0x8d94,0x1401,1,1};
+    case VK_FORMAT_R16_SINT:return {0x8d94,0x1402,1,2};
+    case VK_FORMAT_R16_UINT:return {0x8d94,0x1403,1,2};
+    case VK_FORMAT_R32_SINT:return {0x8d94,0x1404,1,4};
+    case VK_FORMAT_R32_UINT:return {0x8d94,0x1405,1,4};
+    case VK_FORMAT_R8G8_SINT:return {0x8228,0x1400,2,1};
+    case VK_FORMAT_R8G8_UINT:return {0x8228,0x1401,2,1};
+    case VK_FORMAT_R16G16_SINT:return {0x8228,0x1402,2,2};
+    case VK_FORMAT_R16G16_UINT:return {0x8228,0x1403,2,2};
+    case VK_FORMAT_R32G32_SINT:return {0x8228,0x1404,2,4};
+    case VK_FORMAT_R32G32_UINT:return {0x8228,0x1405,2,4};
+    case VK_FORMAT_R8G8B8A8_SINT:return {0x8d99,0x1400,4,1};
+    case VK_FORMAT_R8G8B8A8_UINT:return {0x8d99,0x1401,4,1};
+    case VK_FORMAT_R16G16B16A16_SINT:return {0x8d99,0x1402,4,2};
+    case VK_FORMAT_R16G16B16A16_UINT:return {0x8d99,0x1403,4,2};
+    case VK_FORMAT_R32G32B32A32_SINT:return {0x8d99,0x1404,4,4};
+    case VK_FORMAT_R32G32B32A32_UINT:return {0x8d99,0x1405,4,4};
+    case VK_FORMAT_A2B10G10R10_UINT_PACK32:return {0x8d99,0x8368,4,0,true};
     default:return {};
+    }
+}
+
+template <class Destination, class Source>
+static void unpackManagedIntegerRead(const std::byte* source, std::byte* destination,
+    std::uint32_t components) {
+    std::array<Destination,4> color{0,0,0,1};
+    for(std::uint32_t channel=0;channel<components;++channel){
+        Source value;
+        std::memcpy(&value,source+channel*sizeof(Source),sizeof(Source));
+        color[channel]=value;
+    }
+    std::memcpy(destination,color.data(),sizeof(color));
+}
+
+static void convertManagedIntegerRead(const ManagedReadFormat& native,
+    const std::byte* source,std::byte* destination) {
+    switch(native.type){
+    case 0x1400:unpackManagedIntegerRead<std::int32_t,std::int8_t>(source,destination,native.components);break;
+    case 0x1401:unpackManagedIntegerRead<std::uint32_t,std::uint8_t>(source,destination,native.components);break;
+    case 0x1402:unpackManagedIntegerRead<std::int32_t,std::int16_t>(source,destination,native.components);break;
+    case 0x1403:unpackManagedIntegerRead<std::uint32_t,std::uint16_t>(source,destination,native.components);break;
+    case 0x1404:unpackManagedIntegerRead<std::int32_t,std::int32_t>(source,destination,native.components);break;
+    case 0x1405:unpackManagedIntegerRead<std::uint32_t,std::uint32_t>(source,destination,native.components);break;
+    case 0x8368:{
+        std::uint32_t packed;
+        std::memcpy(&packed,source,sizeof(packed));
+        const std::array<std::uint32_t,4> color{
+            packed&0x3ffu,(packed>>10)&0x3ffu,(packed>>20)&0x3ffu,packed>>30
+        };
+        std::memcpy(destination,color.data(),sizeof(color));
+        break;
+    }
     }
 }
 
@@ -914,13 +988,17 @@ std::uint32_t readManagedFramebuffer(VulkanTextureCommands::ReadPixels& read) {
     const auto native=managedReadFormat(color.format);
     if(!native.format)return invalidOperation;
     const bool direct=read.format==native.format&&read.type==native.type;
-    const bool expand=read.format==0x1908&&(read.type==native.type||
+    const auto colorType=managedColorType(color.format);
+    const bool integer=colorType!=ManagedColorType::NonInteger;
+    const bool integerRGBA=integer&&read.format==0x8d99&&
+        read.type==(colorType==ManagedColorType::Signed?0x1404u:0x1405u);
+    const bool expand=!integer&&read.format==0x1908&&(read.type==native.type||
         (read.type==0x1406&&native.type==0x140b));
-    if(!direct&&!expand)return invalidOperation;
+    if(!direct&&!integerRGBA&&!expand)return invalidOperation;
     if(!read.width||!read.height)return 0;
     const bool halfToFloat=native.type==0x140b&&read.type==0x1406;
-    const std::size_t sourcePixelBytes=native.components*native.componentBytes;
-    const std::size_t destPixelBytes=direct?sourcePixelBytes:halfToFloat?16:4*native.componentBytes;
+    const std::size_t sourcePixelBytes=native.packed?sizeof(std::uint32_t):native.components*native.componentBytes;
+    const std::size_t destPixelBytes=direct?sourcePixelBytes:(integerRGBA||halfToFloat)?16:4*native.componentBytes;
     const std::size_t destStride=std::size_t(read.width)*destPixelBytes;
     read.pixels.assign(destStride*std::size_t(read.height),std::byte{});
     const auto left=std::clamp<std::int64_t>(read.x,0,color.width);
@@ -937,7 +1015,9 @@ std::uint32_t readManagedFramebuffer(VulkanTextureCommands::ReadPixels& read) {
                 std::size_t(left-read.x)*destPixelBytes;
             if(direct){std::memcpy(dst,src,sourceStride);continue;}
             for(std::size_t col=0;col<regionWidth;++col){
-                if(halfToFloat){
+                if(integerRGBA){
+                    convertManagedIntegerRead(native,src,dst);
+                }else if(halfToFloat){
                     float components[]{0.f,0.f,0.f,1.f};
                     for(std::uint32_t i=0;i<native.components;++i){
                         std::uint16_t bits;
