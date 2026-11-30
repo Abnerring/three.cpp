@@ -24,6 +24,7 @@ struct CompiledProgram {
     struct TextureLayout {
         Location image;
         std::optional<std::uint32_t> samplerBinding;
+        std::uint32_t mipLevel;
     };
     std::vector<std::uint32_t> words;
     std::vector<Location> storage;
@@ -68,7 +69,8 @@ JSValue buildRendererComputeProgram(const JSValue& computeNode, const JSValue& r
     }
     for (const auto& resource : build.textureBindings) {
         textures.set(JSValue(program->textures.size()), resource.node);
-        program->textures.push_back({{resource.group, resource.imageBinding}, resource.samplerBinding});
+        program->textures.push_back({{resource.group, resource.imageBinding}, resource.samplerBinding,
+                                      resource.mipLevel});
     }
     auto result = JSValue::object();
     result.set("native", JSValue::hostObject(program, program.get(), programType));
@@ -110,7 +112,7 @@ void dispatchRendererComputeProgram(VulkanRenderer& backend, const JSValue& prog
     for (std::size_t i = 0; i < compiled->textures.size(); ++i) {
         const auto& resource = compiled->textures[i];
         const auto texture = textureNodes.get(JSValue(i)).get("value");
-        textures.push_back({resource.image.set, resource.image.binding, texture});
+        textures.push_back({resource.image.set, resource.image.binding, texture, resource.mipLevel});
         if (resource.samplerBinding)
             textures.push_back({resource.image.set, *resource.samplerBinding, texture});
     }

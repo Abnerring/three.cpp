@@ -312,7 +312,8 @@ void dispatchCompute(std::span<const std::uint32_t> words, std::span<const Vulka
             const auto resource = nodeTextureBinding(texture, entry.type, textureResources);
             if (entry.writesImage && resource->config.levels > 1 && texture.get("mipmapsAutoUpdate").strictEquals(true))
                 dirtyMipmaps.push_back(resource);
-            const auto view = entry.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? resource->storageView : resource->image.view;
+            const auto view = entry.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+                ? storageTextureView(*resource, entry.texture->mipLevel) : resource->image.view;
             images[i] = {resource->sampler, view, resource->layout};
             write.pImageInfo = &images[i];
         } else {

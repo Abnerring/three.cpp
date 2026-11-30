@@ -217,13 +217,19 @@ std::string getBindings(const JSValue& builder, std::initializer_list<const char
             const bool storageImage = inputType == "storageTexture";
             if (storageImage) {
                 requireStorageTexture2D(texture);
-                if (!node.get("mipLevel").strictEquals(0))
-                    throw std::invalid_argument("WGSLNodeBuilder: storage texture mip levels are not supported yet");
             } else {
                 requireTexture2D(texture);
             }
             if (std::find(textureNames.begin(), textureNames.end(), name) != textureNames.end()) continue;
             textureNames.push_back(name);
+            std::uint32_t mipLevel = 0;
+            if (storageImage) {
+                const auto level = std::trunc(uniform.getInternalSlot("WGSLNodeBuilder.storageMipLevel").toNumber());
+                if (!std::isfinite(level) || level < 0 || level > std::numeric_limits<std::uint32_t>::max())
+                    throw JSRangeError("WGSLNodeBuilder: invalid storage texture mip level");
+                // The storage binding selects a single mip view. Shader coordinates are relative to it.
+                mipLevel = static_cast<std::uint32_t>(level);
+            }
             std::optional<std::uint32_t> sampler;
             if (!storageImage && !usesNearestLoad(texture)) {
                 sampler = group.nextBinding++;
@@ -234,7 +240,7 @@ std::string getBindings(const JSValue& builder, std::initializer_list<const char
                 std::string("texture_storage_2d<rgba8unorm, ") + storageTextureAccess(node, stage) + ">" :
                 "texture_2d<f32>";
             declarations += bindingDeclaration(groupIndex, image) + " var " + name + " : " + type + ";\n";
-            textureBindings->push_back({groupIndex, image, sampler, node});
+            textureBindings->push_back({groupIndex, image, sampler, node, mipLevel});
         } else if (isStorage(inputType)) {
             if (!storageBindings)
                 throw std::invalid_argument("WGSLNodeBuilder: storage bindings are not supported for graphics yet");
@@ -409,6 +415,10 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
         if (isStorage(type) || type == "buffer") {
             const auto name = arg(args, 3, nullptr);
             uniform.set("name", name.toBoolean() ? name : JSValue("NodeBuffer_" + uniform.get("id").toString()));
+        } else if (type == "storageTexture" && uniform.getInternalSlot("WGSLNodeBuilder.storageMipLevel").isUndefined()) {
+            // Capture the selected mip on first registration, as the upstream binding does.
+            const auto level = uniform.get("node").get("mipLevel");
+            uniform.setInternalSlot("WGSLNodeBuilder.storageMipLevel", level.isUndefined() ? JSValue(0) : level);
         }
         return uniform;
     }

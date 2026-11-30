@@ -869,7 +869,7 @@ struct VulkanRenderer::Impl {
         std::shared_ptr<GpuTarget> target;
         Image image;
         VkSampler sampler = VK_NULL_HANDLE;
-        VkImageView storageView = VK_NULL_HANDLE;
+        std::vector<VkImageView> storageViews;
         VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         bool storageMipmapsDirty = false;
         TextureConfig config;
@@ -2016,12 +2016,29 @@ struct VulkanRenderer::Impl {
         check(api.vkCreateSampler(device, &sampler, nullptr, &result), "vkCreateSampler");
         return result;
     }
+    VkImageView storageTextureView(TextureResource& texture, std::uint32_t level) {
+        if (level >= texture.storageViews.size())
+            throw std::out_of_range("Vulkan StorageTexture mip level exceeds the image");
+        auto& cached = texture.storageViews[level];
+        if (!cached) {
+            VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+            view.image = texture.image.image;
+            view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            view.format = texture.config.format;
+            view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0, 1};
+            VkImageView handle = VK_NULL_HANDLE;
+            check(api.vkCreateImageView(device, &view, nullptr, &handle), "vkCreateImageView(storage texture)");
+            cached = handle;
+        }
+        return cached;
+    }
     TextureRef createTextureResource(const TextureConfig& config, const std::vector<TextureUpload>& uploads,
                                     const TextureRef& previous = {}, bool tracked = true, bool createSampler = true,
                                     bool storageImage = false) {
         auto result = TextureRef(new TextureResource{}, [this, tracked](TextureResource* texture) {
             if (texture->sampler) api.vkDestroySampler(device, texture->sampler, nullptr);
-            if (texture->storageView) api.vkDestroyImageView(device, texture->storageView, nullptr);
+            for (const auto view : texture->storageViews)
+                if (view) api.vkDestroyImageView(device, view, nullptr);
             destroyImage(texture->image); delete texture;
             if (tracked) --info.textureImages;
         });
@@ -2038,6 +2055,7 @@ struct VulkanRenderer::Impl {
         if (storageImage) {
             create.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
             result->layout = VK_IMAGE_LAYOUT_GENERAL;
+            result->storageViews.resize(config.levels);
         }
         create.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         check(api.vkCreateImage(device, &create, nullptr, &image.image), "vkCreateImage(texture)");
@@ -2051,10 +2069,6 @@ struct VulkanRenderer::Impl {
         view.image = image.image; view.viewType = VK_IMAGE_VIEW_TYPE_2D; view.format = config.format;
         view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, config.levels, 0, 1};
         check(api.vkCreateImageView(device, &view, nullptr, &image.view), "vkCreateImageView(texture)");
-        if (storageImage) {
-            view.subresourceRange.levelCount = 1;
-            check(api.vkCreateImageView(device, &view, nullptr, &result->storageView), "vkCreateImageView(storage texture)");
-        }
         if (createSampler)
             result->sampler = createTextureSampler(config, config.mipFilter ? float(config.levels - 1) : 0);
         std::vector<std::byte> pixels;

@@ -1,3 +1,9 @@
+# 2026-12-01 Vulkan 存储纹理的显式 mip 绑定
+
+WGSL builder 在首次注册绑定时记录 StorageTextureNode.setMipLevel() 设置的级别，计算管线向 Vulkan 传递该级别。Vulkan 按 mip 复用单级视图，绘制采样使用同一图像的完整 mip 链。
+
+Windows GPU 验证覆盖 mip 0 与 mip 1 独立写入和采样、一次 dispatch 读取两个级别及越界拒绝。同步验证、固定版节点对照及 1,251 项审计通过。继续实现其他存储格式、纹理维度、图形阶段的存储图像绑定和现代 MRT。
+
 # 2026-12-01 Vulkan 计算缓冲区异步读回
 
 WebGPURenderer.getArrayBufferAsync() 通过 Vulkan 暂存缓冲、复制命令和 fence 完成读回。两个 WebGPU 入口导出 ReadbackBuffer，按对象身份复用暂存缓冲和统计内存。release() 取消在途读回或分离已发布的 ArrayBuffer，dispose() 同时释放缓存。读回复制先于后续计算覆盖源缓冲。

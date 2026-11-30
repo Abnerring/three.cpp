@@ -1,3 +1,8 @@
+# 2026-12-01 Vulkan 存储纹理的显式 mip 绑定
+
+- Windows Vulkan 像素检查验证二维线性 RGBA8 StorageTexture 的 mip 0 与 mip 1 分别写入及绘制采样。关闭自动更新时，两级内容独立。一次 TSL dispatch 通过两个绑定读取同一纹理的两个 mip，并拒绝未分配的级别。
+- 三项 Vulkan CTest、固定版 StorageTextureNode 对照和 Khronos 同步验证通过。固定版 1,251 项审计通过。
+
 # 2026-12-01 Vulkan 计算缓冲区异步读回
 
 - Windows 三项 Vulkan CTest 和 Khronos 同步验证通过，覆盖 TSL 计算、底层计算和节点绘制。GPU 测试验证两次计算写入之间各自的读回结果、偏移和长度、目标复用、重复映射拒绝、释放和销毁取消、释放重入及失败后重试。

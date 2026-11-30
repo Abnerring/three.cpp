@@ -378,6 +378,82 @@ void runComputeTextureMipmaps(WebGPURenderer& renderer, const JSValue& camera) {
     expectPixel(backend.readPixels(), 24, 24, {0, 0, 128}, "Regenerated mip 1 after the next compute", 1);
 }
 
+void runExplicitStorageMipLevels(WebGPURenderer& renderer, const JSValue& camera) {
+    auto texture = nativeStorageTextureConstructor().construct({2, 2});
+    texture.set("generateMipmaps", true);
+    texture.set("mipmapsAutoUpdate", false);
+    texture.set("minFilter", NearestMipmapNearestFilter);
+    texture.set("magFilter", NearestFilter);
+
+    const auto tsl = nativeTSLBase();
+    const auto writeMip = [&](int level, RGB color) {
+        const auto rgba = tsl.get("vec4").call({}, {color[0] / 255.0, color[1] / 255.0, color[2] / 255.0, 1});
+        const auto write = tsl.get("Fn").call({}, {JSValue::function(
+            +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+                const auto index = nativeIndexNodeBinding("instanceIndex");
+                const auto texel = nativeTSLBase().get("uvec2").call({}, {call(index, "mod", {2}), call(index, "div", {2})});
+                const auto store = nativeStorageTextureNodeBinding("textureStore").call({}, {captures[0], texel, captures[1]});
+                call(store, "toWriteOnly");
+                call(store, "setMipLevel", {captures[2]});
+                return {};
+            }, {texture, rgba, level})});
+        return call(write.call(), "compute", {level == 0 ? 4 : 1});
+    };
+    renderer.compute(writeMip(0, red));
+    renderer.compute(writeMip(1, blue));
+
+    auto mip = nativeUniformFactory().call({}, {0, "float"});
+    const auto uv = tsl.get("vec2").call({}, {.25, .25});
+    auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+    material.set("fragmentNode", nativeTextureNodeBinding("textureLevel").call({}, {texture, uv, mip}));
+    const auto scene = textureScene(material);
+    const auto expectMip = [&](int level, RGB color, const char* sample) {
+        mip.set("value", level);
+        renderer.render(scene, camera);
+        expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, color, sample);
+    };
+    expectMip(0, red, "Base level after writing mip 1");
+    expectMip(1, blue, "Explicit mip 1 after compute");
+    renderer.compute(writeMip(0, green));
+    expectMip(0, green, "Base level after its second write");
+    expectMip(1, blue, "Explicit mip 1 survives a base level write");
+
+    const auto attribute = nativeStorageBufferAttributeConstructor().construct({2, 4, nativeGlobalBinding("Float32Array")});
+    const auto result = nativeStorageBufferNodeBinding("storage").call({}, {attribute, "vec4", 2});
+    const auto read = tsl.get("Fn").call({}, {JSValue::function(
+        +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+            const auto texel = nativeTSLBase().get("ivec2").call({}, {0, 0});
+            const auto getUniformHash = JSValue::function(+[](const JSValue& node, const Args&, const Args&) -> JSValue {
+                return node.get("value").get("uuid").toString() + ":" + node.get("access").toString() + ":" +
+                    node.get("mipLevel").toString();
+            });
+            for (int level = 0; level < 2; ++level) {
+                const auto image = nativeStorageTextureNodeBinding("storageTexture").call({}, {captures[0]});
+                call(image, "toReadOnly");
+                call(image, "setMipLevel", {level});
+                auto load = call(image, "load", {texel});
+                // As in VXGIVolume, separate the bindings by view instead of merging by texture UUID.
+                load.set("getUniformHash", getUniformHash);
+                call(call(captures[1], "element", {level}), "assign", {load});
+            }
+            return {};
+        }, {texture, result})});
+    renderer.compute(call(read.call(), "compute", {1}));
+    const auto rgba = nativeGlobalBinding("Float32Array").construct({await(renderer.getArrayBufferAsync(attribute))});
+    constexpr std::array expected{0, 1, 0, 1, 0, 0, 1, 1};
+    for (std::size_t i = 0; i < expected.size(); ++i)
+        require(rgba.get(JSValue(i)).strictEquals(expected[i]), "Storage loads did not read distinct mip views");
+
+    const auto invalid = writeMip(2, yellow);
+    bool rejected = false;
+    try {
+        renderer.compute(invalid);
+    } catch (const std::out_of_range&) {
+        rejected = true;
+    }
+    require(rejected, "A nonexistent storage mip level was accepted");
+}
+
 void runSrgbTextureNode(WebGPURenderer& renderer, const JSValue& camera) {
     const auto bytes = nativeGlobalBinding("Uint8Array").construct({4});
     setTexel(bytes, 0, {128, 64, 192});
@@ -430,6 +506,7 @@ void run(bool validation) {
     runTextureLoad(renderer, camera);
     runComputeTexture(renderer, camera);
     runComputeTextureMipmaps(renderer, camera);
+    runExplicitStorageMipLevels(renderer, camera);
     runSrgbTextureNode(renderer, camera);
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }
