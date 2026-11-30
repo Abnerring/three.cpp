@@ -1,3 +1,8 @@
+# 2026-12-01 Vulkan 计算缓冲区异步读回
+
+- Windows 三项 Vulkan CTest 和 Khronos 同步验证通过，覆盖 TSL 计算、底层计算和节点绘制。GPU 测试验证两次计算写入之间各自的读回结果、偏移和长度、目标复用、重复映射拒绝、释放和销毁取消、释放重入及失败后重试。
+- 验证了 ReadbackBuffer 释放后分离既有 ArrayBuffer 和视图，分离的直接目标拒绝为 TypeError。原生数组生命周期及 9 个 TypedArray 用例共 97 条断言通过。固定版 1,251 项审计通过。
+
 # 2026-12-01 Vulkan 存储纹理计算与绘制
 
 - Windows 通过 WebGPURenderer.compute() 写入二维线性 RGBA8 StorageTexture，再由 WebGPURenderer.render() 采样并验证像素。覆盖重复写入、toReadOnly() 后读回存储缓冲、相同尺寸保留内容、改尺寸触发 dispose 后重建。

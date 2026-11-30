@@ -184,7 +184,7 @@ void check(VkResult result, const char* operation) {
                                             X(vkCreateFence) X(vkDestroyFence) X(vkResetFences) X(vkCreateSemaphore) X(vkDestroySemaphore) \
                                                 X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkGetFenceStatus) X(vkWaitForFences) \
     X(vkCreateSampler) X(vkDestroySampler) X(vkCmdCopyBufferToImage) X(vkCmdBlitImage) X(vkCmdResolveImage) \
-    X(vkCmdCopyImage) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) \
+    X(vkCmdCopyImage) X(vkCmdCopyBuffer) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) \
     X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) \
     X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkResetDescriptorPool) \
     X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets) \
@@ -774,6 +774,15 @@ struct VulkanRenderer::Impl {
     };
     std::vector<ComputeStorage> computeStorage;
     std::vector<std::unique_ptr<ComputeProgram>> computePrograms;
+    struct ComputeReadback {
+        JSWeakValue target;
+        BufferRef staging;
+        std::size_t capacity;
+    };
+    struct ComputeReadSubmission;
+    std::vector<ComputeReadback> computeReadbackBuffers;
+    std::map<std::uint64_t, std::unique_ptr<ComputeReadSubmission>> computeReads;
+    std::uint64_t nextComputeRead = 1;
     bool computing = false;
     // The command adapter owns the upload buffers independently of the decoded
     // float/uint32 draw buffers. Reads below come from mapped Vulkan memory.
@@ -3609,6 +3618,29 @@ void VulkanCompute::dispatchIndirect(VulkanRenderer& renderer, std::span<const s
 std::vector<std::byte> VulkanCompute::readStorage(VulkanRenderer& renderer, const JSValue& attribute,
                                                  std::size_t offset, std::size_t count) {
     return renderer.impl->readComputeStorage(attribute, offset, count);
+}
+
+bool VulkanCompute::hasStorage(VulkanRenderer& renderer, const JSValue& attribute) {
+    auto& backend = *renderer.impl;
+    return backend.findComputeStorage(attribute) != backend.computeStorage.end();
+}
+
+std::uint64_t VulkanCompute::beginReadStorage(VulkanRenderer& renderer, const JSValue& attribute,
+                                              std::size_t offset, std::size_t count, const JSValue& target,
+                                              std::size_t capacity) {
+    return renderer.impl->beginComputeRead(attribute, offset, count, target, capacity);
+}
+
+std::optional<std::vector<std::byte>> VulkanCompute::pollReadStorage(VulkanRenderer& renderer, std::uint64_t id) {
+    return renderer.impl->pollComputeRead(id);
+}
+
+void VulkanCompute::cancelReadStorage(VulkanRenderer& renderer, std::uint64_t id) {
+    renderer.impl->cancelComputeRead(id);
+}
+
+void VulkanCompute::disposeReadback(VulkanRenderer& renderer, const JSValue& target) {
+    renderer.impl->disposeComputeReadback(target);
 }
 
 VulkanRenderer::VulkanRenderer(const VulkanRendererParameters& parameters)

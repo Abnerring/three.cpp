@@ -1,3 +1,9 @@
+# 2026-12-01 Vulkan 计算缓冲区异步读回
+
+WebGPURenderer.getArrayBufferAsync() 通过 Vulkan 暂存缓冲、复制命令和 fence 完成读回。两个 WebGPU 入口导出 ReadbackBuffer，按对象身份复用暂存缓冲和统计内存。release() 取消在途读回或分离已发布的 ArrayBuffer，dispose() 同时释放缓存。读回复制先于后续计算覆盖源缓冲。
+
+Windows 三项 Vulkan CTest、Khronos 同步验证、TypedArray 和原生数组生命周期测试通过。固定版 1,251 项审计通过。继续接入 StorageTextureNode.setMipLevel() 的非零存储视图，后续补齐更多纹理类型、现代 MRT 和光照。
+
 # 2026-12-01 Vulkan 存储纹理计算与绘制
 
 StorageTexture 按固定版实现构造、默认过滤器和 setSize，并由两个 WebGPU 聚合入口导出。Renderer.compute() 的 TSL 可从 DataTexture 采样并写入二维线性 RGBA8 StorageTexture。WebGPURenderer.render() 复用同一 Vulkan 图像，并在采样前按需生成 mipmap。

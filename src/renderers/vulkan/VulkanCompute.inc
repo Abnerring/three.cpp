@@ -1,4 +1,7 @@
 void clearComputeResources() {
+    // Renderer teardown has already waited for its queue to finish.
+    computeReads.clear();
+    computeReadbackBuffers.clear();
     for (const auto& program : computePrograms)
         if (program->pipeline) api.vkDestroyPipeline(device, program->pipeline, nullptr);
     computePrograms.clear();
@@ -146,11 +149,12 @@ BufferRef uploadComputeStorage(const JSValue& attribute) {
 
     const std::uint32_t empty = 0;
     const bool indirect = attribute.get("isIndirectStorageBufferAttribute").strictEquals(true);
-    const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+    const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT |
         (indirect ? VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT : 0);
     auto buffer = creating ? sharedBuffer(std::max<std::size_t>(4, byteLength), usage,
         byteLength ? nullptr : &empty) : existing;
     if (byteLength) {
+        waitForComputeReads(buffer);
         void* mapped = nullptr;
         check(api.vkMapMemory(device, buffer->memory, 0, buffer->size, 0, &mapped), "vkMapMemory(compute upload)");
         for (const auto& [first, count] : uploads)
@@ -348,7 +352,11 @@ void dispatchCompute(std::span<const std::uint32_t> words, std::span<const Vulka
     }
     const bool writesImages = !program.writableImages.empty();
     if (writesImages) shader.srcAccessMask |= VK_ACCESS_SHADER_READ_BIT;
-    api.vkCmdPipelineBarrier(commands, writesImages ? nodeTextureShaderStages() : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, stages,
+    VkPipelineStageFlags producers = writesImages ? nodeTextureShaderStages() : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    // Order earlier readback copies before this dispatch can overwrite their
+    // source buffers. The stage dependency alone covers this read-before-write hazard.
+    producers |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+    api.vkCmdPipelineBarrier(commands, producers, stages,
                              0, 1, &shader, 0, nullptr, 0, nullptr);
     api.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, program.pipeline);
     if (!sets.empty()) api.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, program.layout->handle(),
@@ -375,7 +383,60 @@ void dispatchCompute(std::span<const std::uint32_t> words, std::span<const Vulka
     for (const auto& texture : dirtyMipmaps) texture->storageMipmapsDirty = true;
 }
 
-std::vector<std::byte> readComputeStorage(const JSValue& attribute, std::size_t offset, std::size_t count) {
+struct ComputeReadSubmission {
+    Impl& owner;
+    JSWeakValue target;
+    BufferRef source, staging;
+    std::size_t count = 0;
+    VkCommandBuffer commands = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    bool canceled = false;
+
+    explicit ComputeReadSubmission(Impl& renderer) : owner(renderer) {}
+    ~ComputeReadSubmission() {
+        if (commands) owner.api.vkFreeCommandBuffers(owner.device, owner.commandPool, 1, &commands);
+        if (fence) owner.api.vkDestroyFence(owner.device, fence, nullptr);
+    }
+};
+
+void pruneCanceledComputeReads() {
+    std::erase_if(computeReads, [&](const auto& item) {
+        const auto& read = item.second;
+        return read->canceled && (!read->fence || api.vkGetFenceStatus(device, read->fence) == VK_SUCCESS);
+    });
+}
+
+void waitForComputeReads(const BufferRef& buffer) {
+    for (const auto& [id, read] : computeReads) {
+        if (read->source == buffer && read->fence)
+            check(api.vkWaitForFences(device, 1, &read->fence, VK_TRUE, UINT64_MAX), "vkWaitForFences(compute storage upload)");
+    }
+    pruneCanceledComputeReads();
+}
+
+BufferRef computeReadbackStaging(const JSValue& target, std::size_t count, std::size_t capacity) {
+    if (target.isUndefined() || target.isNull())
+        return count ? sharedBuffer(count, VK_BUFFER_USAGE_TRANSFER_DST_BIT, nullptr) : BufferRef{};
+    std::erase_if(computeReadbackBuffers, [](const auto& entry) { return entry.target.expired(); });
+    auto entry = std::ranges::find_if(computeReadbackBuffers, [&](const auto& buffer) {
+        const auto owner = buffer.target.lock();
+        return owner && owner->strictEquals(target);
+    });
+    if (entry == computeReadbackBuffers.end()) {
+        if (count > capacity) throw std::out_of_range("Vulkan ReadbackBuffer is too small");
+        auto staging = sharedBuffer(std::max<std::size_t>(1, capacity), VK_BUFFER_USAGE_TRANSFER_DST_BIT, nullptr);
+        computeReadbackBuffers.push_back({JSWeakValue(target), std::move(staging), capacity});
+        return computeReadbackBuffers.back().staging;
+    }
+    if (count > entry->capacity) throw std::out_of_range("Vulkan ReadbackBuffer is too small");
+    // A canceled copy may still be executing when the target is used again.
+    if (count && entry->staging.use_count() != 1)
+        entry->staging = sharedBuffer(std::max<std::size_t>(1, entry->capacity), VK_BUFFER_USAGE_TRANSFER_DST_BIT, nullptr);
+    return entry->staging;
+}
+
+std::uint64_t beginComputeRead(const JSValue& attribute, std::size_t offset, std::size_t count,
+                               const JSValue& target, std::size_t capacity) {
     if (computing || disposing) throw std::logic_error("Cannot read storage during Vulkan compute submission");
     const auto storage = findComputeStorage(attribute);
     if (storage == computeStorage.end()) throw std::invalid_argument("Compute storage attribute has not been uploaded");
@@ -383,13 +444,105 @@ std::vector<std::byte> readComputeStorage(const JSValue& attribute, std::size_t 
     if (count == std::dynamic_extent) count = storage->byteLength - offset;
     if (count > storage->byteLength - offset || offset % 4 || count % 4)
         throw std::out_of_range("Storage read must be four-byte aligned and fit the buffer");
-    std::vector<std::byte> result(count);
+    auto read = std::make_unique<ComputeReadSubmission>(*this);
+    read->target = JSWeakValue(target);
+    read->source = storage->buffer;
+    read->count = count;
+    pruneCanceledComputeReads();
+    read->staging = computeReadbackStaging(target, count, capacity);
     if (count) {
-        void* mapped = nullptr;
-        check(api.vkMapMemory(device, storage->buffer->memory, 0, storage->buffer->size, 0, &mapped),
-              "vkMapMemory(compute read)");
-        std::memcpy(result.data(), static_cast<const std::byte*>(mapped) + offset, count);
-        api.vkUnmapMemory(device, storage->buffer->memory);
+        VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        allocate.commandPool = commandPool;
+        allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        allocate.commandBufferCount = 1;
+        check(api.vkAllocateCommandBuffers(device, &allocate, &read->commands), "vkAllocateCommandBuffers(compute readback)");
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        check(api.vkBeginCommandBuffer(read->commands, &begin), "vkBeginCommandBuffer(compute readback)");
+
+        VkBufferMemoryBarrier ready{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+        ready.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        ready.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        ready.srcQueueFamilyIndex = ready.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        ready.buffer = read->source->buffer;
+        ready.offset = offset;
+        ready.size = count;
+        api.vkCmdPipelineBarrier(read->commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                 0, 0, nullptr, 1, &ready, 0, nullptr);
+        const VkBufferCopy copy{offset, 0, count};
+        api.vkCmdCopyBuffer(read->commands, read->source->buffer, read->staging->buffer, 1, &copy);
+        ready.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        ready.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        ready.buffer = read->staging->buffer;
+        ready.offset = 0;
+        api.vkCmdPipelineBarrier(read->commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                                 0, 0, nullptr, 1, &ready, 0, nullptr);
+        check(api.vkEndCommandBuffer(read->commands), "vkEndCommandBuffer(compute readback)");
+        const VkFenceCreateInfo fence{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        check(api.vkCreateFence(device, &fence, nullptr, &read->fence), "vkCreateFence(compute readback)");
     }
-    return result;
+    const auto id = nextComputeRead++;
+    const auto entry = computeReads.emplace(id, std::move(read)).first;
+    const auto& request = entry->second;
+    if (request->fence) {
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &request->commands;
+        const auto status = api.vkQueueSubmit(queue, 1, &submit, request->fence);
+        if (status != VK_SUCCESS) computeReads.erase(entry);
+        check(status, "vkQueueSubmit(compute readback)");
+    }
+    return id;
+}
+
+std::optional<std::vector<std::byte>> pollComputeRead(std::uint64_t id) {
+    pruneCanceledComputeReads();
+    const auto entry = computeReads.find(id);
+    if (entry == computeReads.end() || entry->second->canceled)
+        throw std::invalid_argument("Unknown Vulkan compute readback");
+    const auto& read = entry->second;
+    if (read->fence) {
+        const auto status = api.vkGetFenceStatus(device, read->fence);
+        if (status == VK_NOT_READY) return std::nullopt;
+        check(status, "vkGetFenceStatus(compute readback)");
+    }
+    std::vector<std::byte> bytes(read->count);
+    if (!bytes.empty()) {
+        void* mapped = nullptr;
+        check(api.vkMapMemory(device, read->staging->memory, 0, read->count, 0, &mapped), "vkMapMemory(compute readback)");
+        std::memcpy(bytes.data(), mapped, bytes.size());
+        api.vkUnmapMemory(device, read->staging->memory);
+    }
+    computeReads.erase(entry);
+    return bytes;
+}
+
+void cancelComputeRead(std::uint64_t id) {
+    const auto entry = computeReads.find(id);
+    if (entry != computeReads.end()) entry->second->canceled = true;
+    pruneCanceledComputeReads();
+}
+
+void disposeComputeReadback(const JSValue& target) {
+    for (auto& [id, read] : computeReads) {
+        const auto owner = read->target.lock();
+        if (owner && owner->strictEquals(target)) read->canceled = true;
+    }
+    std::erase_if(computeReadbackBuffers, [&](const auto& entry) {
+        const auto owner = entry.target.lock();
+        return !owner || owner->strictEquals(target);
+    });
+    pruneCanceledComputeReads();
+}
+
+std::vector<std::byte> readComputeStorage(const JSValue& attribute, std::size_t offset, std::size_t count) {
+    const auto id = beginComputeRead(attribute, offset, count, {}, 0);
+    try {
+        const auto fence = computeReads.at(id)->fence;
+        if (fence) check(api.vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX), "vkWaitForFences(compute readback)");
+        return std::move(pollComputeRead(id).value());
+    } catch (...) {
+        cancelComputeRead(id);
+        throw;
+    }
 }

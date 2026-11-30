@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string_view>
 
@@ -96,17 +97,53 @@ JSValue makeInfo() {
     auto info = JSValue::object();
     auto render = JSValue::object();
     auto compute = JSValue::object();
+    auto memory = JSValue::object();
     initializeCounters(info, {"frame", "calls"});
     initializeCounters(render, {"calls", "frameCalls", "drawCalls", "triangles", "points", "lines", "timestamp"});
     initializeCounters(compute, {"calls", "frameCalls", "timestamp"});
+    initializeCounters(memory, {"readbackBuffers", "readbackBuffersSize", "total"});
     info.set("autoReset", true);
     info.set("render", render);
     info.set("compute", compute);
+    info.set("memory", memory);
+    info.set("memoryMap", createNativeWeakMap());
     return info;
 }
 
 void increment(JSValue target, const char* name) {
     target.set(name, target.get(name).toNumber() + 1);
+}
+
+void trackReadbackMemory(const JSValue& info, const JSValue& target) {
+    JSWeakMap memoryMap(info.get("memoryMap"));
+    if (memoryMap.has(target)) return;
+
+    const auto size = target.get("maxByteLength");
+    auto entry = JSValue::object();
+    entry.set("size", size);
+    entry.set("type", "readbackBuffers");
+    memoryMap.set(target, entry);
+    auto memory = info.get("memory");
+    increment(memory, "readbackBuffers");
+    for (const auto* field : {"readbackBuffersSize", "total"})
+        memory.set(field, memory.get(field).toNumber() + size.toNumber());
+
+    auto holder = JSValue::object();
+    const auto listener = JSValue::function(+[](const JSValue& target, const Args&, const Args& captures) -> JSValue {
+        call(target, "removeEventListener", {"dispose", captures[1].get("listener")});
+        JSWeakMap map(captures[0].get("memoryMap"));
+        const auto entry = map.get(target);
+        if (entry.isUndefined()) return {};
+        map.remove(target);
+        const auto size = entry.get("size").toNumber();
+        auto memory = captures[0].get("memory");
+        memory.set("readbackBuffers", memory.get("readbackBuffers").toNumber() - 1);
+        for (const auto* field : {"readbackBuffersSize", "total"})
+            memory.set(field, memory.get(field).toNumber() - size);
+        return {};
+    }, {info, holder});
+    holder.set("listener", listener);
+    call(target, "addEventListener", {"dispose", listener});
 }
 
 std::size_t byteIndex(double value) {
@@ -125,6 +162,7 @@ struct Renderer::State {
     std::unique_ptr<VulkanRenderer> ownedBackend;
     NodeFrame frame;
     JSWeakMap programs;
+    JSWeakMap readbackTargets;
     JSValue initPromise;
     std::vector<JSValue> renderLists;
     std::size_t renderDepth = 0;
@@ -481,23 +519,138 @@ struct Renderer::State {
         return {};
     }
 
-    JSValue readback(const Args& args) {
-        return asyncResult([&] {
-            if (!backend) throw std::logic_error("Renderer has not been initialized");
+    struct ReadbackOperation {
+        Token state;
+        std::optional<std::uint64_t> id;
+    };
+    static constexpr auto readbackType = "Renderer.Readback";
+
+    JSValue prepareReadbackTarget(JSValue target, const JSValue& token) {
+        if (target.get("_mapped").strictEquals(true))
+            throw std::runtime_error("THREE.WebGPUAttributeUtils: ReadbackBuffer must be released before being used again.");
+
+        target.set("_mapped", true);
+        auto entry = readbackTargets.get(target);
+        if (!entry.isUndefined()) return entry;
+
+        entry = JSValue::object();
+        for (const auto* event : {"release", "dispose"}) {
+            const auto listener = JSValue::function(+[](const JSValue& receiver, const Args&, const Args& captures) -> JSValue {
+                auto target = receiver;
+                auto entry = captures[0];
+                const auto buffer = entry.get("buffer");
+                const auto operation = entry.get("operation");
+                entry.set("buffer", {});
+                entry.set("operation", {});
+                target.set("buffer", nullptr);
+                target.set("_mapped", false);
+                if (!buffer.isUndefined()) arrayBuffer(buffer).detach();
+
+                const auto weak = std::static_pointer_cast<Token>(captures[1].hostPayload(tokenType));
+                const auto state = weak->lock();
+                if (captures[2].strictEquals("dispose")) {
+                    call(target, "removeEventListener", {"release", entry.get("release")});
+                    call(target, "removeEventListener", {"dispose", entry.get("dispose")});
+                    if (state) {
+                        state->readbackTargets.remove(target);
+                        if (state->backend) VulkanCompute::disposeReadback(*state->backend, target);
+                    }
+                } else if (state && state->backend && !operation.isUndefined()) {
+                    const auto read = std::static_pointer_cast<ReadbackOperation>(operation.hostPayload(readbackType));
+                    if (read->id) VulkanCompute::cancelReadStorage(*state->backend, *read->id);
+                }
+                return {};
+            }, {entry, token, event});
+            entry.set(event, listener);
+            call(target, "addEventListener", {event, listener});
+        }
+        readbackTargets.set(target, entry);
+        return entry;
+    }
+
+    static JSValue finishReadback(const JSValue&, const Args&, const Args& captures) {
+        const auto readback = std::static_pointer_cast<ReadbackOperation>(captures[0].hostPayload(readbackType));
+        const auto state = readback->state.lock();
+        auto target = captures[1];
+        auto entry = captures[2];
+        JSValue result;
+        try {
+            if (!entry.isUndefined() && !entry.get("operation").strictEquals(captures[0]))
+                throw std::runtime_error("ReadbackBuffer was released or disposed before the readback completed.");
+            if (!state || !state->backend) throw std::logic_error("Renderer has been destroyed");
+            const auto bytes = VulkanCompute::pollReadStorage(*state->backend, *readback->id);
+            if (!bytes) {
+                queueHostTask(JSValue::function(finishReadback, captures), 1);
+                return {};
+            }
+            auto buffer = target.isNull() || !entry.isUndefined() ? ArrayBuffer(bytes->size()) : arrayBuffer(target);
+            if (buffer.isDetached()) throw JSTypeError("Readback target is detached");
+            if (bytes->size() > std::size_t(buffer.byteLength)) throw JSRangeError("Readback target is too small");
+            Uint8Array values(buffer, 0, double(bytes->size()));
+            for (std::size_t i = 0; i < bytes->size(); ++i) values[i] = std::to_integer<std::uint8_t>((*bytes)[i]);
+            if (target.isNull()) {
+                result = nativeArrayBuffer(buffer);
+            } else {
+                if (!entry.isUndefined()) {
+                    const auto mapped = nativeArrayBuffer(buffer);
+                    entry.set("buffer", mapped);
+                    entry.set("operation", {});
+                    target.set("buffer", mapped);
+                }
+                result = target;
+            }
+        } catch (...) {
+            const auto error = nativeExceptionValue(std::current_exception());
+            if (state && state->backend) VulkanCompute::cancelReadStorage(*state->backend, *readback->id);
+            captures[4].call({}, {error});
+            return {};
+        }
+        captures[3].call({}, {result});
+        return {};
+    }
+
+    JSValue readback(const JSValue& renderer, const JSValue& token, const Args& args) {
+        const auto capability = createNativePromiseCapability();
+        try {
             const auto attribute = argument(args, 0);
             const auto target = argument(args, 1, nullptr);
+            const bool mapped = !target.isNull() && target.get("isReadbackBuffer").toBoolean();
+            if (mapped) trackReadbackMemory(renderer.get("info"), target);
             const double offset = argument(args, 2, 0).toNumber();
             const double count = argument(args, 3, -1).toNumber();
             if (std::fmod(offset, 4) != 0 || (count > 0 && std::fmod(count, 4) != 0))
                 throw std::invalid_argument("THREE.Renderer: \"getArrayBufferAsync()\" offset and count must be a multiple of 4.");
-            const auto bytes = VulkanCompute::readStorage(*backend, attribute, byteIndex(offset),
-                                                          count == -1 ? std::dynamic_extent : byteIndex(count));
-            auto buffer = target.isNull() ? ArrayBuffer(bytes.size()) : arrayBuffer(target);
-            if (bytes.size() > std::size_t(buffer.byteLength)) throw JSRangeError("Readback target is too small");
-            Uint8Array values(buffer, 0, double(bytes.size()));
-            for (std::size_t i = 0; i < bytes.size(); ++i) values[i] = std::to_integer<std::uint8_t>(bytes[i]);
-            return target.isNull() ? nativeArrayBuffer(buffer) : target;
-        });
+            if (!backend) throw std::logic_error("Renderer has not been initialized");
+            const auto firstByte = byteIndex(offset);
+            const auto byteCount = count == -1 ? std::dynamic_extent : byteIndex(count);
+            if (mapped && !VulkanCompute::hasStorage(*backend, attribute))
+                throw std::invalid_argument("Compute storage attribute has not been uploaded");
+            auto entry = mapped ? prepareReadbackTarget(target, token) : JSValue{};
+            auto read = std::make_shared<ReadbackOperation>();
+            read->state = *std::static_pointer_cast<Token>(token.hostPayload(tokenType));
+            const auto operation = JSValue::hostObject(read, read.get(), readbackType);
+            std::size_t capacity = 0;
+            if (mapped) {
+                entry.set("operation", operation);
+                auto length = entry.get("capacity");
+                if (length.isUndefined()) {
+                    length = std::trunc(target.get("maxByteLength").toNumber());
+                    // Reading the property may run a getter that releases this mapping.
+                    if (!entry.get("operation").strictEquals(operation))
+                        throw std::runtime_error("ReadbackBuffer was released or disposed before the readback completed.");
+                    capacity = byteIndex(length.toNumber());
+                    entry.set("capacity", length);
+                } else {
+                    capacity = byteIndex(length.toNumber());
+                }
+            }
+            read->id = VulkanCompute::beginReadStorage(*backend, attribute, firstByte, byteCount,
+                                                       mapped ? target : JSValue{}, capacity);
+            queueHostTask(JSValue::function(finishReadback, {operation, target, entry, capability.resolve, capability.reject}));
+        } catch (...) {
+            capability.reject.call({}, {nativeExceptionValue(std::current_exception())});
+        }
+        return capability.promise;
     }
 };
 
@@ -570,7 +723,7 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
                 result.set("textures", JSValue::array());
                 return result;
             }
-            return state->readback(args);
+            return state->readback(renderer, c[0], args);
         }, {token, name}, name, std::string_view(name) == "render" ? 2 : name[0] == 'c' ||
             std::string_view(name) == "getArrayBufferAsync" ? 1 : 0));
     }

@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -42,5 +43,12 @@ struct VulkanCompute {
                                  bool updateIndirectAttribute = false,
                                  std::span<const TextureBinding> textures = {});
     static std::vector<std::byte> readStorage(VulkanRenderer& renderer, const JSValue& attribute,
-                                              std::size_t offset = 0, std::size_t count = std::dynamic_extent);
+                                             std::size_t offset = 0, std::size_t count = std::dynamic_extent);
+    static bool hasStorage(VulkanRenderer& renderer, const JSValue& attribute);
+    static std::uint64_t beginReadStorage(VulkanRenderer& renderer, const JSValue& attribute, std::size_t offset,
+                                          std::size_t count, const JSValue& target = {}, std::size_t capacity = 0);
+    // A completed result consumes the request. Polling never waits on its fence.
+    static std::optional<std::vector<std::byte>> pollReadStorage(VulkanRenderer& renderer, std::uint64_t id);
+    static void cancelReadStorage(VulkanRenderer& renderer, std::uint64_t id);
+    static void disposeReadback(VulkanRenderer& renderer, const JSValue& target);
 };

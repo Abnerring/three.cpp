@@ -6,21 +6,22 @@
 #include <limits>
 
 struct NativeArrayAccess {
-    static std::shared_ptr<void> storage(const ArrayBuffer& value) { return value.bytes_; }
+    static std::shared_ptr<void> storage(const ArrayBuffer& value) { return value.storage_; }
     static bool passive(const ArrayBuffer& value) { return value.passiveStorage_; }
     template<class T> static bool passive(const T& value) {
         return value.passiveView_ && value.buffer_.passiveStorage_ && value.view_->buffer.passiveStorage_;
     }
     static ArrayBuffer buffer(const std::shared_ptr<void>& payload, bool passive = false) {
-        return ArrayBuffer(std::static_pointer_cast<std::vector<std::byte>>(payload), passive);
+        return ArrayBuffer(std::static_pointer_cast<ArrayBuffer::Storage>(payload), passive);
     }
+    static void requireAttached(const ArrayBuffer& buffer) { buffer.requireAttached(); }
     template<class T> static std::shared_ptr<void> storage(const T& value) { return value.view_; }
     template<class T> static T view(const std::shared_ptr<void>& payload) {
         return T(std::static_pointer_cast<typename T::View>(payload));
     }
     template<class T> static JSNativeOwnerNode owner(const std::shared_ptr<void>& payload) {
         const auto view=std::static_pointer_cast<typename T::View>(payload);
-        return {payload,{},{{&view->buffer.bytes_,view->buffer.bytes_}}};
+        return {payload,{},{{&view->buffer.storage_,view->buffer.storage_}}};
     }
     // TypedArray copyWithin copies encodings, not converted Number elements.
     // A view's offset is relative to the shared ArrayBuffer, including aliases.
@@ -28,14 +29,15 @@ struct NativeArrayAccess {
                                              std::size_t start, std::size_t count) {
         if (count == 0) return;
         const auto& view = *value.view_;
-        auto* bytes = view.buffer.bytes_->data() + view.offset;
+        view.buffer.requireAttached();
+        auto* bytes = view.buffer.storage_->bytes.data() + view.offset;
         std::memmove(bytes + target * T::BYTES_PER_ELEMENT,
                      bytes + start * T::BYTES_PER_ELEMENT,
                      count * T::BYTES_PER_ELEMENT);
     }
     template<class T> static NativeArrayOwnership ownership(const T& value) {
-        return {{{&value.view_,value.view_},{&value.buffer_.bytes_,value.buffer_.bytes_}},
-            {{value.view_,{},{{&value.view_->buffer.bytes_,value.view_->buffer.bytes_}}},{value.buffer_.bytes_,{},{}}}};
+        return {{{&value.view_,value.view_},{&value.buffer_.storage_,value.buffer_.storage_}},
+            {{value.view_,{},{{&value.view_->buffer.storage_,value.view_->buffer.storage_}}},{value.buffer_.storage_,{},{}}}};
     }
 };
 #define THREE_NATIVE_ARRAY_OWNER(Type) NativeArrayOwnership nativeArrayOwnership(const Type& array) { return NativeArrayAccess::ownership(array); }
@@ -55,7 +57,6 @@ constexpr std::array<const char*,9> names{"Int8Array","Uint8Array","Int16Array",
 JSValue arg(const Args& args,std::size_t i) { return i<args.size()?args[i]:JSValue{}; }
 double integer(JSValue value) { const auto n=value.toNumber(); return std::isnan(n)?0:std::trunc(n); }
 // ECMA-262 ToClampedIndex: ToIntegerOrInfinity followed by relative clamping.
-// The supported ArrayBuffer model has fixed, non-detachable storage.
 std::size_t clampedIndex(const JSValue& value, std::size_t length) {
     const auto relative = integer(value);
     if (relative < 0) return std::size_t(std::max(double(length) + relative, 0.0));
@@ -179,16 +180,18 @@ JSValue typedMethod(const JSValue& self,const Args& args,const Args& captures) {
         if(name=="fill") {
             // ValidateTypedArray and the initial length precede all coercions.
             // ToNumber(value) is observable even for an empty destination range.
+            NativeArrayAccess::requireAttached(array.buffer);
             const auto length = array.size();
             const auto value = arg(args,0).toNumber();
             const auto start = clampedIndex(arg(args,1),length);
             const auto end = arg(args,2).isUndefined() ? length : clampedIndex(arg(args,2),length);
-            // No further user callbacks occur while writing fixed, attached bytes.
+            NativeArrayAccess::requireAttached(array.buffer);
             // TypedArray::setIndex retains each kind's numeric/clamping conversion.
             for (auto index=start; index<end; ++index) array.setIndex(double(index),value);
             return self;
         }
         if(name=="copyWithin") {
+            NativeArrayAccess::requireAttached(array.buffer);
             const auto length = array.size();
             const auto target = clampedIndex(arg(args,0),length);
             const auto start = clampedIndex(arg(args,1),length);
@@ -200,6 +203,8 @@ JSValue typedMethod(const JSValue& self,const Args& args,const Args& captures) {
         if(name=="set") {
             const auto offset=integer(arg(args,1));
             if(offset<0) throw JSRangeError("TypedArray.set offset is out of bounds");
+            NativeArrayAccess::requireAttached(array.buffer);
+            const auto targetLength=array.size();
             const auto source=arg(args,0);
             if(source.isHostObject(typedTag)) {
                 const auto values=NativeArray_detail::unwrap(source);
@@ -209,11 +214,12 @@ JSValue typedMethod(const JSValue& self,const Args& args,const Args& captures) {
             }
             if(source.isNull()||source.isUndefined()) throw JSTypeError("Cannot convert undefined or null to object");
             const auto length=lengthOf(source.get("length"));
-            if(!std::isfinite(offset)||offset+length>double(array.size())) throw JSRangeError("TypedArray.set source is too large");
+            if(!std::isfinite(offset)||offset+length>double(targetLength)) throw JSRangeError("TypedArray.set source is too large");
             for(double i=0;i<length;++i) array.setIndex(offset+i,source.get(JSValue(i).toString()).toNumber());
             return {};
         }
         if(name=="slice"||name=="subarray") {
+            if(name=="slice") NativeArrayAccess::requireAttached(array.buffer);
             const auto begin=integer(arg(args,0));std::optional<double> end;
             if(!arg(args,1).isUndefined()) end=integer(arg(args,1));
             const auto constructor=self.get("constructor");
@@ -238,14 +244,18 @@ JSValue typedBase() {
         for(unsigned i=0;i<3;++i){
             const char* iteratorNames[]={"keys","values","entries"};
             const auto function=JSValue::function([](const JSValue& self,const Args&,const Args& c)->JSValue{
-                static_cast<void>(kindOf(self)); // TypedArray methods validate their receiver eagerly.
+                static_cast<void>(NativeArray_detail::attachedLength(self));
                 return JSIterator::array(self,static_cast<JSIterator::Kind>(static_cast<unsigned>(c[0].number())));
             },{i},iteratorNames[i],0);
             value.defineProperty(iteratorNames[i],data(function));
             if(i==1)value.defineProperty(JSValue::wellKnownSymbol("iterator"),data(function));
         }
         auto array=JSValue::array();value.defineProperty("toString",data(array.get("toString")));
-        value.defineProperty("join",data(array.get("join")));return value;
+        install(value,"join",[](const JSValue& self,const Args& args,const Args& captures)->JSValue {
+            static_cast<void>(NativeArray_detail::attachedLength(self));
+            return captures[0].call(self,args);
+        },1,{array.get("join")});
+        return value;
     }();
     result.retainForHeapLifetime();cached=JSWeakValue(result);return result;
 }
@@ -272,8 +282,13 @@ JSValue bufferConstructor() {
         d.getter=JSValue::function([](const JSValue& self,const Args&,const Args&)->JSValue {
             return double(arrayBuffer(self).byteLength);
         },{},"get byteLength",0);d.configurable=true;prototype.defineProperty("byteLength",d);
+        d.getter=JSValue::function([](const JSValue& self,const Args&,const Args&)->JSValue {
+            return arrayBuffer(self).isDetached();
+        },{},"get detached",0);prototype.defineProperty("detached",d);
         install(prototype,"slice",[](const JSValue& self,const Args& args,const Args&)->JSValue {
-            const auto buffer=arrayBuffer(self);const auto begin=integer(arg(args,0));std::optional<double> end;
+            const auto buffer=arrayBuffer(self);
+            NativeArrayAccess::requireAttached(buffer);
+            const auto begin=integer(arg(args,0));std::optional<double> end;
             if(!arg(args,1).isUndefined()) end=integer(arg(args,1));
             const auto constructor=self.get("constructor");
             if(!constructor.isUndefined()&&!constructor.isObject()) throw JSTypeError("ArrayBuffer constructor must be an object");
@@ -308,6 +323,7 @@ ArrayBuffer arrayBuffer(const JSValue& value) {
     const auto payload=value.hostPayload(bufferTag);
     return NativeArrayAccess::buffer(payload,value.hasPassiveNativeFinalizer());
 }
+void detachArrayBuffer(const JSValue& value) { arrayBuffer(value).detach(); }
 JSValue NativeArray_detail::wrap(const InterpolantArray& array) {
     if(const auto ordinary=std::get_if<JSValue>(&array.storage())) return *ordinary;
     const auto kind=array.storage().index();
@@ -337,6 +353,13 @@ JSValue NativeArray_detail::wrap(const InterpolantArray& array) {
 }
 bool NativeArray_detail::isNumericProperty(const JSValue& value, const std::string& key) {
     return value.isHostObject(typedTag) && numeric(key);
+}
+std::size_t NativeArray_detail::attachedLength(const JSValue& value) {
+    return select(kindOf(value),[&]<class T> {
+        const auto array=NativeArrayAccess::view<T>(value.hostPayload(typedTag));
+        NativeArrayAccess::requireAttached(array.buffer);
+        return array.size();
+    });
 }
 JSValue NativeArray_detail::constructor(std::size_t kind) { return typedConstructor(kind); }
 InterpolantArray NativeArray_detail::unwrap(const JSValue& value) {

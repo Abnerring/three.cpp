@@ -29,42 +29,58 @@ inline std::size_t toIndex(double value) {
 // Numeric accessors keep JavaScript's read-only storage metadata visible as fields.
 class ReadOnlySize {
   public:
-    ReadOnlySize(const ReadOnlySize&) = default;
-    operator std::size_t() const { return value_; }
+    // A numeric field copied out of its owning handle is a snapshot.
+    ReadOnlySize(const ReadOnlySize& other) : value_(std::size_t(other)) {}
+    operator std::size_t() const { return detached_ && *detached_ ? 0 : value_; }
   private:
-    explicit ReadOnlySize(std::size_t value = 0) : value_(value) {}
+    ReadOnlySize(std::size_t value, const bool& detached) : value_(value), detached_(&detached) {}
     ReadOnlySize& operator=(const ReadOnlySize&) = default;
     std::size_t value_;
+    const bool* detached_ = nullptr;
     friend class ArrayBuffer;
     template <class T, bool Clamped> friend class TypedArray;
 };
 
 class ArrayBuffer {
+    struct Storage {
+        explicit Storage(std::size_t length) : bytes(length) {}
+        std::vector<std::byte> bytes;
+        bool detached = false;
+    };
+    std::shared_ptr<Storage> storage_;
   public:
     ReadOnlySize byteLength;
     explicit ArrayBuffer(std::size_t length = 0)
-        : byteLength(length), bytes_(std::make_shared<std::vector<std::byte>>(length)), passiveStorage_(true) {}
+        : ArrayBuffer(std::make_shared<Storage>(length), true) {}
     template <class N, std::enable_if_t<std::is_arithmetic_v<N> && !std::is_same_v<N, std::size_t>, int> = 0>
     explicit ArrayBuffer(N length) : ArrayBuffer(TypedArray_detail::toIndex(double(length))) {}
-    ArrayBuffer(const ArrayBuffer&) = default;
+    ArrayBuffer(const ArrayBuffer& other) : ArrayBuffer(other.storage_, other.passiveStorage_) {}
     ArrayBuffer& operator=(const ArrayBuffer&) = default;
-    bool sameIdentity(const ArrayBuffer& other) const { return bytes_ == other.bytes_; }
-    const void* identity() const { return bytes_.get(); }
+    bool sameIdentity(const ArrayBuffer& other) const { return storage_ == other.storage_; }
+    const void* identity() const { return storage_.get(); }
+    bool isDetached() const { return storage_->detached; }
+    void detach() const {
+        storage_->detached = true;
+        std::vector<std::byte>().swap(storage_->bytes);
+    }
     ArrayBuffer slice(double begin = 0, std::optional<double> end = std::nullopt) const {
+        requireAttached();
         const auto first = relativeIndex(begin, *this);
         const auto last = end ? relativeIndex(*end, *this) : std::size_t(byteLength);
         ArrayBuffer result(last > first ? last - first : 0);
-        if (result.byteLength) std::memcpy(result.bytes_->data(), bytes_->data() + first,
+        if (result.byteLength) std::memcpy(result.storage_->bytes.data(), storage_->bytes.data() + first,
                                          std::size_t(result.byteLength));
         return result;
     }
   private:
-    std::shared_ptr<std::vector<std::byte>> bytes_;
     // Arbitrary shared_ptr reconstruction is untrusted unless an actual host
     // hook capability is explicitly propagated by NativeArrayAccess.
     bool passiveStorage_ = false;
-    explicit ArrayBuffer(std::shared_ptr<std::vector<std::byte>> bytes, bool passive = false)
-        : byteLength(bytes->size()), bytes_(std::move(bytes)), passiveStorage_(passive) {}
+    explicit ArrayBuffer(std::shared_ptr<Storage> storage, bool passive = false)
+        : storage_(std::move(storage)), byteLength(storage_->bytes.size(), storage_->detached), passiveStorage_(passive) {}
+    void requireAttached() const {
+        if (isDetached()) throw JSTypeError("ArrayBuffer is detached");
+    }
     friend struct NativeArrayAccess;
     static std::size_t relativeIndex(double value, const ArrayBuffer& buffer) {
         return relativeIndex(value, std::size_t(buffer.byteLength));
@@ -103,7 +119,7 @@ template <class T, bool Clamped> class TypedArray {
     template <class N, std::enable_if_t<std::is_arithmetic_v<N> && !std::is_same_v<N, std::size_t>, int> = 0>
     explicit TypedArray(N count) : TypedArray(TypedArray_detail::toIndex(double(count))) {}
     explicit TypedArray(const std::vector<T>& values) : TypedArray(values.size()) {
-        if (!values.empty()) std::memcpy(buffer.bytes_->data(), values.data(),
+        if (!values.empty()) std::memcpy(buffer.storage_->bytes.data(), values.data(),
                                          std::size_t(byteLength));
     }
     template <class U, std::enable_if_t<std::is_arithmetic_v<U> && !std::is_same_v<T, U>, int> = 0>
@@ -113,24 +129,26 @@ template <class T, bool Clamped> class TypedArray {
     TypedArray(std::initializer_list<T> values) : TypedArray(std::vector<T>(values)) {}
     explicit TypedArray(ArrayBuffer storage, double requestedOffset = 0,
                         std::optional<double> count = std::nullopt)
-        : buffer_(std::move(storage)), buffer(buffer_), byteOffset(0), byteLength(0), length(0) {
+        : buffer_(std::move(storage)), buffer(buffer_), byteOffset(0, buffer.storage_->detached),
+          byteLength(0, buffer.storage_->detached), length(0, buffer.storage_->detached) {
         const auto offset = TypedArray_detail::toIndex(requestedOffset);
-        byteOffset = ReadOnlySize(offset);
-        if (offset % sizeof(T) || offset > std::size_t(buffer.byteLength))
+        if (offset % sizeof(T)) throw JSRangeError("TypedArray byteOffset is unaligned");
+        buffer.requireAttached();
+        if (offset > std::size_t(buffer.byteLength))
             throw JSRangeError("TypedArray byteOffset is outside the buffer or unaligned");
         const auto available = std::size_t(buffer.byteLength) - offset;
         if (!count && available % sizeof(T))
             throw JSRangeError("TypedArray buffer byteLength is unaligned");
         const auto size = count ? TypedArray_detail::toIndex(*count) : available / sizeof(T);
         if (size > available / sizeof(T)) throw JSRangeError("TypedArray view exceeds buffer");
-        length = ReadOnlySize(size);
-        byteLength = ReadOnlySize(checkedBytes(size));
+        byteOffset.value_ = offset;
+        length.value_ = size;
+        byteLength.value_ = checkedBytes(size);
         view_ = std::make_shared<View>(buffer, offset, size);
         passiveView_ = true;
     }
     TypedArray(const TypedArray& other)
-        : buffer_(other.buffer_), buffer(buffer_), byteOffset(other.byteOffset),
-          byteLength(other.byteLength), length(other.length), view_(other.view_), passiveView_(other.passiveView_) {}
+        : TypedArray(other.view_) { passiveView_ = other.passiveView_; }
     TypedArray& operator=(const TypedArray& other) {
         buffer_ = other.buffer_;
         byteOffset = other.byteOffset;
@@ -183,16 +201,17 @@ template <class T, bool Clamped> class TypedArray {
     TypedArray slice(double begin = 0, std::optional<double> end = std::nullopt) const {
         const auto source = subarray(begin, end);
         TypedArray result(source.size());
-        if (!source.empty()) std::memcpy(result.buffer.bytes_->data(),
-            source.buffer.bytes_->data() + std::size_t(source.byteOffset),
+        if (!source.empty()) std::memcpy(result.buffer.storage_->bytes.data(),
+            source.buffer.storage_->bytes.data() + std::size_t(source.byteOffset),
             std::size_t(source.byteLength));
         return result;
     }
     template <class U, bool C> void set(const TypedArray<U, C>& source, double offset = 0) {
+        source.buffer.requireAttached();
         const auto start = checkedOffset(offset, source.size());
         if constexpr (std::is_same_v<T, U> && Clamped == C) {
-            if (!source.empty()) std::memmove(buffer.bytes_->data() + std::size_t(byteOffset) + start * sizeof(T),
-                source.buffer.bytes_->data() + std::size_t(source.byteOffset), source.size() * sizeof(T));
+            if (!source.empty()) std::memmove(buffer.storage_->bytes.data() + std::size_t(byteOffset) + start * sizeof(T),
+                source.buffer.storage_->bytes.data() + std::size_t(source.byteOffset), source.size() * sizeof(T));
             return;
         }
         // Snapshot first, including overlapping differently typed views.
@@ -206,6 +225,7 @@ template <class T, bool Clamped> class TypedArray {
         for (std::size_t i = 0; i < source.size(); ++i) store(start + i, double(source[i]));
     }
     void assign(std::size_t count, double value) {
+        buffer.requireAttached();
         if (count != size()) throw JSRangeError("TypedArray storage has fixed length");
         for (std::size_t i = 0; i < count; ++i) store(i, value);
     }
@@ -255,8 +275,9 @@ template <class T, bool Clamped> class TypedArray {
     // Private host-payload reconstruction cannot prove its control-block deleter.
     bool passiveView_ = false;
     explicit TypedArray(std::shared_ptr<View> view)
-        : buffer_(view->buffer), buffer(buffer_), byteOffset(view->offset),
-          byteLength(view->count * sizeof(T)), length(view->count), view_(std::move(view)) {}
+        : buffer_(view->buffer), buffer(buffer_), byteOffset(view->offset, buffer.storage_->detached),
+          byteLength(view->count * sizeof(T), buffer.storage_->detached),
+          length(view->count, buffer.storage_->detached), view_(std::move(view)) {}
     friend struct NativeArrayAccess;
     static std::size_t checkedBytes(std::size_t count) {
         if (count > std::numeric_limits<std::size_t>::max() / sizeof(T))
@@ -267,6 +288,7 @@ template <class T, bool Clamped> class TypedArray {
         return std::isfinite(index) && index >= 0 && std::trunc(index) == index && index < double(size());
     }
     std::size_t checkedOffset(double offset, std::size_t count) const {
+        buffer.requireAttached();
         if (std::isnan(offset)) offset = 0;
         offset = std::trunc(offset);
         if (offset < 0 || offset > double(size()) || !std::isfinite(offset))
@@ -279,13 +301,14 @@ template <class T, bool Clamped> class TypedArray {
     void store(std::size_t index, double value) { storeView(*view_, index, value); }
     static T loadView(const View& view, std::size_t index) {
         T value{};
-        if (index < view.count) std::memcpy(&value, view.buffer.bytes_->data() + view.offset + index * sizeof(T), sizeof(T));
+        if (!view.buffer.isDetached() && index < view.count)
+            std::memcpy(&value, view.buffer.storage_->bytes.data() + view.offset + index * sizeof(T), sizeof(T));
         return value;
     }
     static void storeView(View& view, std::size_t index, double value) {
-        if (index >= view.count) return;
+        if (view.buffer.isDetached() || index >= view.count) return;
         const T result = convert(value);
-        std::memcpy(view.buffer.bytes_->data() + view.offset + index * sizeof(T), &result, sizeof(T));
+        std::memcpy(view.buffer.storage_->bytes.data() + view.offset + index * sizeof(T), &result, sizeof(T));
     }
     static T convert(double value) {
         if constexpr (Clamped) {

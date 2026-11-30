@@ -1,17 +1,22 @@
 #include "core/JSGlobal.h"
+#include "core/JSJobs.h"
 #include "core/JSPromise.h"
+#include "core/NativeArray.h"
 #include "nodes/accessors/StorageBufferNode.h"
 #include "nodes/core/IndexNode.h"
 #include "nodes/tsl/TSLBase.h"
+#include "renderers/common/ReadbackBuffer.h"
 #include "renderers/common/StorageBufferAttribute.h"
 #include "renderers/webgpu/WebGPURenderer.h"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -28,7 +33,7 @@ void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
 }
 
-JSValue await(const JSValue& promise) {
+JSValue observe(const JSValue& promise) {
     require(isNativePromise(promise), "Expected a native promise");
     auto outcome = JSValue::object();
     awaitNativePromise(promise, JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
@@ -42,13 +47,35 @@ JSValue await(const JSValue& promise) {
         state.set("value", args.at(0));
         return {};
     }, {outcome}));
-    drainMicrotasks();
+    return outcome;
+}
+
+void settle(const JSValue& outcome) {
+    using namespace std::chrono_literals;
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!outcome.has("status")) {
+        require(std::chrono::steady_clock::now() < deadline, "Timed out waiting for the native GPU promise");
+        if (hasPendingMicrotasks() && drainMicrotasks() != 0) continue;
+        if (hasPendingHostTasks() && drainHostTasks() != 0) continue;
+        std::this_thread::sleep_for(1ms);
+    }
+}
+
+JSValue await(const JSValue& promise) {
+    const auto outcome = observe(promise);
+    settle(outcome);
     if (outcome.get("status").strictEquals("rejected")) {
         const auto reason = outcome.get("value");
         const auto message = reason.isObject() ? reason.get("message") : reason;
         throw std::runtime_error("Promise rejected with " + message.toString());
     }
-    require(outcome.get("status").strictEquals("fulfilled"), "Expected promise to settle at the microtask checkpoint");
+    return outcome.get("value");
+}
+
+JSValue expectRejected(const JSValue& promise, const char* message) {
+    const auto outcome = observe(promise);
+    settle(outcome);
+    require(outcome.get("status").strictEquals("rejected"), message);
     return outcome.get("value");
 }
 
@@ -83,6 +110,161 @@ void expectStorage(WebGPURenderer& renderer, const JSValue& attribute, bool seco
     }
 }
 
+void expectDetached(const JSValue& buffer, const JSValue& view) {
+    require(buffer.get("byteLength").strictEquals(0), "Old mapped ArrayBuffer still exposes bytes");
+    require(view.get("length").strictEquals(0) && view.get("byteLength").strictEquals(0) &&
+                view.get("0").isUndefined(),
+            "Old mapped Uint32Array still exposes elements");
+}
+
+void expectReadbackBuffer(WebGPURenderer& renderer, const JSValue& attribute) {
+    ReadbackBuffer readback(16);
+    auto target = readback.object();
+    const auto memory = renderer.object().get("info").get("memory");
+    const double baseTotal = memory.get("total").toNumber();
+    const auto expectMemory = [&](int buffers, int bytes) {
+        require(memory.get("readbackBuffers").strictEquals(buffers) &&
+                    memory.get("readbackBuffersSize").strictEquals(bytes) &&
+                    memory.get("total").strictEquals(baseTotal + bytes),
+                "Renderer memory counters differ from the active ReadbackBuffer allocation");
+    };
+    expectMemory(0, 0);
+    require(target.get("buffer").isNull(), "ReadbackBuffer starts unmapped");
+    expectRejected(renderer.getArrayBufferAsync(attribute, target, 2, 4), "Readback accepted an unaligned offset");
+    expectRejected(renderer.getArrayBufferAsync(attribute, target, 0, 6), "Readback accepted an unaligned count");
+    require(await(renderer.getArrayBufferAsync(attribute, target, 8, 8)).strictEquals(target),
+            "Mapped readback did not resolve to the supplied ReadbackBuffer");
+    expectMemory(1, 16);
+
+    const auto uints = nativeGlobalBinding("Uint32Array");
+    const auto firstBuffer = target.get("buffer");
+    const auto firstView = uints.construct({firstBuffer});
+    require(firstView.get("length").strictEquals(2) && firstView.get("0").strictEquals(1004) &&
+                firstView.get("1").strictEquals(1005),
+            "First mapped segment has incorrect length or words");
+    expectRejected(renderer.getArrayBufferAsync(attribute, target, 0, 4), "Readback was allowed while still mapped");
+    require(target.get("buffer").strictEquals(firstBuffer) && firstView.get("0").strictEquals(1004),
+            "Rejected readback disturbed the current mapping");
+
+    readback.release();
+    require(target.get("buffer").isNull(), "release() did not clear the ReadbackBuffer");
+    expectDetached(firstBuffer, firstView);
+    expectMemory(1, 16);
+
+    // The fixed backend reads maxByteLength when allocating the staging buffer.
+    // A released allocation is reused, even if that property changes before the next map.
+    target.set("maxByteLength", 4);
+    constexpr std::size_t storageBytes = storageCount * sizeof(std::uint32_t);
+    require(await(renderer.getArrayBufferAsync(attribute, target, storageBytes - 12)).strictEquals(target),
+            "The ReadbackBuffer did not remap with the default count");
+    expectMemory(1, 16);
+    const auto secondBuffer = target.get("buffer");
+    const auto secondView = uints.construct({secondBuffer});
+    require(!secondBuffer.strictEquals(firstBuffer) && secondView.get("length").strictEquals(3) &&
+                secondView.get("0").strictEquals(1013) && secondView.get("2").strictEquals(1015),
+            "Cached allocation did not return the remaining words in a fresh mapping");
+    expectDetached(firstBuffer, firstView);
+
+    readback.dispose();
+    require(target.get("buffer").isNull(), "dispose() did not clear the ReadbackBuffer");
+    expectDetached(secondBuffer, secondView);
+    expectMemory(0, 0);
+    expectRejected(renderer.getArrayBufferAsync(attribute, target, 0, 8),
+                   "Readback exceeded the reduced capacity after dispose()");
+    readback.dispose();
+    expectRejected(renderer.getArrayBufferAsync(attribute, target, storageBytes, 4),
+                   "Readback exceeded the storage buffer length");
+    readback.dispose();
+
+    require(await(renderer.getArrayBufferAsync(attribute, target, storageBytes - 4, 4)).strictEquals(target),
+            "ReadbackBuffer did not allocate again after dispose()");
+    expectMemory(1, 4);
+    const auto finalView = uints.construct({target.get("buffer")});
+    require(finalView.get("length").strictEquals(1) && finalView.get("0").strictEquals(1015),
+            "ReadbackBuffer did not return a word at the end of the storage buffer");
+    readback.dispose();
+
+    for (const bool dispose : {false, true}) {
+        const auto pending = observe(renderer.getArrayBufferAsync(attribute, target, 0, 4));
+        drainMicrotasks();
+        require(!pending.has("status") && target.get("buffer").isNull(),
+                "GPU readback should still be pending before the host task runs");
+
+        if (dispose) readback.dispose();
+        else readback.release();
+        require(target.get("buffer").isNull(), "Canceling a pending readback exposed a mapping");
+        const auto remap = renderer.getArrayBufferAsync(attribute, target, 4, 4);
+        settle(pending);
+        require(pending.get("status").strictEquals("rejected"),
+                dispose ? "dispose() did not cancel a pending readback" : "release() did not cancel a pending readback");
+        require(await(remap).strictEquals(target), "ReadbackBuffer did not remap after cancellation");
+        const auto remapped = uints.construct({target.get("buffer")});
+        require(remapped.get("length").strictEquals(1) && remapped.get("0").strictEquals(1003),
+                "A canceled readback disturbed the new mapping");
+        readback.release();
+    }
+    readback.dispose();
+    expectMemory(0, 0);
+}
+
+void expectReadbackSubmissionOrder(WebGPURenderer& renderer, const JSValue& attribute, const JSValue& compute) {
+    constexpr auto wordBytes = sizeof(std::uint32_t);
+    const auto beforeWrite = renderer.getArrayBufferAsync(attribute, nullptr, 0, wordBytes);
+    renderer.compute(compute);
+    const auto afterWrite = renderer.getArrayBufferAsync(attribute, nullptr, 0, wordBytes);
+
+    const auto uints = nativeGlobalBinding("Uint32Array");
+    const auto before = uints.construct({await(beforeWrite)});
+    const auto after = uints.construct({await(afterWrite)});
+    require(before.get("0").strictEquals(1002), "The earlier copy saw the later compute write");
+    require(after.get("0").strictEquals(1003), "The later copy missed the compute write");
+}
+
+void expectReadbackAllocationReentry(WebGPURenderer& renderer, const JSValue& attribute) {
+    ReadbackBuffer readback(8);
+    auto target = readback.object();
+    // Register memory accounting without allocating a staging buffer.
+    expectRejected(renderer.getArrayBufferAsync(attribute, target, 2, 4), "Unaligned readback offset was accepted");
+    const auto state = JSValue::object();
+    JSPropertyDescriptor descriptor;
+    descriptor.configurable = true;
+    descriptor.getter = JSValue::function(+[](const JSValue& receiver, const Args&, const Args& captures) -> JSValue {
+        auto target = receiver;
+        JSPropertyDescriptor capacity;
+        capacity.value = 8;
+        capacity.writable = capacity.enumerable = capacity.configurable = true;
+        target.defineProperty("maxByteLength", capacity);
+        call(target, "dispose");
+        auto state = captures[2];
+        state.set("nested", call(captures[0], "getArrayBufferAsync", {captures[1], target, 4, 4}));
+        return 8;
+    }, {renderer.object(), attribute, state});
+    target.defineProperty("maxByteLength", descriptor);
+
+    expectRejected(renderer.getArrayBufferAsync(attribute, target, 0, 4),
+                   "A readback disposed during allocation completed");
+    require(await(state.get("nested")).strictEquals(target), "Readback allocation reentry did not return the target");
+    const auto buffer = target.get("buffer");
+    const auto words = nativeGlobalBinding("Uint32Array").construct({buffer});
+    require(words.get("length").strictEquals(1) && words.get("0").strictEquals(1003),
+            "The canceled allocation disturbed the nested mapping");
+    readback.release();
+    require(target.get("buffer").isNull(), "release() did not clear the nested mapping");
+    expectDetached(buffer, words);
+    readback.dispose();
+}
+
+void expectDetachedReadbackTarget(WebGPURenderer& renderer, const JSValue& attribute) {
+    const auto buffer = nativeArrayBufferConstructor().construct({4});
+    const auto pending = renderer.getArrayBufferAsync(attribute, buffer, 0, 4);
+    detachArrayBuffer(buffer);
+    const auto reason = expectRejected(pending, "Readback completed after the target detached");
+    require(reason.get("name").strictEquals("TypeError"), "A detached target must reject with TypeError");
+    const auto emptyReason = expectRejected(renderer.getArrayBufferAsync(attribute, buffer, 0, 0),
+                                            "An empty readback completed into a detached target");
+    require(emptyReason.get("name").strictEquals("TypeError"), "An empty readback still requires an attached target");
+}
+
 void run(bool validation) {
     VulkanRendererParameters parameters;
     parameters.width = parameters.height = 8;
@@ -112,7 +294,19 @@ void run(bool validation) {
         }, {compute, rendererObject, initState})});
 
     const auto pipelinesBefore = backend.getInfo().computePipelines;
-    renderer.compute(compute);
+    {
+        ReadbackBuffer readback(4);
+        const auto target = readback.object();
+        expectRejected(renderer.getArrayBufferAsync(attribute, target, 0, 4), "Readback of unuploaded storage succeeded");
+        require(target.get("_mapped").strictEquals(false) && target.get("buffer").isNull(),
+                "Readback of unuploaded storage left the target mapped");
+        renderer.compute(compute);
+        require(await(renderer.getArrayBufferAsync(attribute, target, 0, 4)).strictEquals(target),
+                "The readback target could not be reused after uploading the storage attribute");
+        const auto words = nativeGlobalBinding("Uint32Array").construct({target.get("buffer")});
+        require(words.get("0").strictEquals(1001), "Retry did not read the uploaded GPU storage");
+        readback.dispose();
+    }
     expectStorage(renderer, attribute, false);
     const auto pipelinesAfter = backend.getInfo().computePipelines;
     require(pipelinesAfter == pipelinesBefore + 1, "The first dispatch did not build a GPU compute pipeline");
@@ -132,6 +326,10 @@ void run(bool validation) {
     require(targetWords.get("0").strictEquals(1004) && targetWords.get("1").strictEquals(1005) &&
                 targetWords.get("2").strictEquals(19),
             "Partial readback did not preserve the rest of the target");
+    expectReadbackBuffer(renderer, attribute);
+    expectReadbackAllocationReentry(renderer, attribute);
+    expectDetachedReadbackTarget(renderer, attribute);
+    expectReadbackSubmissionOrder(renderer, attribute, compute);
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }
 } // namespace

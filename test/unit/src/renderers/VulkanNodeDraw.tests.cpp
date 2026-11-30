@@ -18,12 +18,14 @@
 #include "textures/DataTexture.h"
 
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -59,13 +61,19 @@ JSValue await(const JSValue& promise) {
             state.set("error", args.at(0));
             return {};
         }, {result}));
-    drainMicrotasks();
+    using namespace std::chrono_literals;
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!result.has("value") && !result.has("error")) {
+        require(std::chrono::steady_clock::now() < deadline, "Timed out waiting for the native GPU promise");
+        if (hasPendingMicrotasks() && drainMicrotasks() != 0) continue;
+        if (hasPendingHostTasks() && drainHostTasks() != 0) continue;
+        std::this_thread::sleep_for(1ms);
+    }
     const auto error = result.get("error");
     if (!error.isUndefined()) {
         throw std::runtime_error("Promise rejected: " +
             (error.isObject() ? error.get("message") : error).toString());
     }
-    require(result.has("value"), "Expected the promise to settle after draining microtasks");
     return result.get("value");
 }
 

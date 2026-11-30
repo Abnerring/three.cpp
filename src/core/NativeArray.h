@@ -7,6 +7,8 @@ JSValue nativeArrayBuffer(const ArrayBuffer& buffer);
 // Stable intrinsic binding, independent of prototype.constructor mutation.
 JSValue nativeArrayBufferConstructor();
 ArrayBuffer arrayBuffer(const JSValue& value);
+// Releases the shared backing store and invalidates all existing views.
+void detachArrayBuffer(const JSValue& value);
 struct NativeArrayOwnership {
     std::vector<JSNativeOwnerEdge> edges;
     std::vector<JSNativeOwnerNode> nodes;
@@ -22,6 +24,7 @@ namespace NativeArray_detail {
 // Integer-indexed objects terminate lookup for canonical numeric keys, even
 // when the index has no own descriptor. Proxies are handled by their target.
 bool isNumericProperty(const JSValue& value, const std::string& key);
+std::size_t attachedLength(const JSValue& value);
 JSValue constructor(std::size_t kind);
 JSValue wrap(const InterpolantArray& array);
 InterpolantArray unwrap(const JSValue& value);

@@ -1726,7 +1726,7 @@ JSValue JSValue::iteratorNext(unsigned brand) const {
         // property shadows the prototype getter. Array.prototype.values borrowed
         // onto a typed array follows this same branch.
         const auto length=target.isHostObject("three.AnimationArray")
-            ? static_cast<std::uint64_t>(NativeArray_detail::unwrap(target).size()) : arrayLikeLength(target);
+            ? static_cast<std::uint64_t>(NativeArray_detail::attachedLength(target)) : arrayLikeLength(target);
         if(index>=length)return finish();
         cursor->index=index+1;
         if(iterator.kind==0)return result(index,false);
