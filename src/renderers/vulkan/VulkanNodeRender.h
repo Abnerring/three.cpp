@@ -2,6 +2,7 @@
 
 #include "renderers/vulkan/VulkanCompute.h"
 #include <array>
+#include <optional>
 #include <string>
 
 // The backend reads the interface of both SPIR-V entry points. Attribute names
@@ -28,6 +29,10 @@ struct VulkanNodeRender {
         bool multisampled = false;
         bool discardColor = false, discardDepth = false, discardStencil = false;
     };
+    struct Viewport {
+        std::array<double, 4> rectangle;
+        double minDepth = 0, maxDepth = 1;
+    };
     struct Draw {
         std::span<const std::uint32_t> vertex, fragment;
         std::string vertexEntry = "main", fragmentEntry = "main";
@@ -43,6 +48,7 @@ struct VulkanNodeRender {
         // Entries follow render target order. Undefined entries inherit material blending.
         // An empty span applies material blending to every attachment.
         std::span<const JSValue> attachmentBlendModes;
+        std::optional<Viewport> viewport;
     };
 
     static void setRenderTarget(VulkanRenderer& renderer, const JSValue& target,

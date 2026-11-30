@@ -1,6 +1,7 @@
 #include "renderers/webgpu/nodes/WGSLNodeBuilder.h"
 
 #include "constants.h"
+#include "nodes/accessors/Camera.h"
 #include "nodes/code/ExpressionNode.h"
 #include "nodes/core/NodeBuilder.h"
 #include "nodes/core/VarNode.h"
@@ -297,6 +298,7 @@ std::string getBindings(const JSValue& builder, std::initializer_list<const char
     std::string declarations;
     std::vector<std::vector<std::string>> fieldNames;
     std::vector<std::string> textureNames;
+    std::vector<std::string> uniformArrayNames;
     for (const auto& [uniform, stage] : uniforms) {
         const auto node = uniform.get("node");
         const auto inputType = uniform.get("type").toString();
@@ -352,6 +354,22 @@ std::string getBindings(const JSValue& builder, std::initializer_list<const char
                 declarations += structBinding(name, "\tvalue : array< " + type + " >", access, groupIndex, binding);
             }
             storageBindings->push_back({groupIndex, binding, attribute, readOnly});
+        } else if (inputType == "buffer" && node.get("isArrayBufferNode").strictEquals(true)) {
+            if (std::find(uniformArrayNames.begin(), uniformArrayNames.end(), name) != uniformArrayNames.end()) continue;
+            uniformArrayNames.push_back(name);
+            const auto type = node.get("bufferType").toString();
+            const auto layout = uniformLayout(type);
+            const auto stride = alignTo(layout.size(), layout.alignment());
+            const auto count = node.get("bufferCount").toNumber();
+            if (!(count > 0) || count > std::numeric_limits<std::uint32_t>::max() ||
+                count != std::trunc(count) || stride % 16 != 0)
+                throw std::invalid_argument("WGSLNodeBuilder: invalid uniform array size or stride");
+            const auto arrayCount = static_cast<std::uint32_t>(count);
+            const auto binding = group.nextBinding++;
+            declarations += structBinding(name, "\tvalue : array< " + typeName(type) + ", " +
+                std::to_string(arrayCount) + " >", "uniform", groupIndex, binding);
+            uniformBindings.push_back({groupIndex, binding, stride * arrayCount, {{node, type, 0, arrayCount}}});
+            fieldNames.emplace_back();
         } else {
             const auto layout = uniformLayout(inputType);
             if (group.uniformMembers.empty()) {
@@ -366,7 +384,8 @@ std::string getBindings(const JSValue& builder, std::initializer_list<const char
             fieldNames[group.uniformIndex].push_back(name);
             auto& binding = uniformBindings[group.uniformIndex];
             const auto offset = alignTo(binding.byteSize, layout.alignment());
-            binding.fields.push_back({node, inputType, offset});
+            binding.fields.push_back({node, inputType, offset, 0,
+                group.name == "cameraIndex" && name == CameraNames::kIndexName && inputType == CameraNames::kIndexType});
             binding.byteSize = offset + layout.size();
             group.uniformAlignment = std::max(group.uniformAlignment, layout.alignment());
             group.uniformMembers += "\t" + name + " : " + typeName(inputType);
@@ -771,6 +790,25 @@ std::vector<std::byte> WGSLComputeUniformBinding::bytes() const {
     for (const auto& field : fields) {
         const auto value = field.node.get("value");
         const auto layout = uniformLayout(field.type);
+        const bool integer = field.type == "uint" || field.type == "int" ||
+            field.type.starts_with("uvec") || field.type.starts_with("ivec");
+        const auto writeWord = [&](std::byte* destination, double number) {
+            if (integer) {
+                const auto word = toUint32(number);
+                std::memcpy(destination, &word, sizeof(word));
+            } else {
+                const auto word = static_cast<float>(number);
+                std::memcpy(destination, &word, sizeof(word));
+            }
+        };
+        if (field.arrayCount) {
+            const auto words = field.arrayCount * alignTo(layout.size(), layout.alignment()) / sizeof(float);
+            if (value.get("length").toNumber() != static_cast<double>(words))
+                throw std::invalid_argument("WGSLNodeBuilder: uniform array size changed after shader creation");
+            for (std::size_t i = 0; i < words; ++i)
+                writeWord(result.data() + field.offset + i * sizeof(float), value.get(JSValue(i)).toNumber());
+            continue;
+        }
         for (std::size_t column = 0; column < layout.columns; ++column) {
             for (std::size_t row = 0; row < layout.rows; ++row) {
                 auto component = value;
@@ -780,15 +818,8 @@ std::vector<std::byte> WGSLComputeUniformBinding::bytes() const {
                     component = value.get(field.type == "color" ? std::string("rgb").substr(row, 1) :
                                                                std::string("xyzw").substr(row, 1));
                 }
-                const auto number = component.toNumber();
                 auto* destination = result.data() + field.offset + column * layout.columnStride() + row * 4;
-                if (field.type == "uint" || field.type == "int" || field.type.starts_with("uvec") || field.type.starts_with("ivec")) {
-                    const auto word = toUint32(number);
-                    std::memcpy(destination, &word, sizeof(word));
-                } else {
-                    const auto word = static_cast<float>(number);
-                    std::memcpy(destination, &word, sizeof(word));
-                }
+                writeWord(destination, component.toNumber());
             }
         }
     }

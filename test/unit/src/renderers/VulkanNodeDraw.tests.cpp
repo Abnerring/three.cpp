@@ -1,9 +1,12 @@
+#include "cameras/ArrayCamera.h"
 #include "cameras/OrthographicCamera.h"
 #include "core/JSGlobal.h"
 #include "core/JSPromise.h"
 #include "core/RenderTarget.h"
 #include "geometries/PlaneGeometry.h"
 #include "materials/nodes/MeshBasicNodeMaterial.h"
+#include "math/Vector4.h"
+#include "nodes/accessors/Camera.h"
 #include "nodes/accessors/CubeTextureNode.h"
 #include "nodes/accessors/Position.h"
 #include "nodes/accessors/StorageBufferNode.h"
@@ -141,6 +144,82 @@ void runPositionNode(WebGPURenderer& renderer, const JSValue& camera) {
     pixels = renderer.vulkanBackend().readPixels();
     expectPixel(pixels, 12, black, "Left sample after the uniform changed");
     expectPixel(pixels, 34, blue, "positionNode used the updated uniform");
+}
+
+void runArrayCamera(WebGPURenderer& renderer, const JSValue& singleCamera) {
+    auto left = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+    auto right = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+    left.set("viewport", nativeVector4Constructor().construct({0, 2, 22, 26}));
+    right.set("viewport", nativeVector4Constructor().construct({26, 13, 20, 30}));
+    call(left.get("position"), "set", {0, 0, 3});
+    call(right.get("position"), "set", {.5, 0, 3});
+    call(left, "updateMatrixWorld");
+    call(right, "updateMatrixWorld");
+    call(right.get("layers"), "enable", {1});
+    auto cameras = JSValue::array();
+    call(cameras, "push", {left, right});
+    const auto camera = nativeArrayCameraConstructor().construct({cameras});
+    call(camera.get("layers"), "enable", {1});
+    call(camera.get("position"), "set", {10, 0, 3});
+
+    const auto tsl = nativeTSLBase();
+    const auto index = tsl.get("float").call({}, {nativeCameraBinding("cameraIndex")});
+    const auto viewportX = nativeCameraBinding("cameraViewport").get("x");
+    const auto positionX = nativeCameraBinding("cameraPosition").get("x");
+    const auto color = tsl.get("vec4").call({}, {
+        call(index, "oneMinus"), call(viewportX, "div", {26}), call(positionX, "mul", {2}), 1});
+    const auto geometry = nativePlaneGeometryConstructor().construct({.45, .4});
+    auto mesh = quad(geometry, color, 0, 0, 0);
+    const auto secondMesh = quad(geometry, color, 0, 0, 1);
+    secondMesh.get("position").set("y", -.6);
+    const auto greenNode = tsl.get("vec4").call({}, {0, 1, 0, 1});
+    const auto mask = quad(geometry, greenNode, .5, 0, 1);
+    mask.get("position").set("y", .6);
+    call(mask.get("layers"), "set", {1});
+    auto culled = quad(geometry, greenNode, 30, 0, 0);
+    culled.set("onBeforeRender", JSValue::function(
+        +[](const JSValue&, const Args&, const Args&) -> JSValue {
+            throw std::runtime_error("A mesh outside both subcamera frustums reached onBeforeRender");
+        }));
+    const auto scene = nativeSceneConstructor().construct();
+    call(scene, "add", {mesh, secondMesh, mask, culled});
+
+    auto calls = JSValue::object();
+    for (const auto* name : {"onBeforeRender", "onAfterRender"}) {
+        calls.set(name, 0);
+        mesh.set(name, JSValue::function(
+            +[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+                require(args[2].strictEquals(captures[0]), "ArrayCamera callback used a subcamera");
+                auto calls = captures[1];
+                calls.set(captures[2], calls.get(captures[2]).toNumber() + 1);
+                return {};
+            }, {camera, calls, name}));
+    }
+
+    const auto stats = renderer.object().get("info").get("render");
+    const auto drawCalls = stats.get("drawCalls").toNumber();
+    renderer.render(scene, camera);
+    const auto pixels = renderer.vulkanBackend().readPixels();
+    expectPixel(pixels, 11, 15, red, "Left ArrayCamera viewport and camera index");
+    expectPixel(pixels, 31, 28, {0, 255, 255}, "Right ArrayCamera matrices and uniforms");
+    expectPixel(pixels, 31, 37, {0, 255, 255}, "Rebuilt program keeps right cameraPosition");
+    expectPixel(pixels, 36, 28, black, "Right subcamera view shifted the common mesh left");
+    expectPixel(pixels, 36, 19, green, "Layer 1 only in the right subcamera");
+    expectPixel(pixels, 17, 7, black, "Layer 1 absent in the left subcamera");
+    require(stats.get("drawCalls").toNumber() - drawCalls == 5, "ArrayCamera draw count should count each view");
+    require(calls.get("onBeforeRender").strictEquals(1) && calls.get("onAfterRender").strictEquals(1),
+            "ArrayCamera should call each object callback once");
+
+    // Reuse the material and views after changing a matrix and camera position.
+    right.get("position").set("x", 0);
+    call(right, "updateMatrixWorld");
+    renderer.render(scene, camera);
+    expectPixel(renderer.vulkanBackend().readPixels(), 36, 28, green, "Updated right ArrayCamera view and position");
+
+    const auto next = nativeSceneConstructor().construct();
+    call(next, "add", {quad(nativePlaneGeometryConstructor().construct({3, 3}), greenNode, 0, 0, 0)});
+    renderer.render(next, singleCamera);
+    expectPixel(renderer.vulkanBackend().readPixels(), 47, 0, green, "ArrayCamera viewport restored after render");
 }
 
 void setTexel(JSValue bytes, std::size_t index, RGB rgb) {
@@ -1455,6 +1534,7 @@ void run(bool validation) {
     expectPixel(pixels, 20, green, "Overlap with second mesh in front");
 
     runPositionNode(renderer, camera);
+    runArrayCamera(renderer, camera);
     runTextureMap(renderer, camera);
     runTextureLoad(renderer, camera);
     runComputeTexture(renderer, camera);

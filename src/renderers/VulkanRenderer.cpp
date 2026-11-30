@@ -3451,13 +3451,20 @@ struct VulkanRenderer::Impl {
         return {{static_cast<std::int32_t>(left), static_cast<std::int32_t>(nodeCoordinates || active->managedAttachment ? bottom : height - top)},
                 {static_cast<std::uint32_t>(right - left), static_cast<std::uint32_t>(top - bottom)}};
     }
-    void applyViewportAndScissor(bool nodeCoordinates = false) {
+    void applyViewportAndScissor(bool nodeCoordinates = false,
+                                 const VulkanNodeRender::Viewport* overrideViewport = nullptr) {
         if (!recording) return;
-        const auto x = std::trunc(gpuViewport.x), bottom = std::trunc(gpuViewport.y);
-        const auto w = std::min(std::trunc(gpuViewport.z), double(maxViewportDimensions[0]));
-        const auto h = std::min(std::trunc(gpuViewport.w), double(maxViewportDimensions[1]));
+        const auto rectangleValues = overrideViewport ? overrideViewport->rectangle :
+            std::array<double, 4>{gpuViewport.x, gpuViewport.y, gpuViewport.z, gpuViewport.w};
+        const auto x = std::trunc(rectangleValues[0]), bottom = std::trunc(rectangleValues[1]);
+        const auto w = std::min(std::trunc(rectangleValues[2]), double(maxViewportDimensions[0]));
+        const auto h = std::min(std::trunc(rectangleValues[3]), double(maxViewportDimensions[1]));
         if (!std::isfinite(x) || !std::isfinite(bottom) || !std::isfinite(w) || !std::isfinite(h))
             throw std::invalid_argument("Viewport components must be finite");
+        const auto minDepth = overrideViewport ? overrideViewport->minDepth : 0;
+        const auto maxDepth = overrideViewport ? overrideViewport->maxDepth : 1;
+        if (!(0 <= minDepth && minDepth <= maxDepth && maxDepth <= 1))
+            throw std::invalid_argument("Viewport depth limits must be ordered between zero and one");
         auto rectangle = scissorRectangle(nodeCoordinates);
         VkViewport viewport{0, 0, 1, 1, 0, 1};
         if (w > 0 && h > 0) {
@@ -3467,7 +3474,8 @@ struct VulkanRenderer::Impl {
                 x + w > viewportBounds[1] || y + h > viewportBounds[1])
                 throw std::invalid_argument("Viewport exceeds Vulkan device coordinate bounds");
             viewport = {static_cast<float>(x), static_cast<float>(flipY ? y + h : y),
-                        static_cast<float>(w), static_cast<float>(flipY ? -h : h), 0, 1};
+                        static_cast<float>(w), static_cast<float>(flipY ? -h : h),
+                        static_cast<float>(minDepth), static_cast<float>(maxDepth)};
         } else {
             // Vulkan disallows zero viewport width. An empty draw scissor has
             // the same rasterization result while clears retain their own box.

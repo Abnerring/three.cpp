@@ -20,6 +20,8 @@ struct WGSLComputeUniformField {
     JSValue node;
     std::string type;
     std::size_t offset;
+    std::size_t arrayCount = 0;
+    bool cameraIndex = false;
 };
 
 struct WGSLComputeUniformBinding {

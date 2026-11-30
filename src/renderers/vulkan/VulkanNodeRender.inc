@@ -1360,7 +1360,7 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::P
         const auto pipeline = managedProgramPipeline(snapshot, *draw->gpu, command.mode, vertexBindings, vertexAttributes);
         managedProgramPrepared.push_back(draw);
         for (const auto& buffer : draw->buffers) buffer->usedEpoch = recordingEpoch;
-        applyViewportAndScissor(true);
+        applyViewportAndScissor(true, command.viewport ? &*command.viewport : nullptr);
         api.vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         // Reapply the renderer pass value because each draw records a new Vulkan pass.
         auto blendConstants = pass.blendConstants;

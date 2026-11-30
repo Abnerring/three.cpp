@@ -5,6 +5,7 @@
 #include "core/NativeArray.h"
 #include "core/RenderTarget.h"
 #include "math/Frustum.h"
+#include "math/FrustumArray.h"
 #include "math/Matrix4.h"
 #include "math/Vector4.h"
 #include "nodes/core/ContextNode.h"
@@ -25,6 +26,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <optional>
@@ -185,6 +187,13 @@ struct Renderer::State {
         void bind(VulkanRenderer& backend) const { VulkanNodeRender::setRenderTarget(backend, target, face, mip); }
     };
 
+    struct ViewState {
+        double pixelRatio = 1;
+        double minDepth = 0;
+        double maxDepth = 1;
+        std::optional<VulkanNodeRender::Viewport> viewport;
+    };
+
     State(VulkanRendererParameters parameters, VulkanRenderer* backend) : parameters(parameters), backend(backend) {}
 
     static std::shared_ptr<State> lock(const JSValue& token) {
@@ -257,7 +266,7 @@ struct Renderer::State {
 
     void drawObject(const JSValue& renderer, const JSValue& scene, const JSValue& camera,
                     const JSValue& item, const JSValue& lights, const RenderTargetSelection& target,
-                    VulkanNodeRender::PassState& pass) {
+                    VulkanNodeRender::PassState& pass, ViewState& views) {
 #ifdef THREECPP_HAS_NATIVE_TINT
         const auto object = item.get("object");
         const auto geometry = item.get("geometry");
@@ -297,7 +306,13 @@ struct Renderer::State {
                     frame.objectReference = object;
                     frame.material = material;
                     frame.compute = nullptr;
-                    (frame.*method)(node);
+                    if (method == &NodeFrame::updateNode && node.get("isArrayBufferNode").strictEquals(true) &&
+                        node.get("name").strictEquals("cameraPositions")) {
+                        // Building another program in this render allocates a fresh camera position array.
+                        call(node, "update", {frame.object()});
+                    } else {
+                        (frame.*method)(node);
+                    }
                 });
             };
             update(program.updateBeforeNodes, &NodeFrame::updateBeforeNode);
@@ -308,9 +323,18 @@ struct Renderer::State {
                 attributes.push_back({attribute.location, attribute.name, attribute.attribute});
             std::vector<std::vector<std::byte>> bytes;
             std::vector<VulkanNodeRender::UniformBinding> uniforms;
+            std::vector<std::byte*> cameraIndexes;
+            const bool arrayCamera = camera.get("isArrayCamera").toBoolean();
             bytes.reserve(program.uniformBindings.size());
-            for (const auto& uniform : program.uniformBindings)
-                uniforms.push_back({uniform.group, uniform.binding, bytes.emplace_back(uniform.bytes())});
+            for (const auto& uniform : program.uniformBindings) {
+                auto& data = bytes.emplace_back(uniform.bytes());
+                uniforms.push_back({uniform.group, uniform.binding, data});
+                if (arrayCamera) {
+                    for (const auto& field : uniform.fields) {
+                        if (field.cameraIndex) cameraIndexes.push_back(data.data() + field.offset);
+                    }
+                }
+            }
             std::vector<VulkanNodeRender::TextureBinding> textures;
             textures.reserve(program.textureBindings.size() * 2);
             for (const auto& binding : program.textureBindings) {
@@ -343,12 +367,36 @@ struct Renderer::State {
             command.start = static_cast<std::uint32_t>(byteIndex(start));
             command.count = static_cast<std::uint32_t>(byteIndex(end - start));
             command.frontFaceCW = call(object.get("matrixWorld"), "determinant").toNumber() < 0;
-            target.bind(*backend);
-            VulkanNodeRender::draw(*backend, command, pass);
             const auto stats = renderer.get("info").get("render");
-            increment(stats, "drawCalls");
-            auto counters = stats;
-            counters.set("triangles", stats.get("triangles").toNumber() + command.count / 3);
+            const auto draw = [&] {
+                target.bind(*backend);
+                VulkanNodeRender::draw(*backend, command, pass);
+                increment(stats, "drawCalls");
+                auto counters = stats;
+                counters.set("triangles", stats.get("triangles").toNumber() + command.count / 3);
+            };
+            const auto cameras = arrayCamera ? camera.get("cameras") : JSValue{};
+            if (arrayCamera && cameras.length() > 0) {
+                const auto layers = object.get("layers");
+                for (std::uint32_t i = 0; i < cameras.length(); ++i) {
+                    const auto subCamera = cameras.get(JSValue(i));
+                    if (!call(layers, "test", {subCamera.get("layers")}).toBoolean()) continue;
+                    const auto viewport = subCamera.get("viewport");
+                    if (viewport.toBoolean()) {
+                        const auto scale = [&](const char* component) {
+                            return std::floor(viewport.get(component).toNumber() * views.pixelRatio);
+                        };
+                        views.viewport = VulkanNodeRender::Viewport{{scale("x"), scale("y"),
+                            scale("width"), scale("height")}, views.minDepth, views.maxDepth};
+                    }
+                    command.viewport = views.viewport;
+                    for (auto* index : cameraIndexes) std::memcpy(index, &i, sizeof(i));
+                    draw();
+                }
+            } else {
+                command.viewport = views.viewport;
+                draw();
+            }
             update(program.updateAfterNodes, &NodeFrame::updateAfterNode);
         }
         call(object, "onAfterRender", callback);
@@ -360,6 +408,7 @@ struct Renderer::State {
         (void)lights;
         (void)target;
         (void)pass;
+        (void)views;
         throw std::logic_error("TSL drawing requires the native Tint compiler");
 #endif
     }
@@ -368,8 +417,9 @@ struct Renderer::State {
         if (renderer.get("_initialized").strictEquals(false))
             throw std::logic_error("THREE.Renderer: .render() called before the backend is initialized. Use \"await renderer.init();\" before rendering.");
         if (renderer.get("_isDeviceLost").strictEquals(true)) return {};
-        if (camera.get("isArrayCamera").toBoolean())
-            throw std::logic_error("Vulkan node drawing does not yet support ArrayCamera");
+        const bool arrayCamera = camera.get("isArrayCamera").toBoolean();
+        if (arrayCamera && camera.get("isMultiViewCamera").strictEquals(true))
+            throw std::logic_error("Vulkan ArrayCamera drawing does not yet support hardware multiview");
 
         struct Restore {
             State& state;
@@ -400,12 +450,39 @@ struct Renderer::State {
         const auto inspector = renderer.get("inspector");
         const RenderTargetSelection target{call(renderer, "getRenderTarget"), call(renderer, "getMRT"),
             framebufferIndex(renderer.get("_activeCubeFace")), framebufferIndex(renderer.get("_activeMipmapLevel"))};
+        ViewState views;
+        if (arrayCamera) {
+            if (target.target.isObject()) {
+                const auto depthTexture = target.target.get("depthTexture");
+                if ((target.target.get("depthBuffer").toBoolean() || target.target.get("stencilBuffer").toBoolean()) &&
+                    target.target.get("depth").toNumber() > 1 && (target.target.get("useArrayDepthTexture").toBoolean() ||
+                        (depthTexture.isObject() && depthTexture.get("image").get("depth").toNumber() > 1)))
+                    throw std::logic_error("Vulkan ArrayCamera drawing does not yet support layered depth targets");
+                const auto viewport = target.target.get("viewport");
+                const auto minDepth = viewport.get("minDepth"), maxDepth = viewport.get("maxDepth");
+                if (!minDepth.isUndefined()) views.minDepth = minDepth.toNumber();
+                if (!maxDepth.isUndefined()) views.maxDepth = maxDepth.toNumber();
+            }
+            if ((!target.target.isObject() || target.target.get("isPostProcessingRenderTarget").strictEquals(true)) &&
+                renderer.get("getPixelRatio").isCallable())
+                views.pixelRatio = call(renderer, "getPixelRatio").toNumber();
+        }
         call(inspector, "beginRender", {timestamp, scene, camera, target.target});
         if (scene.get("matrixWorldAutoUpdate").strictEquals(true)) call(scene, "updateMatrixWorld");
         const auto coordinates = renderer.get("coordinateSystem");
         if (!camera.get("coordinateSystem").strictEquals(coordinates)) {
             camera.set("coordinateSystem", coordinates);
+            if (arrayCamera) {
+                forEach(camera.get("cameras"), [&](JSValue subCamera) {
+                    subCamera.set("coordinateSystem", coordinates);
+                });
+            }
             call(camera, "updateProjectionMatrix");
+            if (arrayCamera) {
+                forEach(camera.get("cameras"), [&](const JSValue& subCamera) {
+                    call(subCamera, "updateProjectionMatrix");
+                });
+            }
         }
         if (camera.get("parent").isNull() && camera.get("matrixWorldAutoUpdate").strictEquals(true))
             call(camera, "updateMatrixWorld");
@@ -415,8 +492,9 @@ struct Renderer::State {
         call(sceneRef, "onBeforeRender", {renderer, scene, camera, target.target});
         const auto projection = nativeMatrix4Constructor().construct();
         call(projection, "multiplyMatrices", {camera.get("projectionMatrix"), camera.get("matrixWorldInverse")});
-        const auto frustum = nativeFrustumConstructor().construct();
-        call(frustum, "setFromProjectionMatrix", {projection, coordinates, camera.get("reversedDepth")});
+        const auto frustum = arrayCamera ? nativeFrustumArrayConstructor().construct() : nativeFrustumConstructor().construct();
+        if (arrayCamera) call(frustum, "setFromArrayCamera", {camera});
+        else call(frustum, "setFromProjectionMatrix", {projection, coordinates, camera.get("reversedDepth")});
         call(lists, "update", {JSValue(frame.frameId)});
         const auto list = call(lists, "get", {scene, camera, renderer.get("lighting")});
         call(list, "begin");
@@ -455,7 +533,7 @@ struct Renderer::State {
         for (const auto* bucket : {"opaque", "transparent"}) {
             if (!renderer.get(bucket).strictEquals(true)) continue;
             forEach(list.get(bucket), [&](const JSValue& item) {
-                drawObject(renderer, sceneRef, camera, item, lights, target, pass);
+                drawObject(renderer, sceneRef, camera, item, lights, target, pass, views);
             });
         }
         target.bind(*backend);

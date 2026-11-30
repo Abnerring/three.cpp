@@ -1,3 +1,9 @@
+# 2026-12-01 现代 Vulkan ArrayCamera 同目标绘制
+
+- 共用一次场景遍历和排序。FrustumArray 裁剪使用子相机视锥并集。对象回调和节点准备使用父相机。每个通过图层过滤的子相机设置当前视口和 cameraIndex 后绘制。
+- WGSL 接入按类型填充的 uniformArray 数据。相机位置沿用固定版 Camera.js 的更新回调，绘制准备会刷新同一 render 内重建的相机位置数组。
+- Windows 节点绘制及计算、Khronos 同步验证、四项 CTest 和移植审计通过。接下来处理 ArrayCamera 的分层深度目标回放。硬件多视图、现代 3D 目标和显式分层深度仍待移植。
+
 # 2026-12-01 现代 Vulkan 分层 MSAA 与显式深度 mip
 
 - 四倍 MSAA 数组层和立方体面各自保留颜色附件。逐附件解析写入当前选中的层或面，关闭解析时保留已有颜色纹理。隐式深度默认在各层间共享，useArrayDepthTexture 为各层保留独立深度。
