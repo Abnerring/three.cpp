@@ -37,7 +37,7 @@ struct MorphProtocol {
 };
 }
 
-TEST_CASE("Original environment factory preserves null and passthrough identities and exposes unavailable dependencies", "[webgl][environments][runtime]") {
+TEST_CASE("Original environment factory preserves texture identities and waits for images", "[webgl][environments][runtime]") {
     const auto ctor = nativeWebGLEnvironmentsConstructor();
     REQUIRE(ctor.sameValue(nativeWebGLEnvironmentsConstructor()));
     REQUIRE(ctor.get("length").strictEquals(1)); REQUIRE(ctor.get("name").strictEquals("WebGLEnvironments"));
@@ -49,8 +49,8 @@ TEST_CASE("Original environment factory preserves null and passthrough identitie
     REQUIRE(call(environments.object(), "get", {texture, true}).sameValue(texture));
     texture.set("mapping", EquirectangularReflectionMapping);
     REQUIRE(call(environments.object(), "get", {texture}).isNull());
+    REQUIRE(call(environments.object(), "get", {texture, true}).isNull());
     texture.set("image", object({{"height", 2}}));
-    REQUIRE_THROWS_AS(call(environments.object(), "get", {texture}), std::logic_error);
     REQUIRE_THROWS_AS(call(environments.object(), "get", {texture, true}), std::logic_error);
     texture.set("isPMREMTexture", true);
     REQUIRE(call(environments.object(), "get", {texture, true}).sameValue(texture));

@@ -1,9 +1,8 @@
 #pragma once
 #include "core/JSValue.h"
 
-// Optional imports are native constructor bindings named PMREMGenerator and
-// WebGLCubeRenderTarget. Unported defaults throw only when their source branch
-// reaches construction. No substitute render target or PMREM is manufactured.
+// Optional constructor overrides for PMREMGenerator and WebGLCubeRenderTarget.
+// The default PMREM binding throws on construction until its native port is ready.
 JSValue nativeWebGLEnvironmentsConstructor(JSValue dependencies = {});
 class WebGLEnvironments {
     JSValue object_;

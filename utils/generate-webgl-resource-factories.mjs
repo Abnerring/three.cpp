@@ -202,7 +202,11 @@ for(const decl of ast.body.filter(n=>n.type==='ImportDeclaration'))for(const spe
     else if(actual==='DataArrayTexture')value='nativeDataArrayTextureConstructor()';
     else if(actual==='Vector4')value='nativeVector4Constructor()';
     else if(actual==='Vector2')value='nativeVector2Constructor()';
-    else if(actual==='PMREMGenerator'||actual==='WebGLCubeRenderTarget')
+    else if(actual==='WebGLCubeRenderTarget'){
+        includes.add('renderers/WebGLCubeRenderTarget.h');
+        value=`(dependencies.isObject()&&dependencies.hasOwn(${q(actual)})?dependencies.get(${q(actual)}):nativeWebGLCubeRenderTargetConstructor())`;
+    }
+    else if(actual==='PMREMGenerator')
         value=`(dependencies.isObject()&&dependencies.hasOwn(${q(actual)})?dependencies.get(${q(actual)}):unavailableDependency(${q(actual)}))`;
     else throw new Error('Missing '+name+' import '+actual);
     imports.push(`bindImport(env,${q(spec.local.name)},${value});`);

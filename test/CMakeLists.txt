@@ -3850,6 +3850,11 @@ if(TARGET threecpp_vulkan AND THREECPP_NATIVE_ESSL)
     target_link_libraries(VulkanManagedVSMShadowsTests PRIVATE threecpp::vulkan)
     add_test(NAME threecpp.vulkan-managed-vsm-shadows COMMAND VulkanManagedVSMShadowsTests)
     set_tests_properties(threecpp.vulkan-managed-vsm-shadows PROPERTIES LABELS "Vulkan;GPU" TIMEOUT 300)
+
+    add_executable(VulkanManagedEnvironmentTests unit/src/renderers/VulkanManagedEnvironmentTests.cpp)
+    target_link_libraries(VulkanManagedEnvironmentTests PRIVATE threecpp::vulkan)
+    add_test(NAME threecpp.vulkan-managed-environment COMMAND VulkanManagedEnvironmentTests)
+    set_tests_properties(threecpp.vulkan-managed-environment PROPERTIES LABELS "Vulkan;GPU" TIMEOUT 300)
 endif()
 
 add_executable(CubeDepthRenderTargetParityProbe unit/utils/parity/CubeDepthRenderTargetParityProbe.cpp)
