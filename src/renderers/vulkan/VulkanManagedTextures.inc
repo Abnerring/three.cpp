@@ -424,7 +424,8 @@ void initializeManagedTextureCommands(){
     });
     limits.maxSamples=commonSamples.empty()?0:commonSamples.front();
     limits.maxRenderbufferSize=int(std::min(properties.limits.maxFramebufferWidth,properties.limits.maxFramebufferHeight));
-    limits.maxColorAttachments=int(properties.limits.maxColorAttachments);limits.maxDrawBuffers=int(properties.limits.maxFragmentOutputAttachments);
+    limits.maxColorAttachments=int(std::min(properties.limits.maxColorAttachments,32u));
+    limits.maxDrawBuffers=std::min(limits.maxColorAttachments,int(properties.limits.maxFragmentOutputAttachments));
     const std::weak_ptr<Lifecycle> weak=lifecycle;
     managedTextureCommands=std::make_unique<VulkanTextureCommands>([weak]()->std::shared_ptr<VulkanTextureCommands::Storage>{
         const auto token=weak.lock();if(!token||!token->owner)throw JSTypeError("Native Vulkan texture command owner has been retired");
@@ -444,6 +445,10 @@ void initializeManagedTextureCommands(){
         if(!token||!token->owner)throw JSTypeError("Native Vulkan renderbuffer owner has been retired");
         if(format==depth24||format==rgba8||(floatColor&&format==rgba16f))return commonSamples;
         return token->owner->managedRenderbufferSamples(format);
+    },[weak](VulkanTextureCommands::ReadPixels& command){
+        const auto token=weak.lock();
+        if(!token||!token->owner)throw JSTypeError("Native Vulkan framebuffer owner has been retired");
+        return token->owner->readManagedFramebuffer(command);
     });
 }
 TextureRef managedSampledTexture(std::uint32_t unit,std::uint32_t target){

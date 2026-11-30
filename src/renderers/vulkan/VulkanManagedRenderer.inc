@@ -155,7 +155,7 @@ void initializeManagedRenderer() {
         {"state", managedState}, {"xr", managedXR}, {"bindingStates", bindingStates->object()},
         {"extensions", managedExtensions->object()}, {"capabilities", managedCapabilities->object()},
         {"_gl",managedGL},{"properties",clippingProperties->object()},{"programCache",managedPrograms->object()},
-        {"environments",managedEnvironments->object()},{"materials",managedMaterials->object()},
+        {"utils",managedUtils->object()},{"environments",managedEnvironments->object()},{"materials",managedMaterials->object()},
         {"morphtargets",managedMorphtargets->object()},{"uniformsGroups",managedUniformsGroups->object()},
         {"geometries",geometries->object()},{"attributes",managedAttributes},
         {"bufferRenderer",managedBufferRenderer->object()},{"indexedBufferRenderer",managedIndexedBufferRenderer->object()},
@@ -166,7 +166,7 @@ void initializeManagedRenderer() {
     managedCell("_scratchFramebuffer",managedCall(managedGL,"createFramebuffer")({}));
     for(const auto* name:{"compile","setRenderTarget","getRenderTarget","getActiveCubeFace","getActiveMipmapLevel",
         "setViewport","getViewport","getCurrentViewport","setScissor","getScissor","setScissorTest","getScissorTest",
-        "getPixelRatio","getSize","getDrawingBufferSize"})
+        "getPixelRatio","getSize","getDrawingBufferSize","readRenderTargetPixels"})
         managedOwn(managedRenderer,name,managedScenePipeline.get(name));
     managedRenderer.get("render").setFunctionSourceText(managedScenePipeline.get("render").nativeFunctionSource());
     syncManagedViewport();

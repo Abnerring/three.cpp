@@ -120,7 +120,8 @@ JSValue managedGLParameter(std::uint32_t name) {
         case 0x0b21:return managedGLFixed.nativeLineWidth;
         case 0x8894:case 0x8895:case 0x85b5:
             return managedCall(bindingCommands->object(),"getParameter")({double(name)});
-        case 0x84e0:case 0x0cf5:case 0x0d05:case 0x0cf2:case 0x806e:
+        case 0x8b9a:case 0x8b9b:return managedImplementationColorRead(name);
+        case 0x84e0:case 0x0cf5:case 0x0d05:case 0x0d02:case 0x0d03:case 0x0d04:case 0x0cf2:case 0x806e:
         case 0x8ca7:case 0x84e8:case 0x8824:case 0x8cdf:
         case 0x0cf4:case 0x0cf3:case 0x806d:case 0x9240:case 0x9241:case 0x9243:
         case 0x0d33:case 0x851c:case 0x8073:case 0x88ff:case 0x8872:case 0x8b4d:

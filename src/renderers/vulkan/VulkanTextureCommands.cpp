@@ -85,6 +85,7 @@ struct State {
     VulkanTextureCommands::RenderbufferFactory renderbufferFactory;
     VulkanTextureCommands::BlitFramebuffer blitFramebuffer;
     VulkanTextureCommands::RenderbufferSamples renderbufferSamples;
+    VulkanTextureCommands::ReadFramebuffer readFramebufferPixels;
     VulkanTextureCommands::Limits limits;
     // Descriptor limits can exceed a million units. Only bound units belong in
     // the ownership graph; querying or unbinding an empty unit allocates none.
@@ -97,17 +98,17 @@ struct State {
     std::vector<std::uint32_t> defaultDrawBuffers{backBuffer};
     std::uint32_t defaultReadBuffer=backBuffer;
     std::uint64_t defaultFramebufferRevision=0;
-    PixelStore unpack;
-    int packAlignment=4;
+    PixelStore unpack,pack;
     std::uint32_t activeUnit=0;
     std::uint64_t nextGeneration=1;
     std::array<bool,invalidFramebufferOperation-invalidEnum+1> errors{};
     bool closed=false;
     State(VulkanTextureCommands::Factory f,VulkanTextureCommands::FramebufferFactory fb,
           VulkanTextureCommands::RenderbufferFactory rb,VulkanTextureCommands::Limits l,
-          VulkanTextureCommands::BlitFramebuffer blit,VulkanTextureCommands::RenderbufferSamples samples)
+          VulkanTextureCommands::BlitFramebuffer blit,VulkanTextureCommands::RenderbufferSamples samples,
+          VulkanTextureCommands::ReadFramebuffer readPixels)
         :factory(std::move(f)),framebufferFactory(std::move(fb)),renderbufferFactory(std::move(rb)),
-         blitFramebuffer(std::move(blit)),renderbufferSamples(std::move(samples)),limits(l){}
+         blitFramebuffer(std::move(blit)),renderbufferSamples(std::move(samples)),readFramebufferPixels(std::move(readPixels)),limits(l){}
     void requireOpen()const {if(closed)throw JSTypeError("Vulkan texture commands are shut down");}
     void error(std::uint32_t value){errors[value-invalidEnum]=true;}
     std::uint32_t getError(){for(std::size_t i=0;i<errors.size();++i)if(errors[i]){errors[i]=false;return invalidEnum+std::uint32_t(i);}return 0;}
@@ -117,7 +118,7 @@ struct State {
         for(const auto& weak:textures)if(auto t=weak.lock()){t->deleted=true;t->storage.reset();}
         for(const auto& weak:renderbuffers)if(auto r=weak.lock()){r->deleted=true;r->storage.reset();}
         bindings.clear();draw={};read={};renderbuffer={};textures.clear();framebuffers.clear();renderbuffers.clear();factory={};framebufferFactory={};renderbufferFactory={};
-        blitFramebuffer={};renderbufferSamples={};
+        blitFramebuffer={};renderbufferSamples={};readFramebufferPixels={};
     }
     ~State(){close();}
 };
@@ -280,7 +281,11 @@ bool isImageTarget(std::uint32_t target,bool is3D){return is3D?(target==texture3
 JSValue pixelStore(State& c,const Args& a){
     requireArgs(a,2);const auto name=unsignedInteger(a[0]);const int v=integer(a[1]);c.requireOpen();
     switch(name){
-        case 0x0cf5:case 0x0d05:if(v!=1&&v!=2&&v!=4&&v!=8){c.error(invalidValue);break;}if(name==0x0cf5)c.unpack.alignment=v;else c.packAlignment=v;break;
+        case 0x0cf5:case 0x0d05:if(v!=1&&v!=2&&v!=4&&v!=8){c.error(invalidValue);break;}if(name==0x0cf5)c.unpack.alignment=v;else c.pack.alignment=v;break;
+        case 0x0d02:case 0x0d03:case 0x0d04:
+            if(v<0){c.error(invalidValue);break;}
+            if(name==0x0d02)c.pack.rowLength=v;else if(name==0x0d03)c.pack.skipRows=v;else c.pack.skipPixels=v;
+            break;
         case 0x0cf2:case 0x806e:case 0x0cf4:case 0x0cf3:case 0x806d:
             if(v<0){c.error(invalidValue);break;}
             if(name==0x0cf2)c.unpack.rowLength=v;else if(name==0x806e)c.unpack.imageHeight=v;else if(name==0x0cf4)c.unpack.skipPixels=v;else if(name==0x0cf3)c.unpack.skipRows=v;else c.unpack.skipImages=v;break;
@@ -412,7 +417,8 @@ std::vector<std::uint32_t> enumSequence(const JSValue& value){
     return result;
 }
 JSValue getParameter(State& c,std::uint32_t name){
-    switch(name){case 0x84e0:return texture0+c.activeUnit;case 0x0cf5:return c.unpack.alignment;case 0x0d05:return c.packAlignment;
+    switch(name){case 0x84e0:return texture0+c.activeUnit;case 0x0cf5:return c.unpack.alignment;case 0x0d05:return c.pack.alignment;
+        case 0x0d02:return c.pack.rowLength;case 0x0d03:return c.pack.skipRows;case 0x0d04:return c.pack.skipPixels;
         case 0x0cf2:return c.unpack.rowLength;case 0x806e:return c.unpack.imageHeight;case 0x0cf4:return c.unpack.skipPixels;case 0x0cf3:return c.unpack.skipRows;case 0x806d:return c.unpack.skipImages;
         case 0x9240:return c.unpack.flipY;case 0x9241:return c.unpack.premultiplyAlpha;case 0x9243:return c.unpack.colorSpaceConversion;
         case 0x0d33:return c.limits.maxTextureSize;case 0x851c:return c.limits.maxCubeMapSize;case 0x8073:return c.limits.max3DTextureSize;case 0x88ff:return c.limits.maxArrayLayers;
@@ -601,6 +607,68 @@ JSValue blit(const std::shared_ptr<State>& c,const Args& a){
     }
     return {};
 }
+JSValue readPixels(const std::shared_ptr<State>& c,const Args& a){
+    requireArgs(a,7);
+    VulkanTextureCommands::ReadPixels operation;
+    operation.x=integer(a[0]);operation.y=integer(a[1]);
+    operation.width=integer(a[2]);operation.height=integer(a[3]);
+    operation.format=unsignedInteger(a[4]);operation.type=unsignedInteger(a[5]);
+    c->requireOpen();
+    if(operation.width<0||operation.height<0){c->error(invalidValue);return {};}
+    const auto pixelBytes=pixelSize(operation.format,operation.type);
+    if(!pixelBytes){c->error(invalidEnum);return {};}
+    if(!a[6].isObject()){c->error(invalidOperation);return {};}
+    const auto destination=view(a[6]);
+    const auto expectedType=operation.type==0x140b?0x1403u:operation.type;
+    if(destination.type!=expectedType){c->error(invalidOperation);return {};}
+    const auto elementOffset=arg(a,7).isUndefined()?0:integer(a[7]);
+    if(elementOffset<0){c->error(invalidValue);return {};}
+    if(c->pack.rowLength&&std::int64_t(c->pack.skipPixels)+operation.width>c->pack.rowLength){
+        c->error(invalidOperation);return {};
+    }
+    std::size_t offset=0;
+    const auto required=requiredBytes(c->pack,operation.width,operation.height,1,*pixelBytes);
+    if(!required||!mulSize(std::size_t(elementOffset),destination.elementSize,offset)||
+        offset>destination.bytes||*required>destination.bytes-offset){
+        c->error(invalidOperation);return {};
+    }
+    const auto f=c->read.framebuffer;
+    operation.read=f?f->storage:nullptr;
+    operation.readBuffer=f?f->readBuffer:c->defaultReadBuffer;
+    if(f&&(!operation.read||operation.read->status(readFramebuffer)!=framebufferComplete)){
+        c->error(invalidFramebufferOperation);return {};
+    }
+    const auto read=c->readFramebufferPixels;
+    if(!read)throw JSTypeError("Vulkan framebuffer readback is not installed");
+    try{
+        const auto error=read(operation);
+        c->requireOpen();
+        if(error){
+            if(error<invalidEnum||error>invalidFramebufferOperation)throw std::logic_error("Invalid Vulkan framebuffer readback error");
+            c->error(error);return {};
+        }
+        if(!operation.width||!operation.height)return {};
+        const auto rowBytes=std::size_t(operation.width)*(*pixelBytes);
+        const auto rawStride=c->pack.rowLength?std::size_t(c->pack.rowLength)*(*pixelBytes):rowBytes;
+        const auto alignment=std::size_t(c->pack.alignment);
+        const auto stride=((rawStride+alignment-1)/alignment)*alignment;
+        const auto start=offset+std::size_t(c->pack.skipRows)*stride+std::size_t(c->pack.skipPixels)*(*pixelBytes);
+        if(operation.pixels.size()!=rowBytes*std::size_t(operation.height))
+            throw std::logic_error("Vulkan framebuffer returned an unexpected readback size");
+        std::visit([&](const auto& values){
+            using T=std::decay_t<decltype(values)>;
+            if constexpr(!std::is_same_v<T,JSValue>){
+                Uint8Array bytes(values.buffer,double(std::size_t(values.byteOffset)),double(destination.bytes));
+                for(int row=0;row<operation.height;++row)
+                    for(std::size_t col=0;col<rowBytes;++col)
+                        bytes[start+std::size_t(row)*stride+col]=std::to_integer<std::uint8_t>(operation.pixels[std::size_t(row)*rowBytes+col]);
+            }
+        },destination.value.storage());
+    }catch(const std::bad_alloc&){
+        c->requireOpen();c->error(outOfMemory);
+    }
+    return {};
+}
 JSValue attachmentParameter(const std::shared_ptr<State>& c,const Args& a){
     requireArgs(a,3);const auto target=unsignedInteger(a[0]),attachment=unsignedInteger(a[1]),pname=unsignedInteger(a[2]);c->requireOpen();
     if(!validFramebufferTarget(target)){c->error(invalidEnum);return nullptr;}
@@ -657,6 +725,7 @@ JSValue command(const JSValue&,const Args& a,const Args& captures){
     if(name=="framebufferRenderbuffer")return attachRenderbuffer(c,a);
     if(name=="drawBuffers")return drawBuffers(c,a);
     if(name=="readBuffer")return readBuffer(c,a);
+    if(name=="readPixels")return readPixels(c,a);
     if(name=="blitFramebuffer")return blit(c,a);
     if(name=="getFramebufferAttachmentParameter")return attachmentParameter(c,a);
     if(name=="getParameter"){requireArgs(a,1);const auto pname=unsignedInteger(a[0]);c->requireOpen();return getParameter(*c,pname);}
@@ -749,11 +818,12 @@ VulkanTextureCommands::VulkanTextureCommands(Factory factory,FramebufferFactory 
 VulkanTextureCommands::VulkanTextureCommands(Factory factory,FramebufferFactory framebuffers,RenderbufferFactory renderbuffers,Limits limits)
     :VulkanTextureCommands(std::move(factory),std::move(framebuffers),std::move(renderbuffers),limits,{}){}
 VulkanTextureCommands::VulkanTextureCommands(Factory factory,FramebufferFactory framebuffers,RenderbufferFactory renderbuffers,Limits limits,
-                                             BlitFramebuffer blitFramebuffer,RenderbufferSamples renderbufferSamples):object_(JSValue::object()){
+                                             BlitFramebuffer blitFramebuffer,RenderbufferSamples renderbufferSamples,
+                                             ReadFramebuffer readFramebuffer):object_(JSValue::object()){
     if(!factory)throw std::invalid_argument("Vulkan texture storage factory is required");
     if(limits.maxTextureUnits<=0||limits.maxTextureSize<=0||limits.maxCubeMapSize<=0||limits.max3DTextureSize<=0||limits.maxArrayLayers<=0||limits.maxSamples<0||limits.maxRenderbufferSize<=0||limits.maxColorAttachments<=0||limits.maxColorAttachments>32||limits.maxDrawBuffers<=0||limits.maxDrawBuffers>limits.maxColorAttachments)throw std::invalid_argument("Invalid Vulkan texture limits");
     auto c=std::make_shared<State>(std::move(factory),std::move(framebuffers),std::move(renderbuffers),limits,
-                                   std::move(blitFramebuffer),std::move(renderbufferSamples));state_=JSValue::hostObject(c,c.get(),stateTag);
+                                   std::move(blitFramebuffer),std::move(renderbufferSamples),std::move(readFramebuffer));state_=JSValue::hostObject(c,c.get(),stateTag);
     state_.setInternalSlot("textureBindings",JSValue::object(nullptr));state_.setInternalSlot("drawFramebuffer",nullptr);state_.setInternalSlot("readFramebuffer",nullptr);
     state_.setInternalSlot("renderbuffer",nullptr);
     static const auto hooks=[]{auto h=std::make_shared<JSHostObjectHooks>();h->nativeOwnership=+[](const JSValue& v){
@@ -875,6 +945,8 @@ void defineEnums(JSValue object){
         {"GREATER",0x0204},
         {"HALF_FLOAT",0x140B},
         {"INT",0x1404},
+        {"IMPLEMENTATION_COLOR_READ_FORMAT",0x8B9B},
+        {"IMPLEMENTATION_COLOR_READ_TYPE",0x8B9A},
         {"INVALID_ENUM",0x0500},
         {"INVALID_OPERATION",0x0502},
         {"INVALID_VALUE",0x0501},

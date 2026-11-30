@@ -72,13 +72,22 @@ class VulkanTextureCommands {
     };
     // Return NO_ERROR on success, or a GL error for an invalid GPU operation.
     using BlitFramebuffer=std::function<std::uint32_t(const Blit&)>;
+    struct ReadPixels {
+        int x=0,y=0,width=0,height=0;
+        std::uint32_t format=0,type=0,readBuffer=0;
+        std::shared_ptr<FramebufferStorage> read;
+        // The backend supplies tightly packed rows in GL order, starting at y.
+        std::vector<std::byte> pixels;
+    };
+    using ReadFramebuffer=std::function<std::uint32_t(ReadPixels&)>;
     // Return the supported multisample counts for this GL renderbuffer format.
     using RenderbufferSamples=std::function<std::vector<int>(std::uint32_t internalFormat)>;
     explicit VulkanTextureCommands(Factory factory,FramebufferFactory framebuffers={});
     VulkanTextureCommands(Factory factory,FramebufferFactory framebuffers,Limits limits);
     VulkanTextureCommands(Factory factory,FramebufferFactory framebuffers,RenderbufferFactory renderbuffers,Limits limits);
     VulkanTextureCommands(Factory factory,FramebufferFactory framebuffers,RenderbufferFactory renderbuffers,Limits limits,
-                          BlitFramebuffer blitFramebuffer,RenderbufferSamples renderbufferSamples={});
+                          BlitFramebuffer blitFramebuffer,RenderbufferSamples renderbufferSamples={},
+                          ReadFramebuffer readFramebuffer={});
     JSValue object() const;
     // Sampling snapshots resolve the actual handle selected by native bindTexture,
     // independently of texture UUID/id, source objects, or uploaded pixel copies.

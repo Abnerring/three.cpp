@@ -42,6 +42,15 @@ struct ManagedStencilClearGpu {
 };
 std::unique_ptr<ManagedStencilClearGpu> managedStencilClearGpu;
 
+std::size_t managedColorOutputCount() const {
+    return active->managedAttachment ? active->managedColors.size() : 1;
+}
+
+VkFormat managedColorOutputFormat(std::size_t location) const {
+    if (active->managedAttachment) return active->managedColors[location].format;
+    return managedFramebufferColorOutput ? active->colorFormat : VK_FORMAT_UNDEFINED;
+}
+
 void clearManagedProgramFrame() {
     // Only after every submission using these descriptors/resources has finished.
     managedProgramPrepared.clear();
@@ -100,10 +109,10 @@ VkPipeline stencilClearPipeline(ManagedStencilClearGpu& gpu) {
     depthStencil.stencilTestEnable = VK_TRUE;
     depthStencil.front = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS, ~0u, 0, 0};
     depthStencil.back = depthStencil.front;
-    VkPipelineColorBlendAttachmentState blend{};
+    const std::vector<VkPipelineColorBlendAttachmentState> blends(managedColorOutputCount());
     VkPipelineColorBlendStateCreateInfo color{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-    color.attachmentCount = 1;
-    color.pAttachments = &blend;
+    color.attachmentCount = std::uint32_t(blends.size());
+    color.pAttachments = blends.data();
     constexpr VkDynamicState states[]{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
         VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE};
     VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
@@ -145,6 +154,24 @@ void clearManagedStencilMasked(std::uint32_t stencil, std::uint32_t writeMask) {
     api.vkCmdDraw(commandBuffer, 3, 1, 0, 0);
     applyViewportAndScissor();
 }
+
+static bool managedFragmentOutputMatches(const VulkanShaderInterface& fragment,
+        std::size_t location, VkFormat format) {
+    using Scalar = VulkanShaderInterface::Numeric::Scalar;
+    const auto type = managedColorType(format);
+    const auto expected = type == ManagedColorType::Signed ? Scalar::SignedInteger :
+        type == ManagedColorType::Unsigned ? Scalar::UnsignedInteger : Scalar::FloatingPoint;
+    return std::ranges::any_of(fragment.outputs, [&](const auto& output) {
+        if (output.location == ~0u || output.location > location || output.numeric.scalar != expected)
+            return false;
+        // ESSL color outputs are scalars or vectors. Each array element consumes a location.
+        std::uint64_t count = 1;
+        for (const auto dimension : output.array.dimensions)
+            count = std::min<std::uint64_t>(count * dimension, UINT32_MAX);
+        return location - output.location < count;
+    });
+}
+
 ManagedProgramDrawSnapshot captureManagedProgramDraw(const PipelineState& state, int side,
         bool frontFaceCW, bool reversed, std::uint32_t firstInstance = 0) {
     if (!managedProgramCommands) throw std::logic_error("Native managed program commands are unavailable");
@@ -154,10 +181,22 @@ ManagedProgramDrawSnapshot captureManagedProgramDraw(const PipelineState& state,
     ManagedProgramDrawSnapshot result;
     result.program=program;result.state=state;result.side=side;
     result.frontFaceCW=frontFaceCW;result.reversed=reversed;result.firstInstance=firstInstance;
-    // EXT_color_buffer_float does not enable blending into 32-bit float images.
-    // This context does not advertise EXT_float_blend.
-    if(state.nativeBlend&&(active->colorFormat==VK_FORMAT_R32_SFLOAT||active->colorFormat==VK_FORMAT_R32G32_SFLOAT||active->colorFormat==VK_FORMAT_R32G32B32A32_SFLOAT))
-        result.invalidSampling=true;
+    if (state.nativeGL) {
+        for (std::size_t location = 0; location < managedColorOutputCount(); ++location) {
+            const auto format = managedColorOutputFormat(location);
+            if (format == VK_FORMAT_UNDEFINED) continue;
+            // WebGL 2 requires a matching output when any color channel is writable.
+            const bool incompatibleOutput = state.nativeColorMask &&
+                !managedFragmentOutputMatches(program->result.interfaces[1], location, format);
+            // This context does not advertise EXT_float_blend.
+            const bool float32Blend = state.nativeBlend && (format == VK_FORMAT_R32_SFLOAT ||
+                format == VK_FORMAT_R32G32_SFLOAT || format == VK_FORMAT_R32G32B32A32_SFLOAT);
+            if (incompatibleOutput || float32Blend) {
+                result.invalidSampling = true;
+                return result;
+            }
+        }
+    }
     // Negative height selects the GL-oriented offscreen viewport in the ESSL adapter.
     program->uniforms->writeBackend(firstInstance, active->managedAttachment ? -float(height) : float(height));
     for (const auto& [key, block] : program->uniforms->blocks()) {
@@ -213,9 +252,9 @@ ManagedProgramDrawSnapshot captureManagedProgramDraw(const PipelineState& state,
             if(!storage)throw std::invalid_argument("Native Vulkan draw has no texture storage at its sampler unit");
             const bool depth=managedTextureAspect(storage->config.format)&VK_IMAGE_ASPECT_DEPTH_BIT;
             if(comparison?(!depth||!storage->sampler.compare):(depth&&storage->sampler.compare))result.invalidSampling=true;
+            if(managedFeedbackLoop(std::uint32_t(unit),target))result.invalidSampling=true;
             if(result.invalidSampling)continue;
             auto texture=storage->sampled();
-            result.invalidSampling=result.invalidSampling||managedFeedbackLoop(std::uint32_t(unit),target);
             if (!texture || !texture->sampler || !texture->image.view)
                 throw std::logic_error("Native texture binding has no Vulkan sampled image");
             textures.push_back(std::move(texture));
@@ -323,7 +362,6 @@ VkPipeline managedProgramPipeline(const ManagedProgramDrawSnapshot& draw, Manage
     depth.depthWriteEnable = hasDepth && state.depthWrite;
     VkPipelineColorBlendAttachmentState blend{};
     VkPipelineColorBlendStateCreateInfo color{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-    color.attachmentCount = 1; color.pAttachments = &blend;
     if (state.nativeGL) {
         if (!state.nativeCull) raster.cullMode = VK_CULL_MODE_NONE;
         else if (state.nativeCullFace == 0x0404) raster.cullMode = VK_CULL_MODE_FRONT_BIT;
@@ -377,7 +415,28 @@ VkPipeline managedProgramPipeline(const ManagedProgramDrawSnapshot& draw, Manage
             blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO; blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
         }
     }
-    if (blend.blendEnable) requireColorFeatures(active->colorFormat, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT);
+    std::vector<VkPipelineColorBlendAttachmentState> blends(managedColorOutputCount(), blend);
+    bool hasBlendedAttachment = false, hasIntegerAttachment = false;
+    if (blend.blendEnable && blend.colorWriteMask) {
+        for (std::size_t location = 0; location < blends.size(); ++location) {
+            const auto format = managedColorOutputFormat(location);
+            if (format == VK_FORMAT_UNDEFINED) continue;
+            if (managedColorType(format) == ManagedColorType::NonInteger) {
+                requireColorFeatures(format, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT);
+                hasBlendedAttachment = true;
+            } else {
+                blends[location].blendEnable = VK_FALSE;
+                hasIntegerAttachment = true;
+            }
+        }
+    }
+    if (!hasBlendedAttachment) {
+        for (auto& attachment : blends) attachment.blendEnable = VK_FALSE;
+    } else if (hasIntegerAttachment && !independentBlend) {
+        throw std::logic_error("Blending with mixed integer and non-integer draw buffers requires Vulkan independentBlend");
+    }
+    color.attachmentCount = std::uint32_t(blends.size());
+    color.pAttachments = blends.data();
     std::string key;
     const auto add = [&](auto value) { key.append(reinterpret_cast<const char*>(&value), sizeof(value)); };
     if(active->managedAttachment)
@@ -394,6 +453,8 @@ VkPipeline managedProgramPipeline(const ManagedProgramDrawSnapshot& draw, Manage
     }
     add(blend.colorBlendOp); add(blend.alphaBlendOp); add(blend.srcColorBlendFactor); add(blend.dstColorBlendFactor);
     add(blend.srcAlphaBlendFactor); add(blend.dstAlphaBlendFactor);
+    add(color.attachmentCount);
+    for (const auto& attachment : blends) add(attachment.blendEnable);
     for (const auto value : color.blendConstants) add(value);
     add(std::uint32_t(bindings.size())); add(std::uint32_t(attributes.size()));
     for (const auto& binding : bindings) { add(binding.binding); add(binding.stride); add(binding.inputRate); }

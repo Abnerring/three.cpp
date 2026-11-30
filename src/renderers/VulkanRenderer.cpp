@@ -378,7 +378,7 @@ struct VulkanRenderer::Impl {
     }
     VkFormat depthFormat = VK_FORMAT_UNDEFINED;
     VkRenderPass renderPass = VK_NULL_HANDLE;
-    std::map<std::array<std::uint32_t, 3>, VkRenderPass> targetRenderPasses;
+    std::map<std::vector<std::uint32_t>, VkRenderPass> targetRenderPasses;
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
     std::unique_ptr<VulkanShaderModules> shaderModules;
     std::unique_ptr<VulkanPipelineLayout> reflectedLayout;
@@ -406,7 +406,7 @@ struct VulkanRenderer::Impl {
     std::size_t activeDescriptorPool = 0;
     VkCommandBuffer textureCommandBuffer = VK_NULL_HANDLE;
     VkFence textureFence = VK_NULL_HANDLE;
-    bool samplerAnisotropy = false, largePoints = false;
+    bool samplerAnisotropy = false, largePoints = false, independentBlend = false;
     float maxAnisotropy = 1;
     std::uint32_t maxTextureSize = 0;
     struct Image {
@@ -425,20 +425,30 @@ struct VulkanRenderer::Impl {
     // The PMREM box positions, uploaded once at construction.
     Buffer pmremVertices;
     struct TextureResource;
+    struct ManagedRenderbufferImage;
+    struct ManagedColorAttachment {
+        std::shared_ptr<TextureResource> texture;
+        std::shared_ptr<ManagedRenderbufferImage> renderbuffer;
+        VkImage image = VK_NULL_HANDLE;
+        VkImageView view = VK_NULL_HANDLE;
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        std::uint32_t mip = 0, layer = 0;
+    };
     // A GPU target owns the images, framebuffer and readback published by actual draws.
     struct GpuTarget {
         // Managed framebuffer images are borrowed from native texture/renderbuffer
         // storage. The keepers retain their actual generations through submission.
         bool managedAttachment = false;
         VkRenderPass nativeRenderPass = VK_NULL_HANDLE;
-        std::uint32_t imageMip = 0, imageLayer = 0;
         bool managedDepthTexture = false;
         VkImageView managedDepthView = VK_NULL_HANDLE;
         std::uint32_t managedDepthMip = 0, managedDepthLayer = 0;
         VkFormat managedDepthFormat = VK_FORMAT_UNDEFINED;
         VkImageAspectFlags managedDepthAspects = 0;
         VkImageAspectFlags managedDepthAttachments = 0;
-        std::vector<std::shared_ptr<void>> attachmentOwners;
+        std::vector<ManagedColorAttachment> managedColors;
+        std::shared_ptr<ManagedRenderbufferImage> managedDepthRenderbuffer;
+        std::shared_ptr<TextureResource> managedDepthResource;
         std::weak_ptr<TextureResource> sampledTexture;
         VkSampler sampler = VK_NULL_HANDLE;
         Image color, depth;
@@ -1130,6 +1140,8 @@ struct VulkanRenderer::Impl {
         VkPhysicalDeviceFeatures enabled{};
         enabled.samplerAnisotropy = supported.samplerAnisotropy;
         enabled.largePoints = supported.largePoints;
+        enabled.independentBlend = supported.independentBlend;
+        independentBlend = supported.independentBlend == VK_TRUE;
         largePoints = supported.largePoints == VK_TRUE;
         samplerAnisotropy = supported.samplerAnisotropy == VK_TRUE;
         const bool coreDepthResolve = application.apiVersion >= VK_API_VERSION_1_2 &&
@@ -2694,37 +2706,51 @@ struct VulkanRenderer::Impl {
     VkRenderPass renderPassFor(VkFormat colorFormat) { return renderPassFor(colorFormat, depthFormat); }
     VkRenderPass renderPassFor(VkFormat colorFormat, VkFormat attachmentDepth,
                                VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT) {
-        const std::array<std::uint32_t, 3> passKey{std::uint32_t(colorFormat), std::uint32_t(attachmentDepth),
-                                                   std::uint32_t(samples)};
+        return renderPassFor(std::span<const VkFormat>(&colorFormat, 1), attachmentDepth, samples);
+    }
+    VkRenderPass renderPassFor(std::span<const VkFormat> colorFormats, VkFormat attachmentDepth,
+                               VkSampleCountFlagBits samples) {
+        std::vector<std::uint32_t> passKey{std::uint32_t(attachmentDepth), std::uint32_t(samples)};
+        for (const auto format : colorFormats) passKey.push_back(std::uint32_t(format));
         if (const auto found = targetRenderPasses.find(passKey); found != targetRenderPasses.end()) return found->second;
-        VkAttachmentDescription attachments[2]{};
-        attachments[0].format = colorFormat;
-        attachments[0].samples = samples;
-        attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-        attachments[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        attachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-        attachments[0].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-        attachments[0].initialLayout = attachments[0].finalLayout =
-            VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
-        attachments[1] = attachments[0];
-        attachments[1].format = attachmentDepth;
-        const auto depthAspects = depthStencilAspects(attachmentDepth);
-        if (!(depthAspects & VK_IMAGE_ASPECT_DEPTH_BIT)) {
-            attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-            attachments[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+
+        std::vector<VkAttachmentDescription> attachments;
+        std::vector<VkAttachmentReference> colorReferences;
+        for (const auto format : colorFormats) {
+            if (format == VK_FORMAT_UNDEFINED) {
+                colorReferences.push_back({VK_ATTACHMENT_UNUSED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL});
+                continue;
+            }
+            VkAttachmentDescription attachment{};
+            attachment.format = format;
+            attachment.samples = samples;
+            attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            attachment.initialLayout = attachment.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            colorReferences.push_back({std::uint32_t(attachments.size()), attachment.initialLayout});
+            attachments.push_back(attachment);
         }
-        if (depthAspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
-            attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-            attachments[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+
+        VkAttachmentReference depthReference{std::uint32_t(attachments.size()), VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+        if (attachmentDepth != VK_FORMAT_UNDEFINED) {
+            const auto depthAspects = depthStencilAspects(attachmentDepth);
+            VkAttachmentDescription attachment{};
+            attachment.format = attachmentDepth;
+            attachment.samples = samples;
+            attachment.loadOp = depthAspects & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            attachment.storeOp = depthAspects & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            attachment.stencilLoadOp = depthAspects & VK_IMAGE_ASPECT_STENCIL_BIT ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            attachment.stencilStoreOp = depthAspects & VK_IMAGE_ASPECT_STENCIL_BIT ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            attachment.initialLayout = attachment.finalLayout = depthReference.layout;
+            attachments.push_back(attachment);
         }
-        attachments[1].initialLayout = attachments[1].finalLayout =
-            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-        VkAttachmentReference colorReference{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
-            depthReference{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+
         VkSubpassDescription subpass{};
         subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
-        subpass.colorAttachmentCount = 1;
-        subpass.pColorAttachments = &colorReference;
+        subpass.colorAttachmentCount = std::uint32_t(colorReferences.size());
+        subpass.pColorAttachments = colorReferences.data();
         subpass.pDepthStencilAttachment = attachmentDepth == VK_FORMAT_UNDEFINED ? nullptr : &depthReference;
         VkSubpassDependency dependency{};
         dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
@@ -2739,8 +2765,8 @@ struct VulkanRenderer::Impl {
                                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
                                    VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
         VkRenderPassCreateInfo create{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
-        create.attachmentCount = attachmentDepth == VK_FORMAT_UNDEFINED ? 1 : 2;
-        create.pAttachments = attachments;
+        create.attachmentCount = std::uint32_t(attachments.size());
+        create.pAttachments = attachments.data();
         create.subpassCount = 1;
         create.pSubpasses = &subpass;
         create.dependencyCount = 1;
@@ -3267,21 +3293,26 @@ struct VulkanRenderer::Impl {
                           HIGH_PRECISION alpha, bool srgb, bool useScissor = true,
                           std::optional<float> nativeDepthClear = {},
                           std::optional<std::uint32_t> nativeStencilClear = {}) {
-        // Ordinary render targets use working color space. An sRGB attachment
-        // performs its transfer in the Vulkan format conversion, as GL storage does.
-        srgb = srgb && !renderTarget && active->colorFormat != VK_FORMAT_R16G16B16A16_SFLOAT;
         std::vector<VkClearAttachment> attachments;
         if (clearColorAttachment) {
-            VkClearAttachment attachment{};
-            attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
-            attachment.clearValue.color.float32[0] =
-                srgb ? linearToSRGB(color.r) : static_cast<float>(color.r);
-            attachment.clearValue.color.float32[1] =
-                srgb ? linearToSRGB(color.g) : static_cast<float>(color.g);
-            attachment.clearValue.color.float32[2] =
-                srgb ? linearToSRGB(color.b) : static_cast<float>(color.b);
-            attachment.clearValue.color.float32[3] = static_cast<float>(alpha);
-            attachments.push_back(attachment);
+            const auto appendColor = [&](std::uint32_t slot, VkFormat format) {
+                if (format == VK_FORMAT_UNDEFINED) return;
+                // An sRGB attachment converts its clear value in Vulkan.
+                const bool encode = srgb && !renderTarget && format != VK_FORMAT_R16G16B16A16_SFLOAT;
+                VkClearAttachment attachment{};
+                attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+                attachment.colorAttachment = slot;
+                attachment.clearValue.color.float32[0] = encode ? linearToSRGB(color.r) : static_cast<float>(color.r);
+                attachment.clearValue.color.float32[1] = encode ? linearToSRGB(color.g) : static_cast<float>(color.g);
+                attachment.clearValue.color.float32[2] = encode ? linearToSRGB(color.b) : static_cast<float>(color.b);
+                attachment.clearValue.color.float32[3] = static_cast<float>(alpha);
+                attachments.push_back(attachment);
+            };
+            if (active->managedAttachment)
+                for (std::uint32_t slot = 0; slot < active->managedColors.size(); ++slot)
+                    appendColor(slot, active->managedColors[slot].format);
+            else
+                appendColor(0, active->colorFormat);
         }
         const auto depthAspects = active->managedAttachment ? active->managedDepthAspects : depthStencilAspects(depthFormat);
         const bool clearDepth = clearDepthAttachment && (depthAspects & VK_IMAGE_ASPECT_DEPTH_BIT);
