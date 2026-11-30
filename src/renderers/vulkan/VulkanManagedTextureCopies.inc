@@ -11,6 +11,8 @@ std::uint32_t copyManagedFramebufferToTexture(const VulkanTextureCommands::CopyT
     destination.image = destination.texture->image.image;
     destination.format = storage->config.format;
     destination.mip = std::uint32_t(copy.level);
+    destination.width = std::max(1u, storage->config.width >> destination.mip);
+    destination.height = std::max(1u, storage->config.height >> destination.mip);
     destination.volume = storage->shape.target == 0x806f;
     if (destination.volume) destination.z = copy.zOffset;
     if (storage->shape.target == 0x8513) destination.layer = copy.target - 0x8515;
@@ -47,7 +49,6 @@ std::uint32_t copyManagedFramebufferToTexture(const VulkanTextureCommands::CopyT
     const VkOffset3D to{int(copy.xOffset + left - copy.x), int(copy.yOffset + bottom - copy.y), destination.z};
     const bool direct = !source.screen && source.format == destination.format;
     if (!direct) {
-        if ((source.volume || destination.volume) && (source.layer || destination.layer)) return invalidOperation;
         VkFormatProperties sourceFeatures{}, destinationFeatures{};
         api.vkGetPhysicalDeviceFormatProperties(physicalDevice, source.format, &sourceFeatures);
         api.vkGetPhysicalDeviceFormatProperties(physicalDevice, destination.format, &destinationFeatures);
@@ -57,6 +58,7 @@ std::uint32_t copyManagedFramebufferToTexture(const VulkanTextureCommands::CopyT
     }
 
     if (recording) endFrame();
+    const auto intermediate = direct ? nullptr : createManagedBlitIntermediate(source, destination);
     const auto commands = textureCommandBuffer;
     check(api.vkResetCommandBuffer(commands, 0), "vkResetCommandBuffer(framebuffer texture copy)");
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -98,7 +100,8 @@ std::uint32_t copyManagedFramebufferToTexture(const VulkanTextureCommands::CopyT
         region.srcOffsets[1] = {int(right), source.screen ? int(source.height - top) : int(top), source.z + 1};
         region.dstOffsets[0] = to;
         region.dstOffsets[1] = {to.x + int(width), to.y + int(height), destination.z + 1};
-        api.vkCmdBlitImage(commands, source.image, readLayout, destination.image, writeLayout, 1, &region, VK_FILTER_NEAREST);
+        recordManagedColorBlit(commands, source, readLayout, destination, writeLayout, region,
+            VK_FILTER_NEAREST, intermediate.get());
     }
 
     if (sameSubresource) {

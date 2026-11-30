@@ -2527,7 +2527,8 @@ struct VulkanRenderer::Impl {
     void createImage(Image& result, VkFormat format, VkImageUsageFlags usage,
                      VkImageAspectFlags aspect, std::uint32_t layers = 1,
                      std::uint32_t imageWidth = 0, std::uint32_t imageHeight = 0,
-                     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT) {
+                     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT,
+                     bool createView = true) {
         if (imageWidth == 0) imageWidth = width;
         if (imageHeight == 0) imageHeight = height;
         VkImageCreateInfo create{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -2551,6 +2552,7 @@ struct VulkanRenderer::Impl {
             memoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         check(api.vkAllocateMemory(device, &allocate, nullptr, &result.memory), "vkAllocateMemory");
         check(api.vkBindImageMemory(device, result.image, result.memory, 0), "vkBindImageMemory");
+        if (!createView) return;
         VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
         view.image = result.image;
         view.viewType = layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;

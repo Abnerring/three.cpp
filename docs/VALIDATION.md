@@ -1,3 +1,9 @@
+# 2026-12-01 传统 Vulkan 的 3D 与数组纹理复制验证
+
+- Windows 构建通过。纹理复制、异步读回、渲染目标及 MRT 四项 GPU CTest 通过。GPU 像素检查覆盖非零 mip、双向 RG8/RGBA8 转换和缩放、水平翻转及 CopyTexSubImage3D。相邻层、基础 mip 和目标矩形外的像素均保留。当前环境未启用 Vulkan 验证层。
+- 固定上游渲染器场景、纹理差分和纹理命令测试通过。固定版审计通过，共 1,251 项，AST 解析错误为 0。
+- 日志位于 D:/Temp/surui/threecpp-volume-array-build.log、threecpp-volume-array-regression.log、threecpp-volume-array-textures-parity.log 和 threecpp-volume-array-texture-final.log。
+
 # 2026-12-01 传统 Vulkan 帧缓冲复制格式验证
 
 - Windows 构建通过，8 项定向 CTest 通过，其中 4 项使用 GPU。纹理命令共 31 个用例和 507 条断言。
