@@ -43,6 +43,10 @@ bool isStorage(std::string_view type) {
     return type == "storageBuffer" || type == "indirectStorageBuffer";
 }
 
+bool isTexture(std::string_view type) {
+    return type == "texture" || type == "texture3D" || type == "storageTexture";
+}
+
 bool usesTextureLoad(const JSValue& builder, const JSValue& texture) {
     if (!call(builder, "getComponentTypeFromTexture", {texture}).strictEquals("float"))
         return true;
@@ -53,17 +57,36 @@ bool usesTextureLoad(const JSValue& builder, const JSValue& texture) {
         texture.get("magFilter").strictEquals(NearestFilter);
 }
 
-std::string_view requireTexture2D(const JSValue& texture, bool storageBinding = false) {
+enum class TextureDimension { TwoD, TwoDArray, ThreeD };
+
+TextureDimension textureDimension(const JSValue& texture) {
+    if (texture.get("is3DTexture").toBoolean() || texture.get("isData3DTexture").toBoolean())
+        return TextureDimension::ThreeD;
+    if (texture.get("isArrayTexture").toBoolean() || texture.get("isDataArrayTexture").toBoolean())
+        return TextureDimension::TwoDArray;
+    return TextureDimension::TwoD;
+}
+
+const char* textureDimensionName(TextureDimension dimension) {
+    switch (dimension) {
+        case TextureDimension::TwoD: return "2d";
+        case TextureDimension::TwoDArray: return "2d_array";
+        case TextureDimension::ThreeD: return "3d";
+    }
+    throw std::logic_error("WGSLNodeBuilder: unknown texture dimension");
+}
+
+std::string_view requireTexture(const JSValue& texture, bool storageBinding = false) {
     if (!texture.isObject() || !texture.get("isTexture").strictEquals(true) ||
-        texture.get("isDepthTexture").toBoolean() || texture.get("isArrayTexture").toBoolean() ||
-        texture.get("isCubeTexture").toBoolean() || texture.get("isCompressedTexture").toBoolean() ||
-        texture.get("isData3DTexture").toBoolean() || texture.get("is3DTexture").toBoolean())
-        throw std::invalid_argument("WGSLNodeBuilder: expected a 2D texture");
+        texture.get("isDepthTexture").toBoolean() || texture.get("isCubeTexture").toBoolean() ||
+        texture.get("isCompressedTexture").toBoolean())
+        throw std::invalid_argument("WGSLNodeBuilder: unsupported texture type");
     if (texture.get("isStorageTexture").strictEquals(true))
         return webGPUStorageTextureFormat(texture).name;
     if (storageBinding)
         throw std::invalid_argument("WGSLNodeBuilder: storage binding requires a StorageTexture");
-    if (!texture.get("type").strictEquals(UnsignedByteType) || !texture.get("format").strictEquals(RGBAFormat))
+    if (textureDimension(texture) != TextureDimension::TwoD ||
+        !texture.get("type").strictEquals(UnsignedByteType) || !texture.get("format").strictEquals(RGBAFormat))
         throw std::invalid_argument("WGSLNodeBuilder: expected a 2D RGBA8 texture");
     return {};
 }
@@ -84,8 +107,15 @@ std::string wrapCoordinate(const std::string& coordinate, const JSValue& mode) {
     return "clamp( " + coordinate + ", 0.0, 1.0 )";
 }
 
-std::string textureLoad(const std::string& property, const std::string& uv, const std::string& level) {
-    return "textureLoad( " + property + ", " + uv + ", u32( " + level + " ) )";
+std::string textureLayer(TextureDimension dimension, const JSValue& layer) {
+    if (dimension == TextureDimension::TwoDArray) return layer.toBoolean() ? ", " + layer.toString() : ", 0";
+    if (layer.toBoolean()) throw std::invalid_argument("WGSLNodeBuilder: a texture layer requires a 2D array texture");
+    return {};
+}
+
+std::string textureLoad(const std::string& property, const std::string& uv, const std::string& level,
+                        const std::string& layer) {
+    return "textureLoad( " + property + ", " + uv + layer + ", u32( " + level + " ) )";
 }
 
 std::string textureDimensions(const JSValue& texture, const std::string& property, const std::string& level) {
@@ -96,15 +126,21 @@ std::string textureDimensions(const JSValue& texture, const std::string& propert
 }
 
 std::string nearestTextureSample(const JSValue& texture, const std::string& property,
-                                 std::string uv, const std::string& level, const JSValue& offset) {
+                                 std::string uv, const std::string& level, const std::string& layer,
+                                 const JSValue& offset) {
+    const bool is3D = textureDimension(texture) == TextureDimension::ThreeD;
+    const std::string vectorType = is3D ? "vec3" : "vec2";
+    const auto floatVector = vectorType + "<f32>";
+    const auto uintVector = vectorType + "<u32>";
     const auto dimensions = textureDimensions(texture, property, "u32( " + level + " )");
-    const auto extent = "vec2<f32>( " + dimensions + " )";
-    if (offset.toBoolean()) uv += " + vec2<f32>( " + offset.toString() + " ) / " + extent;
-    const auto x = wrapCoordinate("( " + uv + " ).x", texture.get("wrapS"));
-    const auto y = wrapCoordinate("( " + uv + " ).y", texture.get("wrapT"));
-    const auto texel = "vec2<u32>( clamp( floor( vec2<f32>( " + x + ", " + y + " ) * " + extent +
-        " ), vec2<f32>( 0.0 ), vec2<f32>( " + dimensions + " - vec2<u32>( 1u ) ) ) )";
-    return textureLoad(property, texel, level);
+    const auto extent = floatVector + "( " + dimensions + " )";
+    if (offset.toBoolean()) uv += " + " + floatVector + "( " + offset.toString() + " ) / " + extent;
+    auto wrapped = wrapCoordinate("( " + uv + " ).x", texture.get("wrapS")) + ", " +
+        wrapCoordinate("( " + uv + " ).y", texture.get("wrapT"));
+    if (is3D) wrapped += ", " + wrapCoordinate("( " + uv + " ).z", texture.get("wrapR"));
+    const auto texel = uintVector + "( clamp( floor( " + floatVector + "( " + wrapped + " ) * " + extent +
+        " ), " + floatVector + "( 0.0 ), " + floatVector + "( " + dimensions + " - " + uintVector + "( 1u ) ) ) )";
+    return textureLoad(property, texel, level, layer);
 }
 
 bool isCustomStruct(const JSValue& uniform) {
@@ -216,12 +252,13 @@ std::string getBindings(const JSValue& builder, std::initializer_list<const char
         const auto name = uniform.get("name").toString();
         auto& group = findGroup(groups, uniform);
         const auto groupIndex = static_cast<std::uint32_t>(&group - groups.data());
-        if (inputType == "texture" || inputType == "storageTexture") {
+        if (isTexture(inputType)) {
             if (!textureBindings)
                 throw std::logic_error("WGSLNodeBuilder: expected texture bindings");
             const auto texture = node.get("value");
             const bool storageImage = inputType == "storageTexture";
-            const auto storageFormat = requireTexture2D(texture, storageImage);
+            const auto storageFormat = requireTexture(texture, storageImage);
+            const std::string dimension = textureDimensionName(textureDimension(texture));
             if (std::find(textureNames.begin(), textureNames.end(), name) != textureNames.end()) continue;
             textureNames.push_back(name);
             std::uint32_t mipLevel = 0;
@@ -239,8 +276,8 @@ std::string getBindings(const JSValue& builder, std::initializer_list<const char
             }
             const auto image = group.nextBinding++;
             const auto type = storageImage ?
-                "texture_storage_2d<" + std::string(storageFormat) + ", " + storageTextureAccess(node, stage) + ">" :
-                "texture_2d<" + typeName(call(builder, "getComponentTypeFromTexture", {texture}).toString()) + ">";
+                "texture_storage_" + dimension + "<" + std::string(storageFormat) + ", " + storageTextureAccess(node, stage) + ">" :
+                "texture_" + dimension + "<" + typeName(call(builder, "getComponentTypeFromTexture", {texture}).toString()) + ">";
             declarations += bindingDeclaration(groupIndex, image) + " var " + name + " : " + type + ";\n";
             textureBindings->push_back({groupIndex, image, sampler, node, mipLevel});
         } else if (isStorage(inputType)) {
@@ -344,46 +381,58 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
     // WebGPU keeps the UV unchanged. The Vulkan upload handles the image's flipY flag.
     if (method == "isFlipY") return false;
     if (method == "generateStorageTextureLoad" || method == "generateTextureStore") {
-        requireTexture2D(a, true);
+        requireTexture(a, true);
+        const auto dimension = textureDimension(a);
         const auto property = arg(args, 1).toString();
         auto coord = arg(args, 2).toString();
         if (method == "generateTextureStore") {
-            if (!builder.get("shaderStage").strictEquals("compute") || arg(args, 3).toBoolean())
-                throw std::invalid_argument("WGSLNodeBuilder: storage texture writes require a compute shader and a 2D texture");
-            return "textureStore( " + property + ", " + coord + ", " + arg(args, 4).toString() + " )";
+            if (!builder.get("shaderStage").strictEquals("compute"))
+                throw std::invalid_argument("WGSLNodeBuilder: storage texture writes require a compute shader");
+            const auto depth = arg(args, 3);
+            if (dimension == TextureDimension::TwoDArray && !depth.toBoolean())
+                throw std::invalid_argument("WGSLNodeBuilder: storage texture array writes require a layer");
+            const auto layer = textureLayer(dimension, depth);
+            return "textureStore( " + property + ", " + coord + layer + ", " + arg(args, 4).toString() + " )";
         }
-        if (arg(args, 4).toBoolean())
-            throw std::invalid_argument("WGSLNodeBuilder: storage texture arrays are not supported yet");
+        const auto layer = textureLayer(dimension, arg(args, 4));
+        const auto vectorType = dimension == TextureDimension::ThreeD ? "vec3<i32>" : "vec2<i32>";
+        coord = vectorType + ("( " + coord + " )");
         const auto offset = arg(args, 5);
-        if (offset.toBoolean()) coord = "vec2<i32>( " + coord + " ) + " + offset.toString();
-        else coord = "vec2<i32>( " + coord + " )";
-        return "textureLoad( " + property + ", " + coord + " )";
+        if (offset.toBoolean()) coord += " + " + offset.toString();
+        return "textureLoad( " + property + ", " + coord + layer + " )";
     }
     if (method == "generateTexture" || method == "generateTextureLevel" ||
         method == "generateTextureBias" || method == "generateTextureGrad" ||
         method == "generateTextureSize" || method == "generateTextureLoad") {
-        requireTexture2D(a);
+        requireTexture(a);
+        const auto dimension = textureDimension(a);
         const auto property = arg(args, 1).toString();
         const auto coord = arg(args, 2).toString();
-        if (method == "generateTextureSize") return textureDimensions(a, property, coord);
+        if (method == "generateTextureSize") {
+            const auto size = textureDimensions(a, property, coord);
+            // TextureSizeNode's public result is uvec2 even for a 3D texture.
+            return dimension == TextureDimension::ThreeD ? size + ".xy" : size;
+        }
 
         if (method == "generateTextureLoad") {
             const auto level = arg(args, 3, nullptr), depth = arg(args, 4), offset = arg(args, 5);
-            if (depth.toBoolean()) throw std::invalid_argument("WGSLNodeBuilder: texture arrays are not supported yet");
+            const auto layer = textureLayer(dimension, depth);
             return textureLoad(property, offset.toBoolean() ? coord + " + " + offset.toString() : coord,
-                               level.isNull() ? "0u" : level.toString());
+                               level.isNull() ? "0u" : level.toString(), layer);
         }
 
         const bool basicSample = method == "generateTexture";
         const auto depth = arg(args, basicSample ? 3 : 4);
         const auto offset = arg(args, basicSample ? 4 : 5);
-        if (depth.toBoolean()) throw std::invalid_argument("WGSLNodeBuilder: texture arrays are not supported yet");
+        const auto layer = textureLayer(dimension, depth);
         const auto level = method == "generateTextureLevel" ? arg(args, 3).toString() : "0";
         const bool fragment = builder.get("shaderStage").strictEquals("fragment");
         const bool load = usesTextureLoad(builder, a);
         if ((method == "generateTextureBias" || method == "generateTextureGrad") && (!fragment || load))
             throw std::invalid_argument("WGSLNodeBuilder: texture bias and gradient require filterable fragment textures");
-        if (load) return nearestTextureSample(a, property, coord, level, offset);
+        if (load) return nearestTextureSample(a, property, coord, level, layer, offset);
+        if (method == "generateTextureGrad" && dimension == TextureDimension::ThreeD)
+            throw std::invalid_argument("WGSLNodeBuilder: 3D textures require three-component gradients");
 
         std::string operation = "textureSampleLevel";
         std::string extra = ", " + level;
@@ -399,7 +448,7 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
             extra = ", " + gradients.get("0").toString() + ", " + gradients.get("1").toString();
         }
         if (offset.toBoolean() && (!basicSample || fragment)) extra += ", " + offset.toString();
-        return operation + "( " + property + ", " + property + "_sampler, " + coord + extra + " )";
+        return operation + "( " + property + ", " + property + "_sampler, " + coord + layer + extra + " )";
     }
     if (method == "getInvocationLocalIndex") {
         builder.set("_invocationLocalIndex", true);
@@ -431,7 +480,7 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
             return "varyings." + name.toString();
         if (!a.get("isNodeUniform").toBoolean()) return name;
         const auto type = a.get("type").toString();
-        if (type == "texture" || type == "storageTexture") return name;
+        if (isTexture(type)) return name;
         if (isStorage(type) || type == "buffer") return isCustomStruct(a) ? name : JSValue(name.toString() + ".value");
         return a.get("groupNode").get("name").toString() + "." + name.toString();
     }

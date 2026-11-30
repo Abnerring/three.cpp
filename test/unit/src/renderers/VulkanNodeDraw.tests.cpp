@@ -5,12 +5,16 @@
 #include "materials/nodes/MeshBasicNodeMaterial.h"
 #include "nodes/accessors/Position.h"
 #include "nodes/accessors/StorageBufferNode.h"
+#include "nodes/accessors/StorageTexture3DNode.h"
 #include "nodes/accessors/StorageTextureNode.h"
+#include "nodes/accessors/Texture3DNode.h"
 #include "nodes/accessors/TextureNode.h"
 #include "nodes/core/IndexNode.h"
 #include "nodes/core/UniformNode.h"
 #include "nodes/tsl/TSLBase.h"
 #include "objects/Mesh.h"
+#include "renderers/common/Storage3DTexture.h"
+#include "renderers/common/StorageArrayTexture.h"
 #include "renderers/common/StorageBufferAttribute.h"
 #include "renderers/common/StorageTexture.h"
 #include "renderers/webgpu/WebGPURenderer.h"
@@ -624,6 +628,121 @@ void runIntegerStorageTextureFormats(WebGPURenderer& renderer) {
     require(rejected, "An unsigned storage texture was accepted as a signed sampled image");
 }
 
+void runLayeredStorageTextures(WebGPURenderer& renderer, const JSValue& camera) {
+    constexpr int width = 5, height = 3, depth = 4;
+    struct Texel {
+        int mip, x, y, z;
+        RGB color;
+    };
+    const auto tsl = nativeTSLBase();
+    for (const bool isArray : {false, true}) {
+        auto texture = (isArray ? nativeStorageArrayTextureConstructor() : nativeStorage3DTextureConstructor())
+            .construct({width, height, depth});
+        texture.set("generateMipmaps", true);
+        texture.set("mipmapsAutoUpdate", false);
+        texture.set("minFilter", LinearMipmapNearestFilter);
+        const auto storageTexture = isArray ? nativeStorageTextureNodeBinding("storageTexture")
+                                            : nativeStorageTexture3DNodeBinding("storageTexture3D");
+        // An array retains all layers at mip 1. A 3D mip halves its depth.
+        const Texel texels[] = {{0, 4, 2, 0, red}, {0, 4, 2, 3, green}, {1, 1, 0, isArray ? 3 : 1, blue}};
+        const auto writeMip = [&](const Texel& texel, bool fill = false) {
+            const int mipWidth = width >> texel.mip;
+            JSValue coords;
+            if (fill) {
+                const auto index = nativeIndexNodeBinding("instanceIndex");
+                coords = tsl.get("uvec2").call({}, {call(index, "mod", {mipWidth}), call(index, "div", {mipWidth})});
+            } else {
+                coords = isArray ? tsl.get("uvec2").call({}, {texel.x, texel.y})
+                                 : tsl.get("uvec3").call({}, {texel.x, texel.y, texel.z});
+            }
+            const auto& color = texel.color;
+            const auto value = tsl.get("vec4").call({}, {color[0] / 255.0, color[1] / 255.0, color[2] / 255.0, 1});
+            const auto write = tsl.get("Fn").call({}, {JSValue::function(
+                +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+                    auto image = captures[0].call({}, {captures[1]});
+                    if (!captures[5].isNull()) image = call(image, "depth", {captures[5]});
+                    call(image, "setMipLevel", {captures[4]});
+                    const auto store = nativeStorageTextureNodeBinding("textureStore").call({}, {image, captures[2], captures[3]});
+                    call(store, "toWriteOnly");
+                    return {};
+                }, {storageTexture, texture, coords, value, texel.mip, isArray ? JSValue(texel.z) : JSValue(nullptr)})});
+            return call(write.call(), "compute", {fill ? mipWidth * (height >> texel.mip) : 1});
+        };
+        for (const auto& texel : texels) renderer.compute(writeMip(texel));
+
+        const auto attribute = nativeStorageBufferAttributeConstructor().construct({1, 4, nativeGlobalBinding("Float32Array")});
+        const auto result = nativeStorageBufferNodeBinding("storage").call({}, {attribute, "vec4", 1});
+        const auto expectStorage = [&](const Texel& texel) {
+            const auto coords = isArray ? tsl.get("ivec2").call({}, {texel.x, texel.y})
+                                        : tsl.get("ivec3").call({}, {texel.x, texel.y, texel.z});
+            const auto read = tsl.get("Fn").call({}, {JSValue::function(
+                +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+                    auto image = captures[0].call({}, {captures[1]});
+                    if (!captures[5].isNull()) image = call(image, "depth", {captures[5]});
+                    call(image, "setMipLevel", {captures[4]});
+                    call(image, "toReadOnly");
+                    const auto value = call(image, "load", {captures[3]});
+                    call(call(captures[2], "element", {0}), "assign", {value});
+                    return {};
+                }, {storageTexture, texture, result, coords, texel.mip, isArray ? JSValue(texel.z) : JSValue(nullptr)})});
+            renderer.compute(call(read.call(), "compute", {1}));
+            const auto values = nativeGlobalBinding("Float32Array").construct({await(renderer.getArrayBufferAsync(attribute))});
+            const auto& color = texel.color;
+            require(values.get("0").strictEquals(color[0] / 255.0) &&
+                        values.get("1").strictEquals(color[1] / 255.0) &&
+                        values.get("2").strictEquals(color[2] / 255.0) && values.get("3").strictEquals(1),
+                    isArray ? "Storage load read the wrong array layer or mip" : "Storage load read the wrong 3D texel or mip");
+        };
+
+        const auto expectSample = [&](const Texel& texel, const char* label) {
+            const double u = (texel.x + .5) / (width >> texel.mip);
+            const double v = (texel.y + .5) / (height >> texel.mip);
+            JSValue fragment;
+            if (isArray) {
+                const auto uv = tsl.get("vec2").call({}, {u, v});
+                const auto sample = nativeTextureNodeBinding("textureLevel").call({}, {texture, uv, texel.mip});
+                fragment = call(sample, "depth", {texel.z});
+            } else {
+                const double w = (texel.z + .5) / (depth >> texel.mip);
+                const auto uvw = tsl.get("vec3").call({}, {u, v, w});
+                fragment = nativeTexture3DNodeBinding("texture3DLevel").call({}, {texture, uvw, texel.mip});
+            }
+            auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+            material.set("fragmentNode", fragment);
+            renderer.render(textureScene(material), camera);
+            expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, texel.color, label);
+        };
+        for (const auto& texel : texels) {
+            expectStorage(texel);
+            expectSample(texel, isArray ? "StorageArrayTexture fragment sample" : "Storage3DTexture fragment sample");
+        }
+
+        if (isArray) {
+            renderer.compute(writeMip({0, 0, 0, 0, red}, true));
+            renderer.compute(writeMip({0, 0, 0, 3, green}, true));
+            renderer.compute(writeMip({1, 0, 0, 0, yellow}, true));
+            renderer.compute(writeMip({1, 0, 0, 3, blue}, true));
+            texture.set("mipmapsAutoUpdate", true);
+            expectSample({1, 1, 0, 0, yellow}, "Array mip 1 retains its explicit color on layer 0");
+            expectSample({1, 1, 0, 3, blue}, "Array mip 1 retains its explicit color on layer 3");
+
+            // A read-only storage binding marks the mip chain for regeneration by the next sampled binding.
+            expectStorage({0, 0, 0, 0, red});
+            expectSample({1, 1, 0, 0, red}, "Regenerated array mip 1 on layer 0 after read-only storage use");
+            expectSample({1, 1, 0, 3, green}, "Regenerated array mip 1 on layer 3 after read-only storage use");
+        }
+
+        const auto invalid = writeMip({3, 0, 0, 0, yellow});
+        bool rejected = false;
+        try {
+            renderer.compute(invalid);
+        } catch (const std::out_of_range&) {
+            rejected = true;
+        }
+        require(rejected, isArray ? "Array texture accepted mip 3" : "3D texture accepted mip 3");
+    }
+}
+
 void runSrgbTextureNode(WebGPURenderer& renderer, const JSValue& camera) {
     const auto bytes = nativeGlobalBinding("Uint8Array").construct({4});
     setTexel(bytes, 0, {128, 64, 192});
@@ -679,6 +798,7 @@ void run(bool validation) {
     runExplicitStorageMipLevels(renderer, camera);
     runStorageTextureFormats(renderer, camera);
     runIntegerStorageTextureFormats(renderer);
+    runLayeredStorageTextures(renderer, camera);
     runSrgbTextureNode(renderer, camera);
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }

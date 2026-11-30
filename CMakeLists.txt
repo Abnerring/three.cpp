@@ -350,6 +350,8 @@ target_sources(threecpp PRIVATE
     src/nodes/accessors/Instance.cpp
     src/renderers/common/StorageBufferAttribute.cpp
     src/renderers/common/StorageTexture.cpp
+    src/renderers/common/Storage3DTexture.cpp
+    src/renderers/common/StorageArrayTexture.cpp
     src/renderers/common/IndirectStorageBufferAttribute.cpp
     src/renderers/common/StorageInstancedBufferAttribute.cpp
     src/renderers/common/ReadbackBuffer.cpp

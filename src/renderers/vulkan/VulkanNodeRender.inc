@@ -89,7 +89,7 @@ TextureRef nodeGraphicsTexture(const JSValue& texture) {
 struct NodeDataTexture {
     JSWeakValue owner, disposeListener;
     TextureRef image, sampler;
-    std::array<double, 5> samplerKey{};
+    std::array<double, 6> samplerKey{};
     double version = -1;
     bool placeholder = true;
 };
@@ -169,9 +169,10 @@ TextureConfig nodeDataTextureFormat(const JSValue& texture) {
 }
 
 TextureRef nodeDataTextureSampler(const JSValue& texture, NodeDataTexture& entry) {
+    const auto wrapR = texture.get("wrapR");
     const std::array key{texture.get("wrapS").toNumber(), texture.get("wrapT").toNumber(),
         texture.get("magFilter").toNumber(), texture.get("minFilter").toNumber(),
-        texture.get("anisotropy").toNumber()};
+        texture.get("anisotropy").toNumber(), wrapR.isUndefined() ? double(ClampToEdgeWrapping) : wrapR.toNumber()};
     if (entry.sampler && key == entry.samplerKey) return entry.sampler;
     const auto address = [](double wrap) {
         if (wrap == RepeatWrapping) return VK_SAMPLER_ADDRESS_MODE_REPEAT;
@@ -184,6 +185,7 @@ TextureRef nodeDataTextureSampler(const JSValue& texture, NodeDataTexture& entry
     };
     TextureConfig config;
     config.wrapS = address(key[0]); config.wrapT = address(key[1]);
+    config.wrapR = address(key[5]);
     config.mag = filter(key[2]); config.min = filter(key[3]);
     const bool linearMips = key[3] == LinearMipmapLinearFilter || key[3] == NearestMipmapLinearFilter;
     if (linearMips) config.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
@@ -198,16 +200,16 @@ TextureRef nodeDataTextureSampler(const JSValue& texture, NodeDataTexture& entry
     return entry.sampler = std::move(sampler);
 }
 
-std::uint32_t nodeDataDimension(const JSValue& value) const {
+static std::uint32_t nodeTextureDimension(const JSValue& value, std::uint32_t limit) {
     const auto number = value.toNumber();
-    if (!std::isfinite(number) || number < 1 || number > maxTextureSize || std::trunc(number) != number)
-        throw std::invalid_argument("Vulkan node DataTexture dimensions must be positive integers within the device limit");
+    if (!std::isfinite(number) || number < 1 || number > limit || std::trunc(number) != number)
+        throw std::invalid_argument("Vulkan node texture dimensions must be positive integers within the supported range");
     return std::uint32_t(number);
 }
 
 TextureUpload nodeDataUpload(const JSValue& image, const TextureConfig& config, std::uint32_t level, bool flipY) {
-    const auto width = nodeDataDimension(image.get("width"));
-    const auto height = nodeDataDimension(image.get("height"));
+    const auto width = nodeTextureDimension(image.get("width"), maxTextureSize);
+    const auto height = nodeTextureDimension(image.get("height"), maxTextureSize);
     if (level >= config.levels || width > std::max(1u, config.width >> level) ||
         height > std::max(1u, config.height >> level))
         throw std::out_of_range("Vulkan node DataTexture upload exceeds its allocated level");
@@ -252,8 +254,8 @@ TextureRef nodeDataTextureImage(const JSValue& texture, NodeDataTexture& entry) 
     const bool generate = texture.get("generateMipmaps").strictEquals(true);
     auto config = entry.placeholder ? nodeDataTextureFormat(texture) : entry.image->config;
     if (entry.placeholder) {
-        config.width = nodeDataDimension(image.get("width"));
-        config.height = nodeDataDimension(image.get("height"));
+        config.width = nodeTextureDimension(image.get("width"), maxTextureSize);
+        config.height = nodeTextureDimension(image.get("height"), maxTextureSize);
         const auto limit = std::uint32_t(std::floor(std::log2(std::max(config.width, config.height)))) + 1;
         if (mipCount > limit) throw std::out_of_range("Vulkan node DataTexture has too many mip levels");
         config.levels = mipCount ? mipCount : generate ? limit : 1;
@@ -291,8 +293,27 @@ VkPipelineStageFlags nodeTextureShaderStages() const {
         (queueSupportsCompute ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0);
 }
 
+ManagedTextureShape nodeStorageTextureShape(const TextureConfig& config) {
+    if (config.viewType == VK_IMAGE_VIEW_TYPE_3D) return {0x806f, config.imageDepth};
+    if (config.viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY) return {0x8c1a, config.arrayLayers};
+    return {};
+}
+
+VkImageViewType nodeImageViewType(const VulkanShaderInterface::Descriptor& descriptor) {
+    if (!descriptor.imageMultisampled && descriptor.imageDepth != 1) {
+        if (descriptor.imageDimension == SpvDim2D)
+            return descriptor.imageArray ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+        if (descriptor.imageDimension == SpvDim3D && !descriptor.imageArray)
+            return VK_IMAGE_VIEW_TYPE_3D;
+    }
+    throw std::invalid_argument("Vulkan node textures require non-depth, single-sample 2D, 2D array, or 3D images");
+}
+
 void generateNodeStorageMipmaps(TextureResource& texture) {
-    validateManagedTexture(texture.config, {}, true, false, VK_IMAGE_USAGE_STORAGE_BIT);
+    if (texture.config.viewType == VK_IMAGE_VIEW_TYPE_3D)
+        throw std::invalid_argument("Automatic mipmap generation is unsupported for Storage3DTexture");
+    validateManagedTexture(texture.config, nodeStorageTextureShape(texture.config), true, false, VK_IMAGE_USAGE_STORAGE_BIT);
+    const auto layers = texture.config.arrayLayers;
     const auto commands = textureCommandBuffer;
     check(api.vkResetCommandBuffer(commands, 0), "vkResetCommandBuffer(storage texture mipmaps)");
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -311,7 +332,7 @@ void generateNodeStorageMipmaps(TextureResource& texture) {
         barrier.newLayout = newLayout;
         barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
         barrier.image = texture.image.image;
-        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0, 1};
+        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0, layers};
         api.vkCmdPipelineBarrier(commands, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
     };
     auto width = texture.config.width;
@@ -325,8 +346,8 @@ void generateNodeStorageMipmaps(TextureResource& texture) {
         const auto nextWidth = std::max(1u, width / 2);
         const auto nextHeight = std::max(1u, height / 2);
         VkImageBlit blit{};
-        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 0, 1};
-        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
+        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 0, layers};
+        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, layers};
         blit.srcOffsets[1] = {int(width), int(height), 1};
         blit.dstOffsets[1] = {int(nextWidth), int(nextHeight), 1};
         api.vkCmdBlitImage(commands, texture.image.image, source, texture.image.image, destination, 1, &blit, VK_FILTER_LINEAR);
@@ -365,14 +386,23 @@ TextureRef nodeStorageTextureImage(const JSValue& texture, NodeDataTexture& entr
         config.components = imageFormat.components;
         config.componentBytes = imageFormat.componentBytes;
         const auto image = texture.get("image");
-        config.width = nodeDataDimension(image.get("width"));
-        config.height = nodeDataDimension(image.get("height"));
+        config.width = nodeTextureDimension(image.get("width"), UINT32_MAX);
+        config.height = nodeTextureDimension(image.get("height"), UINT32_MAX);
+        if (texture.get("is3DTexture").strictEquals(true)) {
+            config.imageDepth = nodeTextureDimension(image.get("depth"), UINT32_MAX);
+            config.viewType = VK_IMAGE_VIEW_TYPE_3D;
+        } else if (texture.get("isArrayTexture").strictEquals(true)) {
+            config.arrayLayers = nodeTextureDimension(image.get("depth"), UINT32_MAX);
+            config.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+        }
         const auto mipmaps = texture.get("mipmaps").get("length");
         const auto mipCount = nodeInputInteger(mipmaps, "StorageTexture mip count");
-        const auto limit = std::uint32_t(std::floor(std::log2(std::max(config.width, config.height)))) + 1;
+        const auto limit = std::bit_width(std::max({config.width, config.height, config.imageDepth}));
         if (mipCount > limit) throw std::out_of_range("Vulkan node StorageTexture has too many mip levels");
-        config.levels = mipCount ? mipCount : texture.get("generateMipmaps").strictEquals(true) ? limit : 1;
-        validateManagedTexture(config, {}, false, false, VK_IMAGE_USAGE_STORAGE_BIT);
+        // Three.js Textures.getMipLevels uses the width and height for inferred levels.
+        const auto inferredLevels = std::bit_width(std::max(config.width, config.height));
+        config.levels = mipCount ? mipCount : texture.get("generateMipmaps").strictEquals(true) ? inferredLevels : 1;
+        validateManagedTexture(config, nodeStorageTextureShape(config), false, false, VK_IMAGE_USAGE_STORAGE_BIT);
         entry.image = createTextureResource(config, {}, {}, true, false, true);
         entry.version = version;
     }
@@ -390,8 +420,7 @@ TextureRef nodeStorageTextureImage(const JSValue& texture, NodeDataTexture& entr
 }
 
 bool isNodeStorageTexture(const JSValue& texture) {
-    return texture.isObject() && texture.get("isStorageTexture").strictEquals(true) &&
-        !texture.get("is3DTexture").toBoolean() && !texture.get("isArrayTexture").toBoolean();
+    return texture.isObject() && texture.get("isStorageTexture").strictEquals(true);
 }
 
 struct NodeTextureSnapshot {
@@ -406,7 +435,7 @@ TextureRef nodeTextureBinding(const JSValue& texture, VkDescriptorType kind, std
     if (found == snapshots.end()) {
         const bool storage = isNodeStorageTexture(texture);
         if (!storage && (!texture.isObject() || !texture.get("isDataTexture").strictEquals(true)))
-            throw std::invalid_argument("Vulkan node texture binding requires a managed 2D DataTexture or StorageTexture");
+            throw std::invalid_argument("Vulkan node texture binding requires a managed DataTexture or storage texture");
         snapshots.push_back({texture, nodeDataTexture(texture), {}, {}, storage});
         found = std::prev(snapshots.end());
     }
@@ -529,6 +558,14 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command) {
 
     std::vector<NodeTextureSnapshot> textureResources;
     const auto addTexture = [&](const VulkanNodeRender::TextureBinding& texture, TextureRef resource) {
+        for (const auto& stage : interfaces) {
+            for (const auto& descriptor : stage.descriptors) {
+                if (descriptor.set == texture.set && descriptor.binding == texture.binding &&
+                    descriptor.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+                    resource->config.viewType != nodeImageViewType(descriptor))
+                    throw std::invalid_argument("Texture image dimension does not match the graphics shader");
+            }
+        }
         if (resource->target.get() == active.get())
             throw std::invalid_argument("A node cannot sample its active color attachment");
         if (!snapshot.samplers.emplace(VulkanProgramUniforms::Key{texture.set, texture.binding},

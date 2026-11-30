@@ -789,14 +789,15 @@ struct VulkanRenderer::Impl {
         JSWeakValue listener;
     };
     struct ComputeProgram {
-        struct StorageImage {
+        struct ImageBinding {
             std::uint32_t set, binding;
+            VkImageViewType viewType;
             VkFormat format;
             bool writable;
         };
         std::vector<std::uint32_t> words;
         std::array<std::uint32_t, 3> localSize{};
-        std::vector<StorageImage> storageImages;
+        std::vector<ImageBinding> images;
         std::unique_ptr<VulkanPipelineLayout> layout;
         VkPipeline pipeline = VK_NULL_HANDLE;
     };
@@ -883,12 +884,15 @@ struct VulkanRenderer::Impl {
     JSValue managedAttributes, managedBindings;
     struct TextureConfig {
         std::uint32_t width = 1, height = 1, levels = 1, components = 4, componentBytes = 1;
+        std::uint32_t imageDepth = 1, arrayLayers = 1;
+        VkImageViewType viewType = VK_IMAGE_VIEW_TYPE_2D;
         VkFormat format = VK_FORMAT_R8G8B8A8_UNORM;
         double type = UnsignedByteType;
         VkFilter mag = VK_FILTER_NEAREST, min = VK_FILTER_NEAREST;
         VkSamplerMipmapMode mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
         VkSamplerAddressMode wrapS = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         VkSamplerAddressMode wrapT = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        VkSamplerAddressMode wrapR = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
         float anisotropy = 1;
         bool mipFilter = false, generateMipmaps = false, flipY = false, premultiplyAlpha = false;
         std::uint32_t unpackAlignment = 1;
@@ -2039,7 +2043,7 @@ struct VulkanRenderer::Impl {
         VkSamplerCreateInfo sampler{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         sampler.magFilter = config.mag; sampler.minFilter = config.min; sampler.mipmapMode = config.mipmapMode;
         sampler.addressModeU = config.wrapS; sampler.addressModeV = config.wrapT;
-        sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sampler.addressModeW = config.wrapR;
         sampler.anisotropyEnable = config.anisotropy > 1; sampler.maxAnisotropy = config.anisotropy;
         sampler.maxLod = maxLod;
         VkSampler result = VK_NULL_HANDLE;
@@ -2053,9 +2057,9 @@ struct VulkanRenderer::Impl {
         if (!cached) {
             VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
             view.image = texture.image.image;
-            view.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            view.viewType = texture.config.viewType;
             view.format = texture.config.format;
-            view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0, 1};
+            view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0, texture.config.arrayLayers};
             VkImageView handle = VK_NULL_HANDLE;
             check(api.vkCreateImageView(device, &view, nullptr, &handle), "vkCreateImageView(storage texture)");
             cached = handle;
@@ -2076,9 +2080,10 @@ struct VulkanRenderer::Impl {
         result->config = config;
         auto& image = result->image;
         VkImageCreateInfo create{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
-        create.imageType = VK_IMAGE_TYPE_2D; create.format = config.format;
-        create.extent = {config.width, config.height, 1}; create.mipLevels = config.levels;
-        create.arrayLayers = 1;
+        create.imageType = config.viewType == VK_IMAGE_VIEW_TYPE_3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D;
+        create.format = config.format;
+        create.extent = {config.width, config.height, config.imageDepth}; create.mipLevels = config.levels;
+        create.arrayLayers = config.arrayLayers;
         create.samples = VK_SAMPLE_COUNT_1_BIT;
         create.tiling = VK_IMAGE_TILING_OPTIMAL;
         create.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -2096,8 +2101,8 @@ struct VulkanRenderer::Impl {
         check(api.vkAllocateMemory(device, &allocate, nullptr, &image.memory), "vkAllocateMemory(texture)");
         check(api.vkBindImageMemory(device, image.image, image.memory, 0), "vkBindImageMemory(texture)");
         VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
-        view.image = image.image; view.viewType = VK_IMAGE_VIEW_TYPE_2D; view.format = config.format;
-        view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, config.levels, 0, 1};
+        view.image = image.image; view.viewType = config.viewType; view.format = config.format;
+        view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, config.levels, 0, config.arrayLayers};
         check(api.vkCreateImageView(device, &view, nullptr, &image.view), "vkCreateImageView(texture)");
         if (createSampler)
             result->sampler = createTextureSampler(config, config.mipFilter ? float(config.levels - 1) : 0);
@@ -2126,7 +2131,7 @@ struct VulkanRenderer::Impl {
             transition.oldLayout = oldLayout; transition.newLayout = newLayout;
             transition.srcQueueFamilyIndex = transition.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             transition.image = target ? target : image.image;
-            transition.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, first, levels, 0, 1};
+            transition.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, first, levels, 0, config.arrayLayers};
             api.vkCmdPipelineBarrier(textureCommandBuffer, sourceStage, destinationStage, 0, 0, nullptr,
                                      0, nullptr, 1, &transition);
         };
@@ -2138,8 +2143,10 @@ struct VulkanRenderer::Impl {
                     shaderStages, VK_PIPELINE_STAGE_TRANSFER_BIT, previous->image.image);
             std::vector<VkImageCopy> regions;
             for (std::uint32_t level = 0; level < config.levels; ++level) {
-                VkImageCopy copy{}; copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
-                copy.extent = {std::max(1u, config.width >> level), std::max(1u, config.height >> level), 1};
+                VkImageCopy copy{};
+                copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, config.arrayLayers};
+                copy.extent = {std::max(1u, config.width >> level), std::max(1u, config.height >> level),
+                               std::max(1u, config.imageDepth >> level)};
                 regions.push_back(copy);
             }
             api.vkCmdCopyImage(textureCommandBuffer, previous->image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
@@ -2149,7 +2156,7 @@ struct VulkanRenderer::Impl {
                     VK_PIPELINE_STAGE_TRANSFER_BIT, shaderStages, previous->image.image);
         } else {
             const VkClearColorValue zero{};
-            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, config.levels, 0, 1};
+            const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, config.levels, 0, config.arrayLayers};
             api.vkCmdClearColorImage(textureCommandBuffer, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
         }
         barrier(0, config.levels, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
@@ -2157,22 +2164,24 @@ struct VulkanRenderer::Impl {
                 VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
         if (staging) api.vkCmdCopyBufferToImage(textureCommandBuffer, staging->buffer, image.image,
                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, std::uint32_t(copies.size()), copies.data());
-        std::uint32_t previousWidth = config.width, previousHeight = config.height;
+        std::uint32_t previousWidth = config.width, previousHeight = config.height, previousDepth = config.imageDepth;
         for (std::uint32_t level = 1; config.generateMipmaps && level < config.levels; ++level) {
             barrier(level - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
             const auto nextWidth = std::max(1u, previousWidth / 2), nextHeight = std::max(1u, previousHeight / 2);
-            VkImageBlit blit{}; blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 0, 1};
-            blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
-            blit.srcOffsets[1] = {int(previousWidth), int(previousHeight), 1};
-            blit.dstOffsets[1] = {int(nextWidth), int(nextHeight), 1};
+            const auto nextDepth = std::max(1u, previousDepth / 2);
+            VkImageBlit blit{};
+            blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 0, config.arrayLayers};
+            blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, config.arrayLayers};
+            blit.srcOffsets[1] = {int(previousWidth), int(previousHeight), int(previousDepth)};
+            blit.dstOffsets[1] = {int(nextWidth), int(nextHeight), int(nextDepth)};
             api.vkCmdBlitImage(textureCommandBuffer, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
             barrier(level - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT, shaderStages);
-            previousWidth = nextWidth; previousHeight = nextHeight;
+            previousWidth = nextWidth; previousHeight = nextHeight; previousDepth = nextDepth;
         }
         barrier(config.generateMipmaps ? config.levels - 1 : 0, config.generateMipmaps ? 1 : config.levels,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, result->layout,

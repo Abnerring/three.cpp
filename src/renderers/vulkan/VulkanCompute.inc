@@ -41,9 +41,9 @@ ComputeProgram& computeProgram(std::span<const std::uint32_t> words) {
             binding.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || binding.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         if (!supported || binding.count != 1 || !binding.arrayDimensions.empty())
             throw std::invalid_argument("Compute pipeline requires individual buffer, image, or sampler descriptors");
-        if (image && (binding.imageDimension != SpvDim2D || binding.imageArray || binding.imageMultisampled ||
-                      binding.imageDepth == 1))
-            throw std::invalid_argument("Compute texture descriptors currently require non-depth 2D images");
+        if (!image) continue;
+        const auto viewType = nodeImageViewType(binding);
+        VkFormat imageFormat = VK_FORMAT_UNDEFINED;
         if (binding.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
             const auto format = std::ranges::find(storageImageFormats, binding.imageFormat,
                                                   &VulkanStorageImageFormat::shaderFormat);
@@ -51,8 +51,10 @@ ComputeProgram& computeProgram(std::span<const std::uint32_t> words) {
                 throw std::invalid_argument("Unsupported compute storage image shader format");
             if (format->extended && !storageImageExtendedFormats)
                 throw std::invalid_argument("Compute storage image format requires shaderStorageImageExtendedFormats");
-            program->storageImages.push_back({binding.set, binding.binding, format->format, !binding.imageReadOnly});
+            imageFormat = format->format;
         }
+        program->images.push_back({binding.set, binding.binding, viewType, imageFormat,
+                                   binding.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && !binding.imageReadOnly});
     }
 
     const auto stage = module.pipelineStages().front();
@@ -216,6 +218,7 @@ void dispatchCompute(std::span<const std::uint32_t> words, std::span<const Vulka
         const VulkanCompute::StorageBinding* storage = nullptr;
         const VulkanCompute::UniformBinding* uniform = nullptr;
         const VulkanCompute::TextureBinding* texture = nullptr;
+        VkImageViewType viewType = VK_IMAGE_VIEW_TYPE_MAX_ENUM;
         VkFormat storageFormat = VK_FORMAT_UNDEFINED;
         bool writesImage = false;
     };
@@ -242,11 +245,12 @@ void dispatchCompute(std::span<const std::uint32_t> words, std::span<const Vulka
                 const auto match = std::ranges::find_if(textures, matches);
                 if (match == textures.end()) throw std::invalid_argument("Missing compute texture or sampler binding");
                 binding.texture = &*match;
-                if (entry.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
-                    const auto storage = std::ranges::find_if(program.storageImages, matches);
-                    if (storage == program.storageImages.end()) throw std::logic_error("Missing reflected storage image");
-                    binding.storageFormat = storage->format;
-                    binding.writesImage = storage->writable;
+                if (entry.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER) {
+                    const auto image = std::ranges::find_if(program.images, matches);
+                    if (image == program.images.end()) throw std::logic_error("Missing reflected compute image");
+                    binding.viewType = image->viewType;
+                    binding.storageFormat = image->format;
+                    binding.writesImage = image->writable;
                 }
                 ++textureCount;
             }
@@ -319,9 +323,13 @@ void dispatchCompute(std::span<const std::uint32_t> words, std::span<const Vulka
         if (entry.texture) {
             const auto& texture = entry.texture->texture;
             const auto resource = nodeTextureBinding(texture, entry.type, textureResources);
+            if (entry.type != VK_DESCRIPTOR_TYPE_SAMPLER && resource->config.viewType != entry.viewType)
+                throw std::invalid_argument("Texture image dimension does not match the compute shader");
             if (entry.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && entry.storageFormat != resource->config.format)
                 throw std::invalid_argument("Storage texture image format does not match the compute shader");
-            if (entry.writesImage && resource->config.levels > 1 && texture.get("mipmapsAutoUpdate").strictEquals(true))
+            // Three.js Bindings marks mipmaps dirty for every storage access, including read-only.
+            if (entry.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && resource->config.levels > 1 &&
+                texture.get("mipmapsAutoUpdate").strictEquals(true))
                 dirtyMipmaps.push_back(resource);
             const auto view = entry.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
                 ? storageTextureView(*resource, entry.texture->mipLevel) : resource->image.view;
@@ -362,7 +370,7 @@ void dispatchCompute(std::span<const std::uint32_t> words, std::span<const Vulka
         shader.dstAccessMask |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
         stages |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
     }
-    const bool writesImages = std::ranges::any_of(program.storageImages, &ComputeProgram::StorageImage::writable);
+    const bool writesImages = std::ranges::any_of(program.images, &ComputeProgram::ImageBinding::writable);
     if (writesImages) shader.srcAccessMask |= VK_ACCESS_SHADER_READ_BIT;
     VkPipelineStageFlags producers = writesImages ? nodeTextureShaderStages() : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
     // Order earlier readback copies before this dispatch can overwrite their

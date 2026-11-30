@@ -1,3 +1,9 @@
+# 2026-12-01 Vulkan 三维和数组存储纹理
+
+- Windows GPU 验证 5×3×4 的三维纹理和二维数组纹理在不同切片及层上的计算写入、存储读取和片元采样。显式 mip 1 缩小三维深度并保留数组层数，越界 mip 绑定被拒绝。数组自动 mip 更新对各层独立执行，覆盖只读存储访问触发更新。
+- 固定版差分验证 Storage3DTexture 和 StorageArrayTexture 的默认属性、尺寸变更、dispose 事件、克隆及 StorageTexture3DNode 的行为。五项定向 CTest、Khronos 同步验证和 1,251 项移植审计通过。
+
+
 # 2026-12-01 Vulkan 32 位整数存储纹理
 
 - Windows GPU 验证 r32sint、rg32sint、rgba32sint、r32uint、rg32uint、rgba32uint 的计算写入、存储读取和普通采样。整数读回逐分量匹配，覆盖负值和超过 2²⁴ 的值。采样会拒绝与纹理声明分量类型不符的 internalFormat。

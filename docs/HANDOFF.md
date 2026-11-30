@@ -1,3 +1,10 @@
+# 2026-12-01 Vulkan 三维和数组存储纹理
+
+实现 Storage3DTexture 和 StorageArrayTexture 的构造、克隆与尺寸变更行为，并通过 Three.WebGPU 入口导出。TSL 生成三维和二维数组的 WGSL 存储绑定和采样绑定。Vulkan 复用同一图像，存储绑定使用单级视图，普通采样使用完整 mip 链。
+
+Windows Vulkan 验证覆盖不同切片和数组层、显式 mip 1、采样、越界拒绝和数组自动 mip 更新。固定版类与节点差分及 Khronos 同步验证通过。后续接入图形着色器的存储绑定与现代 MRT。
+
+
 # 2026-12-01 Vulkan 32 位整数存储纹理
 
 二维 StorageTexture 支持 R、RG、RGBA 的有符号和无符号 32 位格式，兼容固定版的普通格式常量与 IntegerFormat 常量。普通整数采样使用 textureLoad，保留分量的有符号性和整数精度。图像格式与采样分量类型不符时拒绝提交。
