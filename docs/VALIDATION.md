@@ -1,3 +1,9 @@
+# 2026-12-01 传统 Vulkan 3D 纹理的 mip 切片验证
+
+- Windows 构建通过，纹理复制和异步读回两组 GPU CTest 均通过。新增像素检查覆盖 mip 1 多切片复制、同一 mip 跨切片、未覆盖 texel 和基础 mip 保留。
+- 审计仍为 1,251 项，0 项 AST 解析错误。尝试启用 Vulkan 验证层时，当前环境未安装该层。
+- 日志位于 D:/Temp/surui/threecpp-volume-blit-build.log 和 threecpp-volume-blit-regression.log。
+
 # 2026-12-01 传统 Vulkan 异步像素读回
 
 - Windows 构建和 16 项定向 CTest 通过，其中 10 项使用 GPU。新增像素测试覆盖 MRT 附件选择、Promise 返回原始数组、并发传输、源目标销毁、默认帧缓冲首次绘制、像素打包和越界字节保留。

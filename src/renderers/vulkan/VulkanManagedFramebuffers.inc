@@ -522,12 +522,17 @@ struct ManagedTransferColor {
     VkFormat format = VK_FORMAT_UNDEFINED;
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
     std::uint32_t width = 0, height = 0, mip = 0, layer = 0;
+    int z = 0;
     bool screen = false;
+    bool volume = false;
     TextureRef texture;
     std::shared_ptr<ManagedRenderbufferImage> renderbuffer;
 
     VkImageSubresourceLayers subresource() const {
         return {VK_IMAGE_ASPECT_COLOR_BIT, mip, layer, 1};
+    }
+    bool sharesSubresource(const ManagedTransferColor& other) const {
+        return image == other.image && mip == other.mip && layer == other.layer;
     }
     VkImageLayout idleLayout() const {
         return texture ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -537,7 +542,8 @@ struct ManagedTransferColor {
 static ManagedTransferColor managedTransferColor(const ManagedFramebufferStorage::Attachment& attachment) {
     ManagedTransferColor color;
     if (const auto& storage = attachment.texture) {
-        if (storage->shape.target == 0x806f) return color;
+        color.volume = storage->shape.target == 0x806f;
+        if (color.volume) color.z = attachment.layer;
         color.texture = storage->resource;
         color.image = color.texture->image.image;
         color.format = storage->config.format;
@@ -651,11 +657,11 @@ std::uint32_t blitManagedFramebuffer(const VulkanTextureCommands::Blit& blit){
     const auto colorType=managedColorType(source.format);
     for(const auto& destination:destinations){
         if(!destination.image||destination.samples!=VK_SAMPLE_COUNT_1_BIT||
-            (source.image==destination.image&&source.mip==destination.mip&&source.layer==destination.layer))
+            (source.sharesSubresource(destination)&&source.z==destination.z))
             return invalidOperation;
         if(colorType!=managedColorType(destination.format)||(linear&&colorType!=ManagedColorType::NonInteger))
             return invalidOperation;
-        if(resolve&&(linear||!blit.read||!blit.draw||source.format!=destination.format||blit.source!=blit.destination))
+        if(resolve&&(linear||!blit.read||!blit.draw||destination.volume||source.format!=destination.format||blit.source!=blit.destination))
             return invalidOperation;
     }
     std::shared_ptr<GpuTarget> sourceDepth,destinationDepth;
@@ -730,6 +736,8 @@ std::uint32_t blitManagedFramebuffer(const VulkanTextureCommands::Blit& blit){
     };
     for(const auto& destination:destinations){
         if(resolve||directCopy(destination))continue;
+        // A volume blit requires base array layer zero on both images.
+        if((source.volume||destination.volume)&&(source.layer||destination.layer))return invalidOperation;
         VkFormatProperties sourceFeatures{},destinationFeatures{};
         api.vkGetPhysicalDeviceFormatProperties(physicalDevice,source.format,&sourceFeatures);
         api.vkGetPhysicalDeviceFormatProperties(physicalDevice,destination.format,&destinationFeatures);
@@ -782,25 +790,36 @@ std::uint32_t blitManagedFramebuffer(const VulkanTextureCommands::Blit& blit){
     constexpr auto transferStage=managedTransferStage;
     constexpr auto readLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,writeLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
     if(copyColor){
-        prepareManagedTransferColor(commandBufferForBlit,source,readLayout,VK_ACCESS_TRANSFER_READ_BIT);
-        const VkOffset3D srcOffset{std::min(src[0],src[2]),std::min(src[1],src[3]),0};
-        const VkOffset3D dstOffset{std::min(dst[0],dst[2]),std::min(dst[1],dst[3]),0};
+        // Layout transitions cover the entire volume mip, even when only one slice is copied.
+        const bool sharesSourceMip = std::any_of(destinations.begin(), destinations.end(),
+            [&](const ManagedTransferColor& target) { return source.sharesSubresource(target); });
+        const auto sourceLayout = sharesSourceMip ? VK_IMAGE_LAYOUT_GENERAL : readLayout;
+        const VkAccessFlags sourceAccess = sharesSourceMip
+            ? VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT : VK_ACCESS_TRANSFER_READ_BIT;
+        prepareManagedTransferColor(commandBufferForBlit,source,sourceLayout,sourceAccess);
+        const VkOffset3D srcOffset{std::min(src[0],src[2]),std::min(src[1],src[3]),source.z};
         const VkExtent3D extent{std::uint32_t(std::abs(delta(src,0))),std::uint32_t(std::abs(delta(src,1))),1};
         for(const auto& destination:destinations){
-            prepareManagedTransferColor(commandBufferForBlit,destination,writeLayout,VK_ACCESS_TRANSFER_WRITE_BIT);
+            const bool sharedMip = source.sharesSubresource(destination);
+            const auto destinationLayout = sharedMip ? VK_IMAGE_LAYOUT_GENERAL : writeLayout;
+            const VkOffset3D dstOffset{std::min(dst[0],dst[2]),std::min(dst[1],dst[3]),destination.z};
+            if(!sharedMip)
+                prepareManagedTransferColor(commandBufferForBlit,destination,destinationLayout,VK_ACCESS_TRANSFER_WRITE_BIT);
             if(resolve){
                 const VkImageResolve region{source.subresource(),srcOffset,destination.subresource(),dstOffset,extent};
-                api.vkCmdResolveImage(commandBufferForBlit,source.image,readLayout,destination.image,writeLayout,1,&region);
+                api.vkCmdResolveImage(commandBufferForBlit,source.image,sourceLayout,destination.image,destinationLayout,1,&region);
             }else if(directCopy(destination)){
                 const VkImageCopy region{source.subresource(),srcOffset,destination.subresource(),dstOffset,extent};
-                api.vkCmdCopyImage(commandBufferForBlit,source.image,readLayout,destination.image,writeLayout,1,&region);
+                api.vkCmdCopyImage(commandBufferForBlit,source.image,sourceLayout,destination.image,destinationLayout,1,&region);
             }else{
                 VkImageBlit region{};
                 region.srcSubresource=source.subresource();
                 region.dstSubresource=destination.subresource();
-                region.srcOffsets[0]={src[0],src[1],0};region.srcOffsets[1]={src[2],src[3],1};
-                region.dstOffsets[0]={dst[0],dst[1],0};region.dstOffsets[1]={dst[2],dst[3],1};
-                api.vkCmdBlitImage(commandBufferForBlit,source.image,readLayout,destination.image,writeLayout,1,&region,
+                region.srcOffsets[0]={src[0],src[1],source.z};
+                region.srcOffsets[1]={src[2],src[3],source.z+1};
+                region.dstOffsets[0]={dst[0],dst[1],destination.z};
+                region.dstOffsets[1]={dst[2],dst[3],destination.z+1};
+                api.vkCmdBlitImage(commandBufferForBlit,source.image,sourceLayout,destination.image,destinationLayout,1,&region,
                     linear?VK_FILTER_LINEAR:VK_FILTER_NEAREST);
             }
             if(destination.screen){
@@ -814,11 +833,11 @@ std::uint32_t blitManagedFramebuffer(const VulkanTextureCommands::Blit& blit){
                 host.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;host.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
                 api.vkCmdPipelineBarrier(commandBufferForBlit,transferStage,VK_PIPELINE_STAGE_HOST_BIT,0,1,&host,0,nullptr,0,nullptr);
                 restoreManagedTransferColor(commandBufferForBlit,destination,readLayout,VK_ACCESS_TRANSFER_READ_BIT);
-            }else{
-                restoreManagedTransferColor(commandBufferForBlit,destination,writeLayout,VK_ACCESS_TRANSFER_WRITE_BIT);
+            }else if(!sharedMip){
+                restoreManagedTransferColor(commandBufferForBlit,destination,destinationLayout,VK_ACCESS_TRANSFER_WRITE_BIT);
             }
         }
-        restoreManagedTransferColor(commandBufferForBlit,source,readLayout,VK_ACCESS_TRANSFER_READ_BIT);
+        restoreManagedTransferColor(commandBufferForBlit,source,sourceLayout,sourceAccess);
     }
     std::shared_ptr<ManagedRenderbufferImage> sourceDepthBuffer,destinationDepthBuffer;
     if(resolveAspects&&!resolveDepth){
@@ -1182,7 +1201,7 @@ std::uint32_t readManagedFramebuffer(VulkanTextureCommands::ReadPixels& read) {
     }
     VkBufferImageCopy copy{};
     copy.imageSubresource = color.subresource();
-    copy.imageOffset = {int(left), color.screen ? int(color.height - top) : int(bottom), 0};
+    copy.imageOffset = {int(left), color.screen ? int(color.height - top) : int(bottom), color.z};
     copy.imageExtent = {std::uint32_t(read.region.width), std::uint32_t(read.region.height), 1};
     api.vkCmdCopyImageToBuffer(commands, color.image, layout, transfer->staging.buffer, 1, &copy);
     restoreManagedTransferColor(commands, color, layout, VK_ACCESS_TRANSFER_READ_BIT);

@@ -1,3 +1,9 @@
+# 2026-12-01 传统 Vulkan 3D 纹理的 mip 切片复制
+
+沿用固定版 WebGLRenderer 的逐切片颜色 blit。Vulkan 传输分别记录数组层和 3D 切片坐标。同一个 3D mip 的不同切片共用一次布局切换，原切片与其他 mip 保持不变。实际 GPU 像素测试覆盖 mip 1 的两切片复制、同 mip 跨切片及同切片错误。
+
+后续补齐跨分量复制格式校验、涉及非零数组层的 3D 格式转换或缩放、直接向 3D 切片绘制，再推进传统后处理和窗口呈现。
+
 # 2026-12-01 传统 Vulkan 异步像素读回
 
 固定上游 11738a9d55e502fb484cefffcea3a66dc44e9fe9。readRenderTargetPixelsAsync 和 probeAsync 从上游生成，经原生像素打包缓冲和 Vulkan fence 读回。恢复帧缓冲绑定后，每隔 4 毫秒查询 fence。宿主在创建 renderer 的线程调用 drainHostTasks() 推进 Promise。多个请求保留各自的图像和缓冲，目标销毁后已提交的读回仍可完成。

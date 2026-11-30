@@ -2,11 +2,14 @@
 #include "core/NativeArray.h"
 #include "geometries/PlaneGeometry.h"
 #include "materials/RawShaderMaterial.h"
+#include "math/Box3.h"
 #include "math/Vector2.h"
+#include "math/Vector3.h"
 #include "objects/Mesh.h"
 #include "renderers/VulkanRenderer.h"
 #include "renderers/WebGLRenderTarget.h"
 #include "scenes/Scene.h"
+#include "textures/Data3DTexture.h"
 #include "textures/DataTexture.h"
 #include "textures/DepthTexture.h"
 #include "textures/FramebufferTexture.h"
@@ -22,8 +25,11 @@ using Pixel = std::array<int, 4>;
 
 constexpr int screenSize = 64;
 constexpr unsigned readFramebuffer = 0x8ca8;
+constexpr unsigned drawFramebuffer = 0x8ca9;
 constexpr unsigned drawBinding = 0x8ca6;
 constexpr unsigned readBinding = 0x8caa;
+constexpr unsigned colorAttachment0 = 0x8ce0;
+constexpr unsigned texture3D = 0x806f;
 constexpr Pixel red{255, 0, 0, 255};
 constexpr Pixel green{0, 255, 0, 255};
 constexpr Pixel blue{0, 0, 255, 255};
@@ -46,6 +52,10 @@ JSValue fields(std::initializer_list<std::pair<const char*, JSValue>> values) {
 
 JSValue point(int x, int y) {
     return nativeVector2Constructor().construct({x, y});
+}
+
+JSValue point3(int x, int y, int z) {
+    return nativeVector3Constructor().construct({x, y, z});
 }
 
 JSValue region(int x, int y, int width, int height) {
@@ -301,6 +311,126 @@ void copyUnuploadedDataTexture(bool validation) {
     expectRegion(fixture, 4, 0, 1);
     fixture.checkValidation();
 }
+
+Uint8Array volumeBytes(int size, int depth, std::initializer_list<Pixel> colors) {
+    require(colors.size() == 1 || colors.size() == std::size_t(depth), "Volume palette covers every slice");
+    const auto sliceBytes = std::size_t(size * size * 4);
+    Uint8Array data(sliceBytes * std::size_t(depth));
+    for (int z = 0; z < depth; ++z) {
+        const auto& color = colors.begin()[colors.size() == 1 ? 0 : z];
+        for (std::size_t i = 0; i < sliceBytes; ++i)
+            data[std::size_t(z) * sliceBytes + i] = std::uint8_t(color[i % color.size()]);
+    }
+    return data;
+}
+
+constexpr int volumeSize = 8;
+constexpr int volumeMip = 1;
+constexpr int volumeMipSize = volumeSize >> volumeMip;
+
+JSValue initializedVolume(const Fixture& fixture, const Pixel& base,
+                          std::initializer_list<Pixel> mipSlices) {
+    auto volume = nativeData3DTextureConstructor().construct({
+        NativeArray_detail::wrap(volumeBytes(volumeSize, volumeSize, {base})), volumeSize, volumeSize, volumeSize
+    });
+    volume.set("minFilter", NearestMipmapNearestFilter);
+    volume.set("generateMipmaps", true);
+    volume.set("mipmapsAutoUpdate", false);
+    volume.set("needsUpdate", true);
+    call(fixture.facade, "initTexture", {volume});
+
+    const auto state = fixture.facade.get("state");
+    const auto handle = call(fixture.facade.get("properties"), "get", {volume}).get("__webglTexture");
+    require(handle.isObject(), "The classic renderer initialized the volume");
+    call(state, "bindTexture", {texture3D, handle, fixture.gl.get("TEXTURE0")});
+    call(fixture.gl, "texSubImage3D", {texture3D, volumeMip, 0, 0, 0, volumeMipSize, volumeMipSize, volumeMipSize,
+        fixture.gl.get("RGBA"), fixture.gl.get("UNSIGNED_BYTE"),
+        NativeArray_detail::wrap(volumeBytes(volumeMipSize, volumeMipSize, mipSlices))});
+    call(state, "unbindTexture");
+    fixture.noError("Seeding the volume mip with distinct slices");
+    return volume;
+}
+
+std::vector<std::uint8_t> sampleVolumeSlice(Fixture& fixture, const JSValue& volume, int level, int layer) {
+    constexpr auto fragment = R"(
+        precision highp float;
+        precision highp int;
+        uniform highp sampler3D image;
+        uniform int mip;
+        uniform int slice;
+        in vec2 vUv;
+        out vec4 color;
+        void main() {
+            ivec2 cell = ivec2(vUv * vec2(textureSize(image, mip).xy));
+            color = texelFetch(image, ivec3(cell, slice), mip);
+        }
+    )";
+    fixture.bind();
+    fixture.draw(scene(fragment, fields({
+        {"image", fields({{"value", volume}})}, {"mip", fields({{"value", level}})}, {"slice", fields({{"value", layer}})}
+    })));
+    fixture.noError("Sampling a specific 3D texture mip and slice");
+    return fixture.renderer.readPixels();
+}
+
+void blitWithinVolumeMip(bool validation) {
+    Fixture fixture(validation);
+    const auto volume = initializedVolume(fixture, green, {green, blue, magenta, yellow});
+    const auto state = fixture.facade.get("state");
+    const auto handle = call(fixture.facade.get("properties"), "get", {volume}).get("__webglTexture");
+    const auto read = call(fixture.gl, "createFramebuffer");
+    const auto draw = call(fixture.gl, "createFramebuffer");
+    call(state, "bindFramebuffer", {readFramebuffer, read});
+    call(state, "bindFramebuffer", {drawFramebuffer, draw});
+    call(fixture.gl, "framebufferTextureLayer", {readFramebuffer, colorAttachment0, handle, volumeMip, 1});
+    call(fixture.gl, "framebufferTextureLayer", {drawFramebuffer, colorAttachment0, handle, volumeMip, 2});
+    const Args blit{0, 0, 2, 2, 1, 1, 3, 3, fixture.gl.get("COLOR_BUFFER_BIT"), fixture.gl.get("NEAREST")};
+    call(fixture.gl, "blitFramebuffer", blit);
+    fixture.noError("Blitting from slice 1 to slice 2 of the same volume mip");
+
+    call(fixture.gl, "framebufferTextureLayer", {drawFramebuffer, colorAttachment0, handle, volumeMip, 1});
+    call(fixture.gl, "blitFramebuffer", blit);
+    require(call(fixture.gl, "getError").strictEquals(fixture.gl.get("INVALID_OPERATION")),
+        "The same 3D mip and slice cannot be both the blit source and destination");
+    call(state, "bindFramebuffer", {readFramebuffer, nullptr});
+    call(state, "bindFramebuffer", {drawFramebuffer, nullptr});
+    call(fixture.gl, "deleteFramebuffer", {read});
+    call(fixture.gl, "deleteFramebuffer", {draw});
+
+    const auto copied = sampleVolumeSlice(fixture, volume, volumeMip, 2);
+    expectTexel(copied, volumeMipSize, 1, 1, blue);
+    expectTexel(copied, volumeMipSize, 2, 2, blue);
+    expectTexel(copied, volumeMipSize, 0, 0, magenta);
+    expectTexel(copied, volumeMipSize, 3, 3, magenta);
+    expectTexel(sampleVolumeSlice(fixture, volume, volumeMip, 1), volumeMipSize, 1, 1, blue);
+    expectTexel(sampleVolumeSlice(fixture, volume, volumeMip, 3), volumeMipSize, 1, 1, yellow);
+    fixture.checkValidation();
+}
+
+void copyVolumeMipWithRenderer(bool validation) {
+    Fixture fixture(validation);
+    const auto source = initializedVolume(fixture, yellow, {yellow, red, green, blue});
+    const auto destination = initializedVolume(fixture, blue, {magenta});
+    const auto version = destination.get("version");
+    const auto sourceBox = nativeBox3Constructor().construct({point3(0, 0, 1), point3(2, 2, 3)});
+    call(fixture.facade, "copyTextureToTexture", {source, destination, sourceBox, point3(0, 0, 2), volumeMip, volumeMip});
+    fixture.noError("Copying two slices through the classic renderer blit at mip 1");
+    require(destination.get("version").sameValue(version), "The volume copy preserves destination texture version");
+    require(call(fixture.gl, "getParameter", {readBinding}).isNull() &&
+        call(fixture.gl, "getParameter", {drawBinding}).isNull(), "The classic volume copy releases both framebuffer bindings");
+
+    const auto first = sampleVolumeSlice(fixture, destination, volumeMip, 2);
+    expectTexel(first, volumeMipSize, 0, 0, red);
+    expectTexel(first, volumeMipSize, 1, 1, red);
+    expectTexel(first, volumeMipSize, 2, 0, magenta);
+    const auto second = sampleVolumeSlice(fixture, destination, volumeMip, 3);
+    expectTexel(second, volumeMipSize, 0, 0, green);
+    expectTexel(second, volumeMipSize, 1, 1, green);
+    expectTexel(second, volumeMipSize, 0, 2, magenta);
+    expectTexel(sampleVolumeSlice(fixture, destination, volumeMip, 1), volumeMipSize, 0, 0, magenta);
+    expectTexel(sampleVolumeSlice(fixture, destination, 0, 2), volumeSize, 0, 0, blue);
+    fixture.checkValidation();
+}
 }
 
 int main(int argc, char** argv) {
@@ -313,12 +443,15 @@ int main(int argc, char** argv) {
             else if (arg.starts_with("--only=")) only = arg.substr(7);
             else throw std::runtime_error("Unknown option " + arg);
         }
-        require(only.empty() || only == "framebuffer" || only == "rendered" || only == "data" || only == "depth",
-            "--only expects framebuffer, rendered, data or depth");
+        require(only.empty() || only == "framebuffer" || only == "rendered" || only == "data" || only == "depth" ||
+            only == "volume-self-blit" || only == "volume-mip",
+            "--only expects framebuffer, rendered, data, depth, volume-self-blit or volume-mip");
         if (only.empty() || only == "framebuffer") copyFramebuffer(validation);
         if (only.empty() || only == "rendered") copyRenderedTexture(validation);
         if (only.empty() || only == "data") copyUnuploadedDataTexture(validation);
         if (only.empty() || only == "depth") copyDepthTexture(validation);
+        if (only.empty() || only == "volume-self-blit") blitWithinVolumeMip(validation);
+        if (only.empty() || only == "volume-mip") copyVolumeMipWithRenderer(validation);
         std::cout << "Managed Vulkan texture copies passed\n";
         return 0;
     } catch (const std::exception& error) {

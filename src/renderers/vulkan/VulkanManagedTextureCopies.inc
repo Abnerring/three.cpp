@@ -11,43 +11,28 @@ std::uint32_t copyManagedFramebufferToTexture(const VulkanTextureCommands::CopyT
     destination.image = destination.texture->image.image;
     destination.format = storage->config.format;
     destination.mip = std::uint32_t(copy.level);
-    const bool destinationVolume = storage->shape.target == 0x806f;
-    const int destinationZ = destinationVolume ? copy.zOffset : 0;
+    destination.volume = storage->shape.target == 0x806f;
+    if (destination.volume) destination.z = copy.zOffset;
     if (storage->shape.target == 0x8513) destination.layer = copy.target - 0x8515;
     if (storage->shape.target == 0x8c1a) destination.layer = std::uint32_t(copy.zOffset);
     if (!storage->isDefined(destination.layer, destination.mip)) return invalidOperation;
 
     ManagedTransferColor source;
-    int sourceZ = 0;
     std::shared_ptr<GpuTarget> screen;
     if (!copy.read) {
         if (copy.readBuffer != 0x0405) return invalidOperation; // GL_BACK
         screen = managedTransferScreen();
         if (screen) source = managedScreenColor(*screen);
     } else if (const auto framebuffer = std::dynamic_pointer_cast<ManagedFramebufferStorage>(copy.read)) {
-        if (const auto* attachment = framebuffer->color(copy.readBuffer)) {
-            const auto& texture = attachment->texture;
-            if (texture && texture->shape.target == 0x806f) {
-                // Vulkan addresses a 3D slice by z within a single mip subresource.
-                source.texture = texture->resource;
-                source.image = source.texture->image.image;
-                source.format = texture->config.format;
-                source.mip = std::uint32_t(attachment->level);
-                source.width = std::max(1u, texture->config.width >> source.mip);
-                source.height = std::max(1u, texture->config.height >> source.mip);
-                sourceZ = attachment->layer;
-            } else {
-                source = managedTransferColor(*attachment);
-            }
-        }
+        if (const auto* attachment = framebuffer->color(copy.readBuffer))
+            source = managedTransferColor(*attachment);
     }
     if (!source.image || source.samples != VK_SAMPLE_COUNT_1_BIT ||
         managedColorType(source.format) != managedColorType(destination.format))
         return invalidOperation;
 
-    const bool sameSubresource = source.image == destination.image &&
-        source.mip == destination.mip && source.layer == destination.layer;
-    if (sameSubresource && sourceZ == destinationZ) return invalidOperation;
+    const bool sameSubresource = source.sharesSubresource(destination);
+    if (sameSubresource && source.z == destination.z) return invalidOperation;
 
     // Read coordinates may be outside the framebuffer. Corresponding
     // destination texels are left untouched, including with negative x or y.
@@ -58,10 +43,11 @@ std::uint32_t copyManagedFramebufferToTexture(const VulkanTextureCommands::CopyT
     if (right <= left || top <= bottom) return 0;
     const auto width = std::uint32_t(right - left);
     const auto height = std::uint32_t(top - bottom);
-    const VkOffset3D from{int(left), source.screen ? int(source.height - bottom) : int(bottom), sourceZ};
-    const VkOffset3D to{int(copy.xOffset + left - copy.x), int(copy.yOffset + bottom - copy.y), destinationZ};
+    const VkOffset3D from{int(left), source.screen ? int(source.height - bottom) : int(bottom), source.z};
+    const VkOffset3D to{int(copy.xOffset + left - copy.x), int(copy.yOffset + bottom - copy.y), destination.z};
     const bool direct = !source.screen && source.format == destination.format;
     if (!direct) {
+        if ((source.volume || destination.volume) && (source.layer || destination.layer)) return invalidOperation;
         VkFormatProperties sourceFeatures{}, destinationFeatures{};
         api.vkGetPhysicalDeviceFormatProperties(physicalDevice, source.format, &sourceFeatures);
         api.vkGetPhysicalDeviceFormatProperties(physicalDevice, destination.format, &destinationFeatures);
@@ -109,9 +95,9 @@ std::uint32_t copyManagedFramebufferToTexture(const VulkanTextureCommands::CopyT
         region.srcSubresource = source.subresource();
         region.dstSubresource = destination.subresource();
         region.srcOffsets[0] = from;
-        region.srcOffsets[1] = {int(right), source.screen ? int(source.height - top) : int(top), sourceZ + 1};
+        region.srcOffsets[1] = {int(right), source.screen ? int(source.height - top) : int(top), source.z + 1};
         region.dstOffsets[0] = to;
-        region.dstOffsets[1] = {to.x + int(width), to.y + int(height), destinationZ + 1};
+        region.dstOffsets[1] = {to.x + int(width), to.y + int(height), destination.z + 1};
         api.vkCmdBlitImage(commands, source.image, readLayout, destination.image, writeLayout, 1, &region, VK_FILTER_NEAREST);
     }
 
