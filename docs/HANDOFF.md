@@ -1,3 +1,11 @@
+# 2026-12-01 Win32 Vulkan 窗口呈现
+
+应用传入自有 HWND，在完成一帧绘制和后处理后显式调用 present()。默认帧缓冲可呈现到 FIFO 交换链，离屏目标绑定保持原样。窗口缩放时重建交换链，最小化时跳过呈现。需要交换链支持 TRANSFER_DST。
+
+窗口测试通过 CTest 和 Khronos Vulkan 同步验证，覆盖连续呈现、缩放、最小化恢复和窗口所有权。读回验证的是渲染器帧缓冲。桌面合成结果和 Linux/macOS 窗口路径仍待验证。
+
+固定版审计尚缺 292 个扩展。接下来打通现代 Renderer/TSL 到 Vulkan 的绘制和计算。
+
 # 2026-12-01 传统 Vulkan 后处理补齐至 30 个模块
 
 移植 GTAOPass、OutlinePass、SAOPass、SSAOPass 和 SSRPass。GTAO 魔方噪声使用可上传和释放的原生 DataTexture。渲染顺序、资源所有权和着色器沿用固定版，上游差分与 Windows Vulkan 像素验证记录见 VALIDATION.md。

@@ -24,6 +24,8 @@ struct VulkanRendererParameters {
     // WebGLRenderer creates its own context with alpha enabled. This override
     // also models applications that provide an opaque native context.
     bool contextAlpha = true;
+    // Optional Win32 HWND. The caller owns the window and its message loop.
+    void* win32Window = nullptr;
 };
 
 struct VulkanRendererInfo {
@@ -41,8 +43,7 @@ struct VulkanRendererInfo {
     bool validationEnabled = false;
 };
 
-// Offscreen Vulkan graphics renderer. Pixel rows are returned from top to bottom.
-// The scene API follows three.js; presentation/swapchains are not implemented yet.
+// Vulkan graphics renderer. Pixel rows are returned from top to bottom.
 class Texture;
 class VulkanRenderer {
   public:
@@ -90,6 +91,10 @@ class VulkanRenderer {
     // are the managed API; the typed overload remains a compatibility entry.
     JSValue object();
     JSValue render(JSValue scene, JSValue camera);
+    // Present the default framebuffer from the window thread after drawing a frame.
+    // Returns true when queued, false when there is no window or frame to present,
+    // or while the swapchain is unavailable (for example, during minimization).
+    bool present();
     // Rendering into an offscreen target follows WebGL: the renderer temporarily takes
     // the target size, and restoring a null target restores the previous size.
     void setRenderTarget(std::shared_ptr<RenderTarget> target, std::uint32_t activeCubeFace = 0,

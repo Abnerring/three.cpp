@@ -1,3 +1,9 @@
+# 2026-12-01 Win32 Vulkan 窗口呈现
+
+- CTest 的 Win32 窗口测试通过。Win32 窗口和 EffectComposer 两项测试均通过 Khronos Vulkan 同步验证。日志位于 D:/Temp/surui/threecpp-win32-presentation-vvl.log 和 D:/Temp/surui/threecpp-win32-effect-composer-vvl.log。
+- 窗口测试覆盖连续呈现、大小变化、最小化与恢复、离屏目标绑定和窗口所有权。读取的是渲染器帧缓冲，未采样桌面合成后的像素。
+- 当前要求交换链支持 TRANSFER_DST。Linux 和 macOS 的窗口呈现待实现。固定版审计通过，共 1,251 项，扩展缺失 292 项，AST 解析错误为 0。
+
 # 2026-12-01 传统 Vulkan 的环境遮蔽、轮廓和屏幕空间反射
 
 - 固定版后处理差分共 1,169 条，本轮新增 751 条。覆盖 GTAO、Outline、SAO、SSAO、SSR 的渲染顺序、选项、目标切换、状态恢复及资源释放。

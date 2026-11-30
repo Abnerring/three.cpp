@@ -1,3 +1,16 @@
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
+#include <windows.h>
+#undef near
+#undef far
+#define VK_USE_PLATFORM_WIN32_KHR
+#else
+#include <dlfcn.h>
+#endif
+#define VK_NO_PROTOTYPES
+#include <vulkan/vulkan.h>
+
 #include "renderers/VulkanRenderer.h"
 #include "renderers/WebGLRendererScene.h"
 #include "renderers/webgl/WebGLBackground.h"
@@ -62,17 +75,6 @@
 #include "textures/DataTexture.h"
 #include <bit>
 
-#define VK_NO_PROTOTYPES
-#include <vulkan/vulkan.h>
-#ifdef _WIN32
-#define WIN32_LEAN_AND_MEAN
-#define NOMINMAX
-#include <windows.h>
-#undef near
-#undef far
-#else
-#include <dlfcn.h>
-#endif
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -83,6 +85,7 @@
 #include <map>
 #include <mutex>
 #include <exception>
+#include <optional>
 #include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
@@ -156,7 +159,7 @@ void check(VkResult result, const char* operation) {
     X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceProperties2)                             \
     X(vkGetPhysicalDeviceMemoryProperties) X(vkEnumerateDeviceExtensionProperties)                  \
         X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceFormatProperties) X(vkGetPhysicalDeviceImageFormatProperties) X(vkGetPhysicalDeviceFeatures)         \
-            X(vkCreateDevice) X(vkGetDeviceProcAddr)
+            X(vkGetPhysicalDeviceFeatures2) X(vkCreateDevice) X(vkGetDeviceProcAddr)
 #define DEVICE_FUNCTIONS(X)                                                                        \
     X(vkDestroyDevice)                                                                             \
     X(vkGetDeviceQueue)                                                                            \
@@ -174,7 +177,7 @@ void check(VkResult result, const char* operation) {
                                 X(vkCmdSetScissor) X(vkCmdBindPipeline) X(vkCmdBindVertexBuffers)  \
                                     X(vkCmdBindIndexBuffer) X(vkCmdPushConstants) X(vkCmdDraw)     \
                                         X(vkCmdDrawIndexed) X(vkCmdCopyImageToBuffer)              \
-                                            X(vkCreateFence) X(vkDestroyFence) X(vkResetFences)    \
+                                            X(vkCreateFence) X(vkDestroyFence) X(vkResetFences) X(vkCreateSemaphore) X(vkDestroySemaphore) \
                                                 X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkGetFenceStatus) X(vkWaitForFences) \
     X(vkCreateSampler) X(vkDestroySampler) X(vkCmdCopyBufferToImage) X(vkCmdBlitImage) X(vkCmdResolveImage) \
     X(vkCmdCopyImage) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) \
@@ -356,6 +359,41 @@ struct VulkanRenderer::Impl {
     VkDevice device = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;
     std::uint32_t queueFamily = 0;
+#ifdef _WIN32
+    struct WindowPresentation {
+        HWND window = nullptr;
+        VkSurfaceKHR surface = VK_NULL_HANDLE;
+        VkQueue queue = VK_NULL_HANDLE;
+        std::uint32_t queueFamily = 0;
+        VkSwapchainKHR swapchain = VK_NULL_HANDLE;
+        VkSurfaceFormatKHR format{};
+        VkExtent2D extent{};
+        bool needsRecreation = false;
+        bool maintenanceKHR = false;
+        bool maintenanceEXT = false;
+        bool presentFences = false;
+        VkCommandBuffer commands = VK_NULL_HANDLE;
+        VkFence copyFence = VK_NULL_HANDLE;
+        VkSemaphore acquired = VK_NULL_HANDLE;
+        struct SwapchainImage {
+            VkImage image = VK_NULL_HANDLE;
+            VkSemaphore ready = VK_NULL_HANDLE;
+            VkFence presentFence = VK_NULL_HANDLE;
+            bool presented = false;
+        };
+        std::vector<SwapchainImage> images;
+        PFN_vkCreateWin32SurfaceKHR createSurface = nullptr;
+        PFN_vkDestroySurfaceKHR destroySurface = nullptr;
+        PFN_vkGetPhysicalDeviceSurfaceSupportKHR getSupport = nullptr;
+        PFN_vkGetPhysicalDeviceSurfaceCapabilitiesKHR getCapabilities = nullptr;
+        PFN_vkGetPhysicalDeviceSurfaceFormatsKHR getFormats = nullptr;
+        PFN_vkCreateSwapchainKHR createSwapchain = nullptr;
+        PFN_vkDestroySwapchainKHR destroySwapchain = nullptr;
+        PFN_vkGetSwapchainImagesKHR getImages = nullptr;
+        PFN_vkAcquireNextImageKHR acquireNextImage = nullptr;
+        PFN_vkQueuePresentKHR queuePresent = nullptr;
+    } presentation;
+#endif
     VkPhysicalDeviceMemoryProperties memoryProperties{};
     PFN_vkCreateRenderPass2KHR vkCreateRenderPass2 = nullptr;
     VkPhysicalDeviceDepthStencilResolveProperties depthStencilResolveProperties{
@@ -416,6 +454,10 @@ struct VulkanRenderer::Impl {
         // A cube view over the same six layers, so the blur can sample it as a cubemap.
         VkImageView cubeView = VK_NULL_HANDLE;
     };
+#ifdef _WIN32
+    // Conversion into an UNORM image before a raw copy to an sRGB swapchain.
+    Image presentConversionImage;
+#endif
     struct Buffer {
         VkBuffer buffer = VK_NULL_HANDLE;
         VkDeviceMemory memory = VK_NULL_HANDLE;
@@ -1054,6 +1096,11 @@ struct VulkanRenderer::Impl {
             throw std::runtime_error("Vulkan 1.1 loader is required");
         application.apiVersion = std::min(loaderVersion, VK_API_VERSION_1_2);
         std::vector<const char*> layers, extensions;
+#ifdef _WIN32
+        configureWindow(parameters.win32Window, extensions);
+#else
+        if (parameters.win32Window) throw std::invalid_argument("A Win32 window requires Windows");
+#endif
         VkDebugUtilsMessengerCreateInfoEXT debug{
             VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
         debug.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_WARNING_BIT_EXT |
@@ -1096,6 +1143,9 @@ struct VulkanRenderer::Impl {
                   "vkCreateDebugUtilsMessengerEXT");
             info.validationEnabled = true;
         }
+#ifdef _WIN32
+        if (presentation.window) createWindowSurface();
+#endif
         std::uint32_t count = 0;
         check(api.vkEnumeratePhysicalDevices(instance, &count, nullptr),
               "vkEnumeratePhysicalDevices");
@@ -1113,7 +1163,14 @@ struct VulkanRenderer::Impl {
             api.vkGetPhysicalDeviceQueueFamilyProperties(candidate, &familyCount, nullptr);
             std::vector<VkQueueFamilyProperties> families(familyCount);
             api.vkGetPhysicalDeviceQueueFamilyProperties(candidate, &familyCount, families.data());
+#ifdef _WIN32
+            const auto windowQueues = presentation.window ? windowQueueFamilies(candidate, families) : std::nullopt;
+            if (presentation.window && !windowQueues) continue;
+#endif
             for (std::uint32_t i = 0; i < familyCount; ++i) {
+#ifdef _WIN32
+                if (windowQueues && i != windowQueues->first) continue;
+#endif
                 if (!(families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) ||
                     families[i].queueCount == 0)
                     continue;
@@ -1126,6 +1183,9 @@ struct VulkanRenderer::Impl {
                     physicalDevice = candidate;
                     physicalDeviceVersion = properties.apiVersion;
                     queueFamily = i;
+#ifdef _WIN32
+                    if (windowQueues) presentation.queueFamily = windowQueues->second;
+#endif
                     info.deviceName = properties.deviceName;
                     maxVertexStride = properties.limits.maxVertexInputBindingStride;
                     maxStorageBufferRange = properties.limits.maxStorageBufferRange;
@@ -1136,13 +1196,17 @@ struct VulkanRenderer::Impl {
             }
         }
         if (physicalDevice == VK_NULL_HANDLE)
-            throw std::runtime_error("No Vulkan 1.1 graphics device available");
+            throw std::runtime_error(parameters.win32Window ?
+                "No Vulkan 1.1 graphics device supports presentation to this Win32 surface" :
+                "No Vulkan 1.1 graphics device available");
         api.vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memoryProperties);
         float priority = 1;
         VkDeviceQueueCreateInfo queueCreate{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
         queueCreate.queueFamilyIndex = queueFamily;
         queueCreate.queueCount = 1;
         queueCreate.pQueuePriorities = &priority;
+        std::array<VkDeviceQueueCreateInfo, 2> queues{queueCreate, queueCreate};
+        std::uint32_t queueCount = 1;
         VkPhysicalDeviceFeatures supported{};
         api.vkGetPhysicalDeviceFeatures(physicalDevice, &supported);
         VkPhysicalDeviceFeatures enabled{};
@@ -1155,34 +1219,53 @@ struct VulkanRenderer::Impl {
         const bool coreDepthResolve = application.apiVersion >= VK_API_VERSION_1_2 &&
                                       physicalDeviceVersion >= VK_API_VERSION_1_2;
         std::vector<const char*> deviceExtensions;
+        const auto extensionsAvailable = (!coreDepthResolve || parameters.win32Window) ?
+            enumerateDeviceExtensions(physicalDevice) : std::vector<VkExtensionProperties>{};
+        const auto has = [&](const char* name) { return hasExtension(extensionsAvailable, name); };
+        bool extensionDepthResolve = false;
         if (!coreDepthResolve) {
-            std::uint32_t extensionCount = 0;
-            check(api.vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extensionCount, nullptr),
-                  "vkEnumerateDeviceExtensionProperties");
-            std::vector<VkExtensionProperties> available(extensionCount);
-            check(api.vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extensionCount, available.data()),
-                  "vkEnumerateDeviceExtensionProperties");
-            const auto has = [&](const char* name) {
-                return std::ranges::any_of(available, [&](const auto& extension) {
-                    return std::strcmp(extension.extensionName, name) == 0;
-                });
-            };
             if (has(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME) &&
                 has(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME)) {
                 deviceExtensions = {VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME,
                                     VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME};
+                extensionDepthResolve = true;
             }
         }
         VkDeviceCreateInfo deviceCreate{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+#ifdef _WIN32
+        VkPhysicalDeviceSwapchainMaintenance1FeaturesKHR maintenance{
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_KHR};
+        if (presentation.window) {
+            deviceExtensions.push_back(VK_KHR_SWAPCHAIN_EXTENSION_NAME);
+            const char* extension = presentation.maintenanceKHR && has(VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) ?
+                VK_KHR_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME :
+                presentation.maintenanceEXT && has(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME) ?
+                    VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME : nullptr;
+            if (extension) {
+                VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+                features.pNext = &maintenance;
+                api.vkGetPhysicalDeviceFeatures2(physicalDevice, &features);
+                if (maintenance.swapchainMaintenance1) {
+                    deviceExtensions.push_back(extension);
+                    deviceCreate.pNext = &maintenance;
+                    presentation.presentFences = true;
+                }
+            }
+            if (presentation.queueFamily != queueFamily) {
+                queues[1].queueFamilyIndex = presentation.queueFamily;
+                ++queueCount;
+            }
+        }
+#endif
         deviceCreate.pEnabledFeatures = &enabled;
-        deviceCreate.queueCreateInfoCount = 1;
-        deviceCreate.pQueueCreateInfos = &queueCreate;
+        deviceCreate.queueCreateInfoCount = queueCount;
+        deviceCreate.pQueueCreateInfos = queues.data();
         deviceCreate.enabledExtensionCount = std::uint32_t(deviceExtensions.size());
         deviceCreate.ppEnabledExtensionNames = deviceExtensions.data();
         check(api.vkCreateDevice(physicalDevice, &deviceCreate, nullptr, &device),
               "vkCreateDevice");
         api.loadDevice(device);
-        if (coreDepthResolve || !deviceExtensions.empty()) {
+        if (coreDepthResolve || extensionDepthResolve) {
             vkCreateRenderPass2 = reinterpret_cast<PFN_vkCreateRenderPass2KHR>(api.vkGetDeviceProcAddr(
                 device, coreDepthResolve ? "vkCreateRenderPass2" : "vkCreateRenderPass2KHR"));
             if (!vkCreateRenderPass2) throw std::runtime_error("Vulkan render pass 2 entry point is unavailable");
@@ -1217,6 +1300,9 @@ struct VulkanRenderer::Impl {
         check(api.vkAllocateCommandBuffers(device, &commandAllocate, &textureCommandBuffer),
               "vkAllocateCommandBuffers(texture)");
         check(api.vkCreateFence(device, &fenceCreate, nullptr, &textureFence), "vkCreateFence(texture)");
+#ifdef _WIN32
+        if (presentation.window) initializeWindowDevice(commandAllocate);
+#endif
         const auto vertexWords = readShader("basic.vert.spv");
         const auto fragmentWords = readShader("basic.frag.spv");
         const std::array<VulkanShaderModules::Stage, 2> compiledStages{{{vertexWords}, {fragmentWords}}};
@@ -1386,6 +1472,11 @@ struct VulkanRenderer::Impl {
         if (device && api.vkDeviceWaitIdle)
             api.vkDeviceWaitIdle(device);
         if (device) {
+#ifdef _WIN32
+            destroyWindowSwapchain();
+            if (presentation.acquired) api.vkDestroySemaphore(device, presentation.acquired, nullptr);
+            if (presentation.copyFence) api.vkDestroyFence(device, presentation.copyFence, nullptr);
+#endif
             releaseManagedReadSubmissions();
             // Native destruction cannot propagate managed callback exceptions.
             // Every escaped interface remains inert even if disposal is interrupted.
@@ -1452,6 +1543,9 @@ struct VulkanRenderer::Impl {
             if (api.vkDestroyDevice)
                 api.vkDestroyDevice(device, nullptr);
         }
+#ifdef _WIN32
+        if (presentation.surface) presentation.destroySurface(instance, presentation.surface, nullptr);
+#endif
         if (debugMessenger && api.vkDestroyDebugUtilsMessengerEXT)
             api.vkDestroyDebugUtilsMessengerEXT(instance, debugMessenger, nullptr);
         if (instance && api.vkDestroyInstance)
@@ -3426,6 +3520,7 @@ struct VulkanRenderer::Impl {
 #include "renderers/vulkan/VulkanManagedProgramDraw.inc"
 #include "renderers/vulkan/VulkanManagedContext.inc"
 #include "renderers/vulkan/VulkanManagedRenderer.inc"
+#include "renderers/vulkan/VulkanWindowPresentation.inc"
 };
 
 VulkanRenderer::VulkanRenderer(const VulkanRendererParameters& parameters)
@@ -3465,6 +3560,7 @@ JSValue VulkanRenderer::render(JSValue scene, JSValue camera) {
     auto value = object();
     return value.get("render").call(value, {scene, camera});
 }
+bool VulkanRenderer::present() { return impl->presentWindowFrame(); }
 void VulkanRenderer::setSize(std::uint32_t width, std::uint32_t height) {
     impl->requireTypedFramebuffer();
     if (impl->rendering)

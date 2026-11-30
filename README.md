@@ -61,6 +61,8 @@ renderer.render(scene, camera);
 auto rgba = renderer.readPixels();
 ```
 
+在 Windows 上，可以把应用创建的 `HWND` 传给 `VulkanRendererParameters::win32Window`。完成每帧的渲染和后处理后，在窗口线程调用 `renderer.present()`。窗口改变大小时，用新的客户区像素尺寸调用 `setSize()`。窗口及消息循环由应用管理。窗口最小化或暂时无法呈现时，`present()` 返回 `false`，应用可在下一帧重试。
+
 动画播放示例见 [examples/animation_keyframes.cpp](examples/animation_keyframes.cpp)。`AnimationMixer` 接收原生场景对象，`clipAction` 返回保留身份的动作句柄；每帧调用 `mixer.update(deltaTime)` 更新对象。构建后运行 `animation_keyframes` 可观察位置插值和停止后的原始状态恢复。
 
 旧代码的算法、默认值和边界行为按 three.js 修正，原版接口优先。数学分量直接访问 `v.x`、`color.r`；Euler/Quaternion 直接赋值触发旋转回调；`needsUpdate = true` 触发版本更新。BufferAttribute 使用共享 TypedArray 视图，并支持 Float16 属性；运行时语义使用独立 `JSValue` 基础。已有曲线、路径、形状与 earcut 三角化，以及离散、线性、三次、四元数和贝塞尔插值器。禁止引入 CEF、嵌入式浏览器或 JS 桥接。实施顺序、适配边界及待移植范围见 [docs/PORTING.md](docs/PORTING.md)。
