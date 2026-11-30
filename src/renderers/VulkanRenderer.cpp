@@ -168,14 +168,14 @@ void check(VkResult result, const char* operation) {
                 vkDestroyFramebuffer) X(vkCreateShaderModule) X(vkDestroyShaderModule)             \
                 X(vkCreatePipelineLayout) X(vkDestroyPipelineLayout) X(vkCreateGraphicsPipelines)  \
                     X(vkDestroyPipeline) X(vkCreateCommandPool) X(vkDestroyCommandPool) X(         \
-                        vkAllocateCommandBuffers) X(vkResetCommandBuffer) X(vkBeginCommandBuffer)  \
+                        vkAllocateCommandBuffers) X(vkFreeCommandBuffers) X(vkResetCommandBuffer) X(vkBeginCommandBuffer)  \
                         X(vkEndCommandBuffer) X(vkCmdPipelineBarrier) X(vkCmdBeginRenderPass)      \
                             X(vkCmdEndRenderPass) X(vkCmdClearAttachments) X(vkCmdSetViewport)     \
                                 X(vkCmdSetScissor) X(vkCmdBindPipeline) X(vkCmdBindVertexBuffers)  \
                                     X(vkCmdBindIndexBuffer) X(vkCmdPushConstants) X(vkCmdDraw)     \
                                         X(vkCmdDrawIndexed) X(vkCmdCopyImageToBuffer)              \
                                             X(vkCreateFence) X(vkDestroyFence) X(vkResetFences)    \
-                                                X(vkQueueSubmit) X(vkWaitForFences) \
+                                                X(vkQueueSubmit) X(vkQueueWaitIdle) X(vkGetFenceStatus) X(vkWaitForFences) \
     X(vkCreateSampler) X(vkDestroySampler) X(vkCmdCopyBufferToImage) X(vkCmdBlitImage) X(vkCmdResolveImage) \
     X(vkCmdCopyImage) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) \
     X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) \
@@ -458,6 +458,7 @@ struct VulkanRenderer::Impl {
         VkImageView faceView = VK_NULL_HANDLE;
         VkFramebuffer faceFramebuffer = VK_NULL_HANDLE;
         std::uint32_t initializedLayers = 0;
+        bool screenColorInitialized = false;
         bool initialized = false;
         bool memoryTracked = false;
         std::uint32_t selectedFace = std::numeric_limits<std::uint32_t>::max();
@@ -594,6 +595,7 @@ struct VulkanRenderer::Impl {
             activeInvalidated = false;
         }
         retiredTargets.clear();
+        collectManagedReadSubmissions();
     }
     void retireTarget(const RenderTarget* key, std::shared_ptr<TargetRegistration> registration) {
         const auto found = targetRegistrations.find(key);
@@ -769,6 +771,8 @@ struct VulkanRenderer::Impl {
         Impl* owner = nullptr;
     };
     std::shared_ptr<Lifecycle> lifecycle = std::make_shared<Lifecycle>();
+    struct ManagedReadSubmission;
+    std::vector<std::shared_ptr<ManagedReadSubmission>> pendingManagedReads;
     JSValue managedAttributes, managedBindings;
     struct TextureConfig {
         std::uint32_t width = 1, height = 1, levels = 1, components = 4, componentBytes = 1;
@@ -1378,6 +1382,7 @@ struct VulkanRenderer::Impl {
         if (device && api.vkDeviceWaitIdle)
             api.vkDeviceWaitIdle(device);
         if (device) {
+            releaseManagedReadSubmissions();
             // Native destruction cannot propagate managed callback exceptions.
             // Every escaped interface remains inert even if disposal is interrupted.
             try { if (objects) objects->dispose(); if (geometries) geometries->dispose(); } catch (...) {}
@@ -3262,12 +3267,15 @@ struct VulkanRenderer::Impl {
                              VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, layer);
         const bool initializeAttachments = (active->initializedLayers & (1u << activeCubeFace)) == 0;
-        if (initializeAttachments) {
+        const bool initializeColor = initializeAttachments && !(activeCubeFace == 0 && active->screenColorInitialized);
+        if (initializeColor) {
             imageBarrier(active->color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0,
                          VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                          VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, activeCubeFace);
+        }
+        if (initializeAttachments) {
             imageBarrier(active->depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                          VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0,
                          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
@@ -3285,7 +3293,7 @@ struct VulkanRenderer::Impl {
         ++recordingEpoch;
         // WebGL allocations start with zero color. Initialize the whole image
         // separately so a first scissored clear cannot expose undefined pixels.
-        if (initializeAttachments) clearAttachments(true, true, Color(0, 0, 0), 0, false, false);
+        if (initializeAttachments) clearAttachments(initializeColor, true, Color(0, 0, 0), 0, false, false);
         clearAttachments(clearColorAttachment, clearDepthAttachment, color, alpha, srgb);
         applyViewportAndScissor();
     }

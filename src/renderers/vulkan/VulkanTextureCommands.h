@@ -8,6 +8,8 @@
 #include <span>
 #include <vector>
 
+class VulkanBufferCommands;
+
 // Command/state boundary used by the original WebGLTextures and WebGLState.
 // Factories and resource implementations must not conceal managed JSValue roots.
 // Each successful GPU operation commits immediately; throwing leaves the prior
@@ -72,12 +74,25 @@ class VulkanTextureCommands {
     };
     // Return NO_ERROR on success, or a GL error for an invalid GPU operation.
     using BlitFramebuffer=std::function<std::uint32_t(const Blit&)>;
+    struct Readback {
+        virtual ~Readback()=default;
+        virtual std::vector<std::byte> takePixels()=0;
+    };
+    struct Sync {
+        virtual ~Sync()=default;
+        // Return the WebGL clientWaitSync status. Zero timeout is a poll.
+        virtual std::uint32_t clientWait(std::uint64_t timeout)=0;
+    };
+    using FenceSync=std::function<std::shared_ptr<Sync>()>;
     struct ReadPixels {
         int x=0,y=0,width=0,height=0;
         std::uint32_t format=0,type=0,readBuffer=0;
         std::shared_ptr<FramebufferStorage> read;
-        // The backend supplies tightly packed rows in GL order, starting at y.
+        struct Region { int xOffset=0,yOffset=0,width=0,height=0; } region;
+        bool asynchronous=false;
+        // Both paths return tightly packed GL-order rows for region only.
         std::vector<std::byte> pixels;
+        std::shared_ptr<Readback> pending;
     };
     using ReadFramebuffer=std::function<std::uint32_t(ReadPixels&)>;
     struct CopyTexSubImage {
@@ -94,7 +109,8 @@ class VulkanTextureCommands {
     VulkanTextureCommands(Factory factory,FramebufferFactory framebuffers,RenderbufferFactory renderbuffers,Limits limits);
     VulkanTextureCommands(Factory factory,FramebufferFactory framebuffers,RenderbufferFactory renderbuffers,Limits limits,
                           BlitFramebuffer blitFramebuffer,RenderbufferSamples renderbufferSamples={},
-                          ReadFramebuffer readFramebuffer={},CopyFramebufferToTexture copyFramebufferToTexture={});
+                          ReadFramebuffer readFramebuffer={},CopyFramebufferToTexture copyFramebufferToTexture={},
+                          FenceSync fenceSync={},const VulkanBufferCommands* packBuffers=nullptr);
     JSValue object() const;
     // Sampling snapshots resolve the actual handle selected by native bindTexture,
     // independently of texture UUID/id, source objects, or uploaded pixel copies.

@@ -452,7 +452,10 @@ void initializeManagedTextureCommands(){
     },[weak](const VulkanTextureCommands::CopyTexSubImage& command){
         const auto token=weak.lock();if(!token||!token->owner)throw JSTypeError("Native Vulkan framebuffer owner has been retired");
         return token->owner->copyManagedFramebufferToTexture(command);
-    });
+    },[weak]{
+        const auto token=weak.lock();if(!token||!token->owner)throw JSTypeError("Native Vulkan fence owner has been retired");
+        return token->owner->submitManagedReadFence();
+    },attributeCommands.get());
 }
 TextureRef managedSampledTexture(std::uint32_t unit,std::uint32_t target){
     if(!managedTextureCommands)throw std::logic_error("Native Vulkan texture commands have not been initialized");

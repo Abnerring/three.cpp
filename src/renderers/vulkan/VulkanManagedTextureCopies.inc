@@ -84,9 +84,8 @@ std::uint32_t copyManagedFramebufferToTexture(const VulkanTextureCommands::CopyT
     if (sameSubresource) {
         prepareManagedTransferColor(commands, source, readLayout, transferRead | transferWrite);
     } else {
-        if (screen && !(screen->initializedLayers & 1u)) {
-            // Materialize the default framebuffer's initial color for this read.
-            // Leaving initializedLayers alone lets its first render initialize depth.
+        if (screen && !(screen->initializedLayers & 1u) && !screen->screenColorInitialized) {
+            // The first draw still initializes depth separately.
             managedTransferColorBarrier(commands, source, VK_IMAGE_LAYOUT_UNDEFINED,
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, transferWrite,
                 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, managedTransferStage);
@@ -130,6 +129,7 @@ std::uint32_t copyManagedFramebufferToTexture(const VulkanTextureCommands::CopyT
     check(api.vkQueueSubmit(queue, 1, &submit, textureFence), "vkQueueSubmit(framebuffer texture copy)");
     check(api.vkWaitForFences(device, 1, &textureFence, VK_TRUE, UINT64_MAX),
         "vkWaitForFences(framebuffer texture copy)");
+    if (screen) screen->screenColorInitialized = true;
     if (source.renderbuffer) source.renderbuffer->initialized = true;
     return 0;
 }

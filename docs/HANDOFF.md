@@ -1,3 +1,9 @@
+# 2026-12-01 传统 Vulkan 异步像素读回
+
+固定上游 11738a9d55e502fb484cefffcea3a66dc44e9fe9。readRenderTargetPixelsAsync 和 probeAsync 从上游生成，经原生像素打包缓冲和 Vulkan fence 读回。恢复帧缓冲绑定后，每隔 4 毫秒查询 fence。宿主在创建 renderer 的线程调用 drainHostTasks() 推进 Promise。多个请求保留各自的图像和缓冲，目标销毁后已提交的读回仍可完成。
+
+同步数组和缓冲区读回均保留裁剪区外的字节，并按有效行长校验像素跳过值。底层 clientWaitSync 直接报告 Vulkan fence 状态，浏览器的同一事件循环任务限制尚待实现。继续 3D 纹理非零 mip 复制、复制格式校验、后处理和窗口呈现。
+
 # 2026-12-01 传统 Vulkan 纹理复制和整数同步读回
 
 固定上游 `11738a9d55e502fb484cefffcea3a66dc44e9fe9`。传统 renderer 采用上游的 `copyFramebufferToTexture`、`copyTextureToTexture`、`initTexture` 和 `initRenderTarget` 逻辑。Vulkan 支持读取所选帧缓冲颜色附件、复制单采样同格式深度和模板，以及将整数颜色附件读入原生类型或对应的 32 位 RGBA 整数数组。

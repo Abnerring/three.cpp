@@ -65,6 +65,7 @@ function prelude(statements) {
     return result;
 }
 function makeFunction(n,kind='function',arityOverride) {
+    if(n.async)return makeAsyncFunction(n,arityOverride);
     const id='function'+functions.length, text=slice(n);functions.push({id,body:''});
     const record=functions.at(-1);
     const parameterNames=n.params.flatMap(patternNames);
@@ -81,6 +82,27 @@ function makeFunction(n,kind='function',arityOverride) {
     const length=arity===-1?n.params.length:arity;
     if(kind==='constructor')return {id,text,length};
     const v=temp();return iife(`auto ${v}=JSValue::${kind==='method'?'function':'constructor'}(${id},{env,home},${q(n.id?.name??'')},${length}${kind==='method'?'':',JSValue::ConstructorKind::Callable'});${v}.setFunctionSourceText(${text});`,v);
+}
+// Readback has one standalone await. Resume in the same lexical block.
+function makeAsyncFunction(n,arityOverride) {
+    const id='function'+functions.length,text=slice(n);
+    const record={id,body:'',async:true};functions.push(record);
+    const context={async:true,resume:null};
+    let entry='auto env=scope(captures[0]);declare(env,"$this",false);initialize(env,"$this",receiver);';
+    for(const p of n.params)entry+=declarePattern(p);
+    n.params.forEach((p,i)=>entry+=bind(p,`arg(args,${i})`));
+    entry+=block(n.body,context);
+    if(context.resume===null)fail(n);
+    record.body=`auto home=captures[1];
+if(auto env=state.getInternalSlot("WebGLRendererScene.awaitScope");!env.isUndefined()){
+    if(completion.kind==JSAsyncCompletionKind::Throw)return JSAsyncStep::abrupt(completion.value);
+    ${context.resume}
+    return JSAsyncStep::complete();
+}
+${entry}
+return JSAsyncStep::complete();`;
+    const arity=arityOverride??n.params.findIndex(p=>p.type==='AssignmentPattern');
+    return `createNativeAsyncStateFunction(${id},{env,home},${q(n.id?.name??'')},${arity===-1?n.params.length:arity},${text})`;
 }
 function call(n,construct=false) {
     const fn=temp(),receiver=temp(),argv=temp();let body='';
@@ -166,7 +188,19 @@ function expr(n) {
     }
 }
 function block(n,kind='method') {
-    const parent=temp();return `{auto ${parent}=env;auto env=scope(${parent});${prelude(n.body)}${n.body.map(s=>stmt(s,kind)).join('\n')}}`;
+    const parent=temp();
+    const enter=`{auto ${parent}=env;auto env=scope(${parent});${prelude(n.body)}`;
+    const awaitIndex=kind.async?n.body.findIndex(s=>s.type==='ExpressionStatement'&&s.expression.type==='AwaitExpression'):-1;
+    if(awaitIndex===-1)return enter+n.body.map(s=>stmt(s,kind)).join('\n')+'}';
+    if(kind.resume!==null)fail(n);
+    kind.resume='';
+    const before=n.body.slice(0,awaitIndex).map(s=>stmt(s,kind)).join('\n');
+    kind.resume=n.body.slice(awaitIndex+1).map(s=>stmt(s,kind)).join('\n');
+    const awaited=expr(n.body[awaitIndex].expression.argument);
+    return `${enter}${before}
+auto suspended=state;
+suspended.setInternalSlot("WebGLRendererScene.awaitScope",env);
+return JSAsyncStep::awaitValue(${awaited});}`;
 }
 function stmt(n,kind='method') {
     switch(n.type) {
@@ -174,7 +208,10 @@ function stmt(n,kind='method') {
     case 'FunctionDeclaration':return '';
     case 'ExpressionStatement':return expr(n.expression)+';';
     case 'VariableDeclaration':return n.declarations.map(d=>bind(d.id,d.init?expr(d.init):'JSValue{}')).join('');
-    case 'ReturnStatement':return 'return '+(n.argument?expr(n.argument):kind==='constructor'?'read(env,"$this")':'JSValue{}')+';';
+    case 'ReturnStatement': {
+        const value=n.argument?expr(n.argument):kind==='constructor'?'read(env,"$this")':'JSValue{}';
+        return `return ${kind.async?`JSAsyncStep::complete(${value})`:value};`;
+    }
     case 'IfStatement':return `if(${expr(n.test)}.toBoolean()){${stmt(n.consequent,kind)}}${n.alternate?'else{'+stmt(n.alternate,kind)+'}':''}`;
     case 'ForStatement': {
         const parent=temp(),next=temp();let declarations='',initializer='',update='';const bindings=n.init?.type==='VariableDeclaration'?n.init.declarations.flatMap(d=>patternNames(d.id)):[];
@@ -216,12 +253,18 @@ function stmt(n,kind='method') {
 }
 
 const textureMethods=['copyFramebufferToTexture','copyTextureToTexture','initRenderTarget','initTexture'];
-const publicMethods=new Set([...publicNames,'compile','readRenderTargetPixels',...textureMethods]);
+const publicMethods=new Set([...publicNames,'compile','readRenderTargetPixels','readRenderTargetPixelsAsync',...textureMethods]);
 const generated=[...publicNames.map(publicNode),...nodes.map(node=>[node.id.name,node]),
     ['prepareMaterial',prepareMaterial],publicNode('compile'),
     ['getReadableState',body.find(n=>n.type==='FunctionDeclaration'&&n.id.name==='getReadableState')],
-    publicNode('readRenderTargetPixels'),...textureMethods.map(publicNode)].map(([name,node])=>[name,makeFunction(node)]);
-const includes=['renderers/WebGLRendererScene.h','core/JSPromise.h','geometries/GeometryRuntime.h','renderers/WebGLRenderTarget.h','renderers/webgl/WebGLUniforms.h','math/Matrix4.h','math/Vector3.h','math/Vector4.h','math/Frustum.h','math/FrustumArray.h','math/Color.h','math/ColorManagement.h','constants.h','utils.h'];
+    publicNode('readRenderTargetPixels'),...textureMethods.map(publicNode),publicNode('readRenderTargetPixelsAsync')]
+    .map(([name,node])=>[name,makeFunction(node)]);
+source=fs.readFileSync(path.join(upstream,'src/utils.js'),'utf8');
+const utilsHash=createHash('sha256').update(source).digest('hex');
+const probeAsync=parse(source,{sourceType:'module',ecmaVersion:'latest'}).body.find(n=>n.type==='FunctionDeclaration'&&n.id.name==='probeAsync');
+if(!probeAsync)throw new Error('Missing utils function probeAsync');
+generated.push(['probeAsync',makeFunction(probeAsync)]);
+const includes=['renderers/WebGLRendererScene.h','core/JSAsyncFunction.h','geometries/GeometryRuntime.h','renderers/WebGLRenderTarget.h','renderers/webgl/WebGLUniforms.h','math/Matrix4.h','math/Vector3.h','math/Vector4.h','math/Frustum.h','math/FrustumArray.h','math/Color.h','math/ColorManagement.h','constants.h','utils.h'];
 const imports=[['Matrix4','nativeMatrix4Constructor()'],['Vector3','nativeVector3Constructor()'],['Vector4','nativeVector4Constructor()'],['Frustum','nativeFrustumConstructor()'],['FrustumArray','nativeFrustumArrayConstructor()'],['Color','nativeColorConstructor()'],['ColorManagement','nativeColorManagement()'],['WebGLRenderTarget','nativeWebGLRenderTargetConstructor()'],['WebGLUniforms','nativeWebGLUniformsConstructor()'],['error','ThreeUtils::nativeErrorFunction()'],['warn','ThreeUtils::nativeWarnFunction()'],...['WebGLCoordinateSystem','DoubleSide','BackSide','FrontSide','HalfFloatType','UnsignedByteType','LinearMipmapLinearFilter','NoToneMapping'].map(x=>[x,x])];
 const required=['_this','objects','renderLists','renderStates','clipping','background','shadowMap','textures','state','xr','bindingStates','extensions','capabilities'];
 // Program services remain undefined when absent. A scene-only caller never
@@ -252,16 +295,22 @@ const defaults=[
 ];
 const init=required.map(x=>`declare(env,${q(x)},${x==='_this'?'false':'true'});initialize(env,${q(x)},bindings.get(${q(x)}));`).join('\n')+
  optional.map(x=>`declare(env,${q(x)},true);initialize(env,${q(x)},bindings.hasOwn(${q(x)})?bindings.get(${q(x)}):JSValue{});`).join('\n')+
+ `\nbindImport(env,"setTimeout",bindings.hasOwn("setTimeout")?bindings.get("setTimeout"):JSValue::function(queueRendererTimeout,{},"setTimeout",2));\n`+
  `declare(env,"getDFGLUT",false);initialize(env,"getDFGLUT",bindings.hasOwn("getDFGLUT")?bindings.get("getDFGLUT"):JSValue{});\n`+
  defaults.map(([x,value,mutable=true])=>`declare(env,${q(x)},${mutable});initialize(env,${q(x)},bindings.hasOwn(${q(x)})?bindings.get(${q(x)}):JSValue(${value}));`).join('\n');
 const declarations=generated.map(([n])=>`declare(env,${q(n)},true);`).join('\n');
 const initializers=generated.map(([n,value])=>`initialize(env,${q(n)},${value});`).join('\n');
 const expose=generated.map(([n])=>(publicMethods.has(n)?`own(result,${q(n)},read(env,${q(n)}));`:'')+`result.setInternalSlot(${q('WebGLRendererScene.'+n)},read(env,${q(n)}));`).join('\n');
-const output=`// Generated by utils/generate-webgl-renderer-scene.mjs.\n// Pinned WebGLRenderer.js SHA-256: ${sourceHash}\n#ifdef _MSC_VER\n#pragma warning(push)\n#pragma warning(disable:4456)\n#endif\n`+
+const signature=(f,parameters)=>f.async
+    ?`JSAsyncStep ${f.id}(const JSValue&${parameters?' state':''},const JSAsyncCompletion&${parameters?' completion':''},`
+        +`const JSValue&${parameters?' receiver':''},const Args&${parameters?' args':''},const Args&${parameters?' captures':''})`
+    :`JSValue ${f.id}(const JSValue&${parameters?' receiver':''},const Args&${parameters?' args':''},const Args&${parameters?' captures':''})`;
+const output=`// Generated by utils/generate-webgl-renderer-scene.mjs.\n// Pinned WebGLRenderer.js SHA-256: ${sourceHash}\n// Pinned utils.js SHA-256: ${utilsHash}\n#ifdef _MSC_VER\n#pragma warning(push)\n#pragma warning(disable:4456)\n#endif\n`+
  '#include <optional>\n'+includes.map(x=>`#include "${x}"`).join('\n')+'\nnamespace WebGLRendererSceneGenerated {\nusing namespace GeometryRuntime;\n'+
+ `// Schedule the upstream poll on the native owning thread.\nJSValue queueRendererTimeout(const JSValue&,const Args& args,const Args&){\n    queueHostTask(arg(args,0),arg(args,1).toNumber());\n    return {};\n}\n`+
  sources.map(([k,text])=>`inline constexpr char ${k}[]=${q(text)};`).join('\n')+'\n'+
- functions.map(f=>`JSValue ${f.id}(const JSValue&,const Args&,const Args&);`).join('\n')+'\n'+
- functions.map(f=>`JSValue ${f.id}(const JSValue& receiver,const Args& args,const Args& captures){${f.body}}`).join('\n')+'\n}\n'+
+ functions.map(f=>signature(f,false)+';').join('\n')+'\n'+
+ functions.map(f=>`${signature(f,true)}{${f.body}}`).join('\n')+'\n}\n'+
 `JSValue nativeWebGLRendererScenePipeline(JSValue bindings){
 using namespace WebGLRendererSceneGenerated;
 auto env=scope();JSValue home;

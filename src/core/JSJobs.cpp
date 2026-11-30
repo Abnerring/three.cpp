@@ -1,10 +1,18 @@
 #include "core/JSJobs.h"
 #include "core/JSFinalizationRegistry.h"
+#include <chrono>
+#include <cmath>
 #include <deque>
-#include <list>
 #include <exception>
+#include <list>
+#include <map>
+#include <stdexcept>
 
 namespace {
+using HostClock = std::chrono::steady_clock;
+using HostDelay = std::chrono::duration<double, std::milli>;
+using HostTime = std::chrono::time_point<HostClock, HostDelay>;
+
 struct Jobs {
     std::deque<JSValue> pending;
     bool running = false;
@@ -12,7 +20,8 @@ struct Jobs {
     std::list<JSWeakValue> activeFinalization;
     bool finalizing = false;
     bool invokingCleanup = false;
-    std::deque<JSValue> hostTasks;
+    // Time order, with FIFO order for tasks sharing a deadline.
+    std::multimap<HostTime, JSValue> hostTasks;
     bool runningHostTask = false;
 };
 thread_local Jobs jobs;
@@ -43,8 +52,16 @@ std::size_t drainMicrotasks() {
 }
 void endJSJob() { JSValue::clearKeptObjects(); }
 void queueHostTask(JSValue callback) {
+    queueHostTask(std::move(callback), 0);
+}
+void queueHostTask(JSValue callback, double delayMilliseconds) {
     if (!callback.isCallable()) throw JSTypeError("Host task callback must be callable");
-    jobs.hostTasks.push_back(std::move(callback));
+    if (!std::isfinite(delayMilliseconds) || delayMilliseconds < 0)
+        throw std::invalid_argument("Host timer delay must be finite and nonnegative");
+    const auto deadline = HostTime(HostClock::now()) + HostDelay(delayMilliseconds);
+    if (!std::isfinite(deadline.time_since_epoch().count()))
+        throw std::overflow_error("Host timer deadline overflow");
+    jobs.hostTasks.emplace(deadline, std::move(callback));
 }
 bool hasPendingHostTasks() { return !jobs.hostTasks.empty(); }
 std::size_t drainHostTasks(std::size_t maximumJobs) {
@@ -56,9 +73,13 @@ std::size_t drainHostTasks(std::size_t maximumJobs) {
     std::size_t count = 0;
     std::exception_ptr firstError;
     try { drainMicrotasks(); } catch (...) { firstError = std::current_exception(); }
-    while (!jobs.hostTasks.empty() && count < maximumJobs) {
+    while (!jobs.hostTasks.empty() && count < maximumJobs &&
+           jobs.hostTasks.begin()->first <= HostTime(HostClock::now())) {
         endJSJob();
-        auto callback = std::move(jobs.hostTasks.front()); jobs.hostTasks.pop_front(); ++count;
+        const auto task = jobs.hostTasks.begin();
+        auto callback = std::move(task->second);
+        jobs.hostTasks.erase(task);
+        ++count;
         try { callback.call(); } catch (...) { if (!firstError) firstError = std::current_exception(); }
         try { drainMicrotasks(); } catch (...) { if (!firstError) firstError = std::current_exception(); }
         endJSJob();

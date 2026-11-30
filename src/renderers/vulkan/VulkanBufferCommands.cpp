@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <deque>
 #include <limits>
 #include <optional>
 
@@ -12,24 +13,35 @@ using Storage = VulkanBufferCommands::Storage;
 constexpr const char* stateTag = "VulkanBufferCommands.State";
 constexpr const char* bufferTag = "VulkanBufferCommands.Buffer";
 constexpr const char* attachmentTag = "VulkanBufferCommands.Attachment";
-constexpr std::uint32_t arrayTarget = 0x8892, elementTarget = 0x8893;
+constexpr std::uint32_t arrayTarget = 0x8892, elementTarget = 0x8893, packTarget = 0x88eb;
 constexpr std::uint32_t invalidEnum = 0x0500, invalidValue = 0x0501;
 constexpr std::uint32_t invalidOperation = 0x0502, outOfMemory = 0x0505;
 struct State;
 struct Handle {
     std::weak_ptr<State> owner;
     std::shared_ptr<Storage> storage;
+    std::deque<std::function<void(Storage&)>> pendingWrites;
+    std::uint64_t storageGeneration = 0;
     std::optional<std::uint32_t> target;
     std::uint64_t revision = 0;
     bool deleted = false;
     std::size_t attachments = 0;
+    void completeWrites() {
+        while (!pendingWrites.empty()) {
+            pendingWrites.front()(*storage);
+            pendingWrites.pop_front();
+        }
+    }
 };
 struct Attachment {
     std::shared_ptr<Handle> handle;
     explicit Attachment(std::shared_ptr<Handle> value) : handle(std::move(value)) { ++handle->attachments; }
     void release() {
         if (!handle) return;
-        if (--handle->attachments == 0 && handle->deleted) handle->storage.reset();
+        if (--handle->attachments == 0 && handle->deleted) {
+            handle->pendingWrites.clear();
+            handle->storage.reset();
+        }
         handle.reset();
     }
     ~Attachment() { release(); }
@@ -38,7 +50,7 @@ struct State {
     VulkanBufferCommands::Factory factory;
     std::vector<std::weak_ptr<Handle>> handles;
     std::size_t nextPrune = 64;
-    std::array<std::shared_ptr<Handle>, 2> bindings;
+    std::array<std::shared_ptr<Handle>, 3> bindings;
     std::array<bool, 6> errors{};
     bool closed = false;
     explicit State(VulkanBufferCommands::Factory value) : factory(std::move(value)) {}
@@ -47,6 +59,7 @@ struct State {
         closed = true;
         for (const auto& weak : handles) if (const auto handle = weak.lock()) {
             handle->deleted = true;
+            handle->pendingWrites.clear();
             handle->storage.reset();
         }
         bindings = {};
@@ -83,9 +96,9 @@ std::shared_ptr<Handle> handle(const JSValue& value, bool nullable = false) {
 bool owned(const std::shared_ptr<State>& context, const std::shared_ptr<Handle>& value) {
     return value && value->owner.lock() == context;
 }
-std::size_t bindingIndex(std::uint32_t target) { return target == arrayTarget ? 0 : 1; }
+std::size_t bindingIndex(std::uint32_t target) { return target == arrayTarget ? 0 : target == elementTarget ? 1 : 2; }
 bool validTarget(State& context, std::uint32_t target) {
-    if (target == arrayTarget || target == elementTarget) return true;
+    if (target == arrayTarget || target == elementTarget || target == packTarget) return true;
     context.error(invalidEnum); return false;
 }
 bool validUsage(State& context, std::uint32_t usage) {
@@ -233,12 +246,17 @@ JSValue command(const JSValue&, const Args& args, const Args& captures) {
         const auto value = handle(args[1], true);
         context->requireOpen();
         bool success = validTarget(*context,target);
-        if (success && value && (!owned(context,value) || value->deleted || (value->target && *value->target != target))) {
+        if (success && value && (!owned(context,value) || value->deleted ||
+            (value->target && (*value->target == elementTarget) != (target == elementTarget)))) {
             context->error(invalidOperation);success=false;
         }
         if (success) {
-            if (value) value->target=target;
+            if (value && !value->target) value->target=target;
             context->bindings[bindingIndex(target)]=value;
+            if (target == packTarget) {
+                auto root = captures[0];
+                root.setInternalSlot("pixelPackBuffer", value ? args[1] : JSValue(nullptr));
+            }
         }
         return name=="checkedBind" ? JSValue(success) : JSValue{};
     }
@@ -249,8 +267,15 @@ JSValue command(const JSValue&, const Args& args, const Args& captures) {
             if (!owned(context,value)) context->error(invalidOperation);
             else if (!value->deleted) {
                 success=true;value->deleted=true;
+                if (context->bindings[bindingIndex(packTarget)] == value) {
+                    auto root = captures[0];
+                    root.setInternalSlot("pixelPackBuffer", nullptr);
+                }
                 for(auto& binding:context->bindings)if(binding==value)binding.reset();
-                if(!value->attachments)value->storage.reset();
+                if (!value->attachments) {
+                    value->pendingWrites.clear();
+                    value->storage.reset();
+                }
             }
         }
         return name=="checkedDelete" ? JSValue(success) : JSValue{};
@@ -258,19 +283,64 @@ JSValue command(const JSValue&, const Args& args, const Args& captures) {
     requireArgs(args, 3);
     const auto target = std::uint32_t(unsignedInteger(args[0], 32));
     if (name == "bufferData") {
-        // This internal command set deliberately exposes only the view overload.
         if (args.size() >= 4) throw JSTypeError("Attribute bufferData does not expose source-range overloads");
-        const auto source = view(args[1]);
+        const bool sized = !args[1].isObject();
+        const auto length = sized ? unsignedInteger(args[1], 64) : 0;
+        const auto source = sized ? std::optional<InterpolantArray>{} : view(args[1]);
         const auto usage = std::uint32_t(unsignedInteger(args[2], 32));
         context->requireOpen();
         if (!validTarget(*context, target) || !validUsage(*context, usage)) return {};
         const auto destination = bound(*context, target);if (!destination) return {};
-        const auto info = viewInfo(source);
-        const auto bytes = copyBytes(source, 0, info.length * info.elementSize);
+        if (length >= (UINT64_C(1) << 63)) { context->error(invalidValue); return {}; }
+        if (length > std::vector<std::byte>().max_size()) { context->error(outOfMemory); return {}; }
         requireRevision(*destination);
         const auto storage = destination->storage;
-        storage->setData(bytes);
+        try {
+            if (source) {
+                const auto info = viewInfo(*source);
+                storage->setData(copyBytes(*source, 0, info.length * info.elementSize));
+            } else {
+                storage->setData(std::vector<std::byte>(std::size_t(length)));
+            }
+        } catch (const std::bad_alloc&) {
+            context->requireOpen();
+            context->error(outOfMemory);return {};
+        }
+        destination->pendingWrites.clear();
+        ++destination->storageGeneration;
         ++destination->revision;
+        return {};
+    }
+    if (name == "getBufferSubData") {
+        const auto sourceOffset = unsignedInteger(args[1], 64);
+        const auto destination = view(args[2]);
+        const auto destinationOffset = unsignedInteger(argument(args, 3), 64);
+        const auto length = unsignedInteger(argument(args, 4), 32);
+        context->requireOpen();
+        const auto source = bound(*context, target);
+        if (!source) return {};
+        const auto info = viewInfo(destination);
+        if (destinationOffset > info.length || sourceOffset >= (UINT64_C(1) << 63)) {
+            context->error(invalidValue);return {};
+        }
+        const auto count = length ? std::size_t(length) : info.length - std::size_t(destinationOffset);
+        if (count > info.length - std::size_t(destinationOffset)) { context->error(invalidValue);return {}; }
+        const auto byteCount = count * info.elementSize;
+        if (sourceOffset > source->storage->size() || byteCount > source->storage->size() - std::size_t(sourceOffset)) {
+            context->error(invalidValue);return {};
+        }
+        if (!byteCount) return {};
+        source->completeWrites();
+        const auto sourceBytes = source->storage->read();
+        std::visit([&](const auto& values) {
+            using T = std::decay_t<decltype(values)>;
+            if constexpr (!std::is_same_v<T, JSValue>) {
+                Uint8Array bytes(values.buffer, double(std::size_t(values.byteOffset)), double(std::size_t(values.byteLength)));
+                const auto start = std::size_t(destinationOffset) * info.elementSize;
+                for (std::size_t i = 0; i < byteCount; ++i)
+                    bytes[start + i] = std::to_integer<std::uint8_t>(sourceBytes[std::size_t(sourceOffset) + i]);
+            }
+        }, destination.storage());
         return {};
     }
     // Conversion order is observable. Do not get the binding or copy source
@@ -296,6 +366,7 @@ JSValue command(const JSValue&, const Args& args, const Args& captures) {
     const auto bytes = copyBytes(source, std::size_t(sourceOffset) * info.elementSize, byteCount);
     requireRevision(*destination);
     const auto storage = destination->storage;
+    destination->completeWrites();
     storage->setSubData(std::size_t(destinationOffsetBits), bytes);
     ++destination->revision;
     return {};
@@ -317,6 +388,7 @@ VulkanBufferCommands::VulkanBufferCommands(Factory factory) : object_(JSValue::o
     if (!factory) throw std::invalid_argument("Vulkan buffer storage factory is required");
     auto context = std::make_shared<State>(std::move(factory));
     state_ = JSValue::hostObject(context, context.get(), stateTag);
+    state_.setInternalSlot("pixelPackBuffer", nullptr);
     static const auto hooks = [] {
         auto h = std::make_shared<JSHostObjectHooks>();
         h->nativeOwnership = +[](const JSValue& self) {
@@ -332,10 +404,11 @@ VulkanBufferCommands::VulkanBufferCommands(Factory factory) : object_(JSValue::o
     }();
     state_.setHostHooks(hooks);
     for (const auto& [name, arity] : std::initializer_list<std::pair<const char*, unsigned>>{
-        {"createBuffer",0},{"bindBuffer",2},{"bufferData",3},{"bufferSubData",3},{"deleteBuffer",1},{"getError",0}})
+        {"createBuffer",0},{"bindBuffer",2},{"bufferData",3},{"bufferSubData",3},{"getBufferSubData",3},{"deleteBuffer",1},{"getError",0}})
         property(object_, name, JSValue::function(command, {state_, name}, name, arity));
     for (const auto& [name, value] : std::initializer_list<std::pair<const char*, std::uint32_t>>{
         {"ARRAY_BUFFER",arrayTarget},{"ELEMENT_ARRAY_BUFFER",elementTarget},
+        {"PIXEL_PACK_BUFFER",packTarget},{"PIXEL_PACK_BUFFER_BINDING",0x88ed},
         {"BYTE",0x1400},{"UNSIGNED_BYTE",0x1401},{"SHORT",0x1402},{"UNSIGNED_SHORT",0x1403},
         {"INT",0x1404},{"UNSIGNED_INT",0x1405},{"FLOAT",0x1406},{"HALF_FLOAT",0x140b},
         {"STREAM_DRAW",0x88e0},{"STREAM_READ",0x88e1},{"STREAM_COPY",0x88e2},
@@ -356,7 +429,28 @@ JSValue VulkanBufferCommands::bindingInterface() const {
     return result;
 }
 std::uint64_t VulkanBufferCommands::revision(const JSValue& buffer) const { return readable(state_, buffer)->revision; }
-std::vector<std::byte> VulkanBufferCommands::read(const JSValue& buffer) const { return readable(state_, buffer)->storage->read(); }
+std::vector<std::byte> VulkanBufferCommands::read(const JSValue& buffer) const {
+    const auto value = readable(state_, buffer);
+    value->completeWrites();
+    return value->storage->read();
+}
+JSValue VulkanBufferCommands::boundPixelPackBuffer() const {
+    state(state_)->requireOpen();
+    return state_.getInternalSlot("pixelPackBuffer");
+}
+VulkanBufferCommands::PixelPackDestination VulkanBufferCommands::pixelPackDestination() const {
+    const auto context = state(state_);
+    context->requireOpen();
+    const auto value = context->bindings[bindingIndex(packTarget)];
+    if (!value) return {};
+    const auto generation = value->storageGeneration;
+    return {value->storage->size(), [value, generation](std::function<void(Storage&)> write) {
+        if (value->deleted || generation != value->storageGeneration || !value->storage) return;
+        requireRevision(*value);
+        value->pendingWrites.push_back(std::move(write));
+        ++value->revision;
+    }};
+}
 bool VulkanBufferCommands::hasStorage(const JSValue& buffer) const {
     const auto context=state(state_);context->requireOpen();
     const bool isAttachment=buffer.isHostObject(attachmentTag);
@@ -364,4 +458,4 @@ bool VulkanBufferCommands::hasStorage(const JSValue& buffer) const {
     const auto value=isAttachment ? attachment(buffer)->handle : handle(buffer);
     return owned(context,value) && (isAttachment || !value->deleted || value->attachments) && bool(value->storage);
 }
-void VulkanBufferCommands::shutdown() { state(state_)->close(); }
+void VulkanBufferCommands::shutdown() { state(state_)->close();state_.setInternalSlot("pixelPackBuffer", nullptr); }

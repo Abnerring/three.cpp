@@ -169,7 +169,7 @@ void initializeManagedRenderer() {
     managedCell("_dstFramebuffer", createFramebuffer({}));
     for(const auto* name:{"compile","setRenderTarget","getRenderTarget","getActiveCubeFace","getActiveMipmapLevel",
         "setViewport","getViewport","getCurrentViewport","setScissor","getScissor","setScissorTest","getScissorTest",
-        "getPixelRatio","getSize","getDrawingBufferSize","readRenderTargetPixels",
+        "getPixelRatio","getSize","getDrawingBufferSize","readRenderTargetPixels","readRenderTargetPixelsAsync",
         "copyFramebufferToTexture","copyTextureToTexture","initRenderTarget","initTexture"})
         managedOwn(managedRenderer,name,managedScenePipeline.get(name));
     managedRenderer.get("render").setFunctionSourceText(managedScenePipeline.get("render").nativeFunctionSource());

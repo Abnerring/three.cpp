@@ -17,6 +17,8 @@ void endJSJob();
 // Native main-loop tasks. Each callback gets a full microtask checkpoint;
 // tasks queued by a yield remain separate from the current microtask turn.
 void queueHostTask(JSValue callback);
+void queueHostTask(JSValue callback, double delayMilliseconds);
+// Includes timers waiting for their deadline. drainHostTasks never waits.
 bool hasPendingHostTasks();
 std::size_t drainHostTasks(std::size_t maximumJobs = 1);
 // Finalization cleanup is an asynchronous host task, separate from microtasks.

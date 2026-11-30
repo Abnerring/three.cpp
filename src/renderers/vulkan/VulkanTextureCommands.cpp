@@ -1,4 +1,5 @@
 #include "renderers/vulkan/VulkanTextureCommands.h"
+#include "renderers/vulkan/VulkanBufferCommands.h"
 #include "core/NativeArray.h"
 #include "core/JSIterator.h"
 #include <algorithm>
@@ -23,6 +24,7 @@ constexpr const char* stateTag="VulkanTextureCommands.State";
 constexpr const char* textureTag="VulkanTextureCommands.Texture";
 constexpr const char* framebufferTag="VulkanTextureCommands.Framebuffer";
 constexpr const char* renderbufferTag="VulkanTextureCommands.Renderbuffer";
+constexpr const char* syncTag="VulkanTextureCommands.Sync";
 constexpr std::uint32_t texture2D=0x0de1,textureCube=0x8513,texture3D=0x806f,textureArray=0x8c1a;
 constexpr std::uint32_t firstFace=0x8515,lastFace=0x851a,texture0=0x84c0;
 constexpr std::uint32_t invalidEnum=0x0500,invalidValue=0x0501,invalidOperation=0x0502,outOfMemory=0x0505;
@@ -32,7 +34,13 @@ constexpr std::uint32_t renderbufferTarget=0x8d41,colorAttachment0=0x8ce0,depthA
 constexpr std::uint32_t backBuffer=0x0405;
 constexpr std::uint32_t colorBufferBit=0x4000,depthBufferBit=0x0100,stencilBufferBit=0x0400;
 constexpr std::uint32_t nearest=0x2600,linear=0x2601,samplesParameter=0x80a9;
+constexpr std::uint32_t syncGpuCommandsComplete=0x9117,syncFlushCommandsBit=1,waitFailed=0x911d;
+constexpr std::uint64_t maxClientWaitTimeout=0;
 struct State;
+struct SyncHandle {
+    std::weak_ptr<State> owner;
+    std::shared_ptr<VulkanTextureCommands::Sync> sync;
+};
 struct Level { int width=0,height=0,depth=1;std::uint32_t internalFormat=0; };
 struct Texture {
     std::weak_ptr<State> owner;
@@ -87,6 +95,8 @@ struct State {
     VulkanTextureCommands::RenderbufferSamples renderbufferSamples;
     VulkanTextureCommands::ReadFramebuffer readFramebufferPixels;
     VulkanTextureCommands::CopyFramebufferToTexture copyFramebufferToTexture;
+    VulkanTextureCommands::FenceSync fenceSync;
+    const VulkanBufferCommands* packBuffers;
     VulkanTextureCommands::Limits limits;
     // Descriptor limits can exceed a million units. Only bound units belong in
     // the ownership graph; querying or unbinding an empty unit allocates none.
@@ -94,6 +104,7 @@ struct State {
     std::vector<std::weak_ptr<Texture>> textures;
     std::vector<std::weak_ptr<Framebuffer>> framebuffers;
     std::vector<std::weak_ptr<Renderbuffer>> renderbuffers;
+    std::vector<std::weak_ptr<SyncHandle>> syncs;
     FramebufferBinding draw,read;
     RenderbufferBinding renderbuffer;
     std::vector<std::uint32_t> defaultDrawBuffers{backBuffer};
@@ -107,10 +118,11 @@ struct State {
     State(VulkanTextureCommands::Factory f,VulkanTextureCommands::FramebufferFactory fb,
           VulkanTextureCommands::RenderbufferFactory rb,VulkanTextureCommands::Limits l,
           VulkanTextureCommands::BlitFramebuffer blit,VulkanTextureCommands::RenderbufferSamples samples,
-          VulkanTextureCommands::ReadFramebuffer readPixels,VulkanTextureCommands::CopyFramebufferToTexture copyTexture)
+          VulkanTextureCommands::ReadFramebuffer readPixels,VulkanTextureCommands::CopyFramebufferToTexture copyTexture,
+          VulkanTextureCommands::FenceSync fence,const VulkanBufferCommands* buffers)
         :factory(std::move(f)),framebufferFactory(std::move(fb)),renderbufferFactory(std::move(rb)),
          blitFramebuffer(std::move(blit)),renderbufferSamples(std::move(samples)),readFramebufferPixels(std::move(readPixels)),
-         copyFramebufferToTexture(std::move(copyTexture)),limits(l){}
+         copyFramebufferToTexture(std::move(copyTexture)),fenceSync(std::move(fence)),packBuffers(buffers),limits(l){}
     void requireOpen()const {if(closed)throw JSTypeError("Vulkan texture commands are shut down");}
     void error(std::uint32_t value){errors[value-invalidEnum]=true;}
     std::uint32_t getError(){for(std::size_t i=0;i<errors.size();++i)if(errors[i]){errors[i]=false;return invalidEnum+std::uint32_t(i);}return 0;}
@@ -120,12 +132,19 @@ struct State {
         for(const auto& weak:textures)if(auto t=weak.lock()){t->deleted=true;t->storage.reset();}
         for(const auto& weak:renderbuffers)if(auto r=weak.lock()){r->deleted=true;r->storage.reset();}
         bindings.clear();draw={};read={};renderbuffer={};textures.clear();framebuffers.clear();renderbuffers.clear();factory={};framebufferFactory={};renderbufferFactory={};
-        blitFramebuffer={};renderbufferSamples={};readFramebufferPixels={};copyFramebufferToTexture={};
+        for(const auto& weak:syncs)if(auto s=weak.lock())s->sync.reset();
+        syncs.clear();packBuffers=nullptr;
+        blitFramebuffer={};renderbufferSamples={};readFramebufferPixels={};copyFramebufferToTexture={};fenceSync={};
     }
     ~State(){close();}
 };
 const JSValue& arg(const Args& args,std::size_t i){static const JSValue undefined;return i<args.size()?args[i]:undefined;}
 void requireArgs(const Args& args,std::size_t n){if(args.size()<n)throw JSTypeError("Insufficient texture command arguments");}
+std::uint64_t unsignedInteger64(const JSValue& value){
+    const double x=value.toNumber();if(!std::isfinite(x)||x==0)return 0;
+    const auto magnitude=std::uint64_t(std::fmod(std::trunc(std::abs(x)),18446744073709551616.0));
+    return x<0 ? std::uint64_t(0)-magnitude : magnitude;
+}
 std::uint32_t unsignedInteger(const JSValue& value){
     const double x=value.toNumber();if(!std::isfinite(x)||x==0)return 0;
     const auto magnitude=std::uint64_t(std::fmod(std::trunc(std::abs(x)),4294967296.0));
@@ -420,6 +439,7 @@ std::vector<std::uint32_t> enumSequence(const JSValue& value){
 }
 JSValue getParameter(State& c,std::uint32_t name){
     switch(name){case 0x84e0:return texture0+c.activeUnit;case 0x0cf5:return c.unpack.alignment;case 0x0d05:return c.pack.alignment;
+        case 0x9247:return double(maxClientWaitTimeout);
         case 0x0d02:return c.pack.rowLength;case 0x0d03:return c.pack.skipRows;case 0x0d04:return c.pack.skipPixels;
         case 0x0cf2:return c.unpack.rowLength;case 0x806e:return c.unpack.imageHeight;case 0x0cf4:return c.unpack.skipPixels;case 0x0cf3:return c.unpack.skipRows;case 0x806d:return c.unpack.skipImages;
         case 0x9240:return c.unpack.flipY;case 0x9241:return c.unpack.premultiplyAlpha;case 0x9243:return c.unpack.colorSpaceConversion;
@@ -670,23 +690,44 @@ JSValue readPixels(const std::shared_ptr<State>& c,const Args& a){
     operation.x=integer(a[0]);operation.y=integer(a[1]);
     operation.width=integer(a[2]);operation.height=integer(a[3]);
     operation.format=unsignedInteger(a[4]);operation.type=unsignedInteger(a[5]);
+    const bool packOffset=a.size()==7&&!a[6].isObject()&&!a[6].isNull();
+    const auto destination=packOffset||a[6].isNull()?std::optional<View>{}:view(a[6]);
+    const auto offsetArgument=packOffset?unsignedInteger64(a[6]):unsignedInteger(arg(a,7));
     c->requireOpen();
     if(operation.width<0||operation.height<0){c->error(invalidValue);return {};}
     const auto pixelBytes=pixelSize(operation.format,operation.type);
     if(!pixelBytes){c->error(invalidEnum);return {};}
-    if(!a[6].isObject()){c->error(invalidOperation);return {};}
-    const auto destination=view(a[6]);
-    const auto expectedType=operation.type==0x140b?0x1403u:operation.type==0x8368?0x1405u:operation.type;
-    if(destination.type!=expectedType){c->error(invalidOperation);return {};}
-    const auto elementOffset=arg(a,7).isUndefined()?0:integer(a[7]);
-    if(elementOffset<0){c->error(invalidValue);return {};}
-    if(c->pack.rowLength&&std::int64_t(c->pack.skipPixels)+operation.width>c->pack.rowLength){
+    const auto buffer=c->packBuffers?c->packBuffers->pixelPackDestination():VulkanBufferCommands::PixelPackDestination{};
+    if(packOffset!=bool(buffer.enqueue)){c->error(invalidOperation);return {};}
+    operation.asynchronous=packOffset;
+    std::size_t capacity=buffer.size;
+    std::size_t offset=0;
+    const auto viewType=[&]{
+        switch(operation.type){
+            case 0x140b:case 0x8033:case 0x8034:case 0x8363:return 0x1403u;
+            case 0x8368:case 0x8c3b:case 0x8c3e:case 0x84fa:return 0x1405u;
+            default:return operation.type;
+        }
+    }();
+    if(packOffset){
+        if(offsetArgument>=(UINT64_C(1)<<63)){c->error(invalidValue);return {};}
+        if(offsetArgument>capacity){c->error(invalidOperation);return {};}
+        const auto datumSize=viewType==0x1402||viewType==0x1403?2u:
+            viewType==0x1404||viewType==0x1405||viewType==0x1406||viewType==0x8dad?4u:1u;
+        if(offsetArgument%datumSize){c->error(invalidOperation);return {};}
+        offset=std::size_t(offsetArgument);
+    }else{
+        if(!destination||destination->type!=viewType){c->error(invalidOperation);return {};}
+        capacity=destination->bytes;
+        if(!mulSize(std::size_t(offsetArgument),destination->elementSize,offset)){c->error(invalidOperation);return {};}
+    }
+    const auto pack=c->pack;
+    const auto rowLength=pack.rowLength?pack.rowLength:operation.width;
+    if(std::int64_t(pack.skipPixels)+operation.width>rowLength){
         c->error(invalidOperation);return {};
     }
-    std::size_t offset=0;
-    const auto required=requiredBytes(c->pack,operation.width,operation.height,1,*pixelBytes);
-    if(!required||!mulSize(std::size_t(elementOffset),destination.elementSize,offset)||
-        offset>destination.bytes||*required>destination.bytes-offset){
+    const auto required=requiredBytes(pack,operation.width,operation.height,1,*pixelBytes);
+    if(!required||offset>capacity||*required>capacity-offset){
         c->error(invalidOperation);return {};
     }
     const auto f=c->read.framebuffer;
@@ -704,27 +745,94 @@ JSValue readPixels(const std::shared_ptr<State>& c,const Args& a){
             if(error<invalidEnum||error>invalidFramebufferOperation)throw std::logic_error("Invalid Vulkan framebuffer readback error");
             c->error(error);return {};
         }
-        if(!operation.width||!operation.height)return {};
-        const auto rowBytes=std::size_t(operation.width)*(*pixelBytes);
-        const auto rawStride=c->pack.rowLength?std::size_t(c->pack.rowLength)*(*pixelBytes):rowBytes;
-        const auto alignment=std::size_t(c->pack.alignment);
+        const auto& region=operation.region;
+        if(region.width<0||region.height<0||region.xOffset<0||region.yOffset<0||
+            std::int64_t(region.xOffset)+region.width>operation.width||
+            std::int64_t(region.yOffset)+region.height>operation.height)
+            throw std::logic_error("Vulkan framebuffer returned an invalid readback region");
+        if(!region.width||!region.height)return {};
+        const auto rowBytes=std::size_t(region.width)*(*pixelBytes);
+        const auto rawStride=std::size_t(rowLength)*(*pixelBytes);
+        const auto alignment=std::size_t(pack.alignment);
         const auto stride=((rawStride+alignment-1)/alignment)*alignment;
-        const auto start=offset+std::size_t(c->pack.skipRows)*stride+std::size_t(c->pack.skipPixels)*(*pixelBytes);
-        if(operation.pixels.size()!=rowBytes*std::size_t(operation.height))
-            throw std::logic_error("Vulkan framebuffer returned an unexpected readback size");
+        const auto start=offset+(std::size_t(pack.skipRows)+std::size_t(region.yOffset))*stride+
+            (std::size_t(pack.skipPixels)+std::size_t(region.xOffset))*(*pixelBytes);
+        const auto rowCount=std::size_t(region.height);
+        const auto verifySize=[rowBytes,rowCount](std::size_t size){
+            if(size!=rowBytes*rowCount)throw std::logic_error("Vulkan framebuffer returned an unexpected readback size");
+        };
+        if(packOffset){
+            if(!operation.pending)throw std::logic_error("Vulkan framebuffer did not queue a pixel pack transfer");
+            buffer.enqueue([pending=std::move(operation.pending),start,stride,rowBytes,rowCount,verifySize]
+                (VulkanBufferCommands::Storage& storage){
+                const auto pixels=pending->takePixels();
+                verifySize(pixels.size());
+                for(std::size_t row=0;row<rowCount;++row)
+                    storage.setSubData(start+row*stride,std::span<const std::byte>(pixels).subspan(row*rowBytes,rowBytes));
+            });
+            return {};
+        }
+        verifySize(operation.pixels.size());
         std::visit([&](const auto& values){
             using T=std::decay_t<decltype(values)>;
             if constexpr(!std::is_same_v<T,JSValue>){
-                Uint8Array bytes(values.buffer,double(std::size_t(values.byteOffset)),double(destination.bytes));
-                for(int row=0;row<operation.height;++row)
+                Uint8Array bytes(values.buffer,double(std::size_t(values.byteOffset)),double(destination->bytes));
+                for(std::size_t row=0;row<rowCount;++row)
                     for(std::size_t col=0;col<rowBytes;++col)
-                        bytes[start+std::size_t(row)*stride+col]=std::to_integer<std::uint8_t>(operation.pixels[std::size_t(row)*rowBytes+col]);
+                        bytes[start+row*stride+col]=std::to_integer<std::uint8_t>(operation.pixels[row*rowBytes+col]);
             }
-        },destination.value.storage());
+        },destination->value.storage());
     }catch(const std::bad_alloc&){
         c->requireOpen();c->error(outOfMemory);
     }
     return {};
+}
+JSValue fenceSync(const std::shared_ptr<State>& c,const Args& a){
+    requireArgs(a,2);
+    const auto condition=unsignedInteger(a[0]),flags=unsignedInteger(a[1]);
+    c->requireOpen();
+    if(condition!=syncGpuCommandsComplete){c->error(invalidEnum);return nullptr;}
+    if(flags){c->error(invalidValue);return nullptr;}
+    const auto submit=c->fenceSync;
+    if(!submit)throw JSTypeError("Vulkan GPU fence is not installed");
+    try{
+        auto handle=std::make_shared<SyncHandle>(SyncHandle{c,submit()});
+        c->requireOpen();
+        if(!handle->sync){c->error(outOfMemory);return nullptr;}
+        std::erase_if(c->syncs,[](const auto& weak){return weak.expired();});
+        c->syncs.emplace_back(handle);
+        return JSValue::hostObject(handle,handle.get(),syncTag);
+    }catch(const std::bad_alloc&){
+        c->requireOpen();
+        c->error(outOfMemory);return nullptr;
+    }
+}
+std::shared_ptr<SyncHandle> syncHandle(const JSValue& value){
+    if(!value.isHostObject(syncTag))throw JSTypeError("Expected a native Vulkan sync handle");
+    return std::static_pointer_cast<SyncHandle>(value.hostPayload(syncTag));
+}
+JSValue syncCommand(const std::shared_ptr<State>& c,const Args& a,const std::string& name){
+    requireArgs(a,name=="clientWaitSync"?3:1);
+    if(name=="isSync"){
+        if(!a[0].isHostObject(syncTag))return false;
+        const auto handle=syncHandle(a[0]);
+        return handle->owner.lock()==c&&bool(handle->sync);
+    }
+    if(name=="deleteSync"&&(a[0].isNull()||a[0].isUndefined()))return {};
+    const auto handle=syncHandle(a[0]);
+    if(name=="deleteSync"){
+        if(handle->owner.lock()!=c){c->error(invalidOperation);return {};}
+        handle->sync.reset();return {};
+    }
+    const auto flags=unsignedInteger(a[1]);
+    const auto timeout=unsignedInteger64(a[2]);
+    c->requireOpen();
+    if(handle->owner.lock()!=c||!handle->sync||(flags&~syncFlushCommandsBit)||timeout>maxClientWaitTimeout){
+        c->error(invalidOperation);return waitFailed;
+    }
+    // Native fence submission already flushes the commands before the fence.
+    const auto sync=handle->sync;
+    return sync->clientWait(timeout);
 }
 JSValue attachmentParameter(const std::shared_ptr<State>& c,const Args& a){
     requireArgs(a,3);const auto target=unsignedInteger(a[0]),attachment=unsignedInteger(a[1]),pname=unsignedInteger(a[2]);c->requireOpen();
@@ -783,6 +891,8 @@ JSValue command(const JSValue&,const Args& a,const Args& captures){
     if(name=="drawBuffers")return drawBuffers(c,a);
     if(name=="readBuffer")return readBuffer(c,a);
     if(name=="readPixels")return readPixels(c,a);
+    if(name=="fenceSync")return fenceSync(c,a);
+    if(name=="clientWaitSync"||name=="deleteSync"||name=="isSync")return syncCommand(c,a,name);
     if(name=="blitFramebuffer")return blit(c,a);
     if(name=="getFramebufferAttachmentParameter")return attachmentParameter(c,a);
     if(name=="getParameter"){requireArgs(a,1);const auto pname=unsignedInteger(a[0]);c->requireOpen();return getParameter(*c,pname);}
@@ -877,12 +987,13 @@ VulkanTextureCommands::VulkanTextureCommands(Factory factory,FramebufferFactory 
     :VulkanTextureCommands(std::move(factory),std::move(framebuffers),std::move(renderbuffers),limits,{}){}
 VulkanTextureCommands::VulkanTextureCommands(Factory factory,FramebufferFactory framebuffers,RenderbufferFactory renderbuffers,Limits limits,
                                              BlitFramebuffer blitFramebuffer,RenderbufferSamples renderbufferSamples,
-                                             ReadFramebuffer readFramebuffer,CopyFramebufferToTexture copyFramebufferToTexture):object_(JSValue::object()){
+                                             ReadFramebuffer readFramebuffer,CopyFramebufferToTexture copyFramebufferToTexture,
+                                             FenceSync fenceSync,const VulkanBufferCommands* packBuffers):object_(JSValue::object()){
     if(!factory)throw std::invalid_argument("Vulkan texture storage factory is required");
     if(limits.maxTextureUnits<=0||limits.maxTextureSize<=0||limits.maxCubeMapSize<=0||limits.max3DTextureSize<=0||limits.maxArrayLayers<=0||limits.maxSamples<0||limits.maxRenderbufferSize<=0||limits.maxColorAttachments<=0||limits.maxColorAttachments>32||limits.maxDrawBuffers<=0||limits.maxDrawBuffers>limits.maxColorAttachments)throw std::invalid_argument("Invalid Vulkan texture limits");
     auto c=std::make_shared<State>(std::move(factory),std::move(framebuffers),std::move(renderbuffers),limits,
                                    std::move(blitFramebuffer),std::move(renderbufferSamples),std::move(readFramebuffer),
-                                   std::move(copyFramebufferToTexture));state_=JSValue::hostObject(c,c.get(),stateTag);
+                                   std::move(copyFramebufferToTexture),std::move(fenceSync),packBuffers);state_=JSValue::hostObject(c,c.get(),stateTag);
     state_.setInternalSlot("textureBindings",JSValue::object(nullptr));state_.setInternalSlot("drawFramebuffer",nullptr);state_.setInternalSlot("readFramebuffer",nullptr);
     state_.setInternalSlot("renderbuffer",nullptr);
     static const auto hooks=[]{auto h=std::make_shared<JSHostObjectHooks>();h->nativeOwnership=+[](const JSValue& v){
@@ -899,7 +1010,8 @@ VulkanTextureCommands::VulkanTextureCommands(Factory factory,FramebufferFactory 
         {"createRenderbuffer",0},{"bindRenderbuffer",2},{"deleteRenderbuffer",1},{"isRenderbuffer",1},{"renderbufferStorage",4},{"renderbufferStorageMultisample",5},{"framebufferRenderbuffer",4},{"getRenderbufferParameter",2},{"getFramebufferAttachmentParameter",3},
         {"getInternalformatParameter",3},
         {"compressedTexImage2D",7},{"compressedTexImage3D",8},{"compressedTexSubImage2D",8},{"compressedTexSubImage3D",10},
-        {"copyTexSubImage2D",8},{"copyTexSubImage3D",9},{"copyTexImage2D",8},{"blitFramebuffer",10},{"invalidateFramebuffer",2},{"drawBuffers",1},{"readBuffer",1},{"readPixels",7}})
+        {"copyTexSubImage2D",8},{"copyTexSubImage3D",9},{"copyTexImage2D",8},{"blitFramebuffer",10},{"invalidateFramebuffer",2},{"drawBuffers",1},{"readBuffer",1},{"readPixels",7},
+        {"fenceSync",2},{"clientWaitSync",3},{"deleteSync",1},{"isSync",1}})
         property(object_,name,JSValue::function(command,{state_,name},name,arity));
     defineEnums(object_);
 }
@@ -948,6 +1060,9 @@ namespace {
 // tokens follow the WebGL specification. No synthetic parity values are used.
 void defineEnums(JSValue object){
     for(const auto& [name,value]:std::initializer_list<std::pair<const char*,std::uint32_t>>{
+        {"SYNC_GPU_COMMANDS_COMPLETE",syncGpuCommandsComplete},{"SYNC_FLUSH_COMMANDS_BIT",syncFlushCommandsBit},
+        {"ALREADY_SIGNALED",0x911a},{"TIMEOUT_EXPIRED",0x911b},{"CONDITION_SATISFIED",0x911c},{"WAIT_FAILED",waitFailed},
+        {"MAX_CLIENT_WAIT_TIMEOUT_WEBGL",0x9247},
         {"ACTIVE_TEXTURE",0x84E0},
         {"ALPHA",0x1906},
         {"ALWAYS",0x0207},

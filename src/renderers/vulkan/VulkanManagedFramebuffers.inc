@@ -761,7 +761,7 @@ std::uint32_t blitManagedFramebuffer(const VulkanTextureCommands::Blit& blit){
     const auto commandScreenColor = screen ? managedScreenColor(*screen) : ManagedTransferColor{};
     const bool initializeScreen=copyColor&&screen&&!(screen->initializedLayers&1u);
     if(initializeScreen){
-        managedTransferColorBarrier(commandBufferForBlit,commandScreenColor,
+        if(!screen->screenColorInitialized)managedTransferColorBarrier(commandBufferForBlit,commandScreenColor,
             VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,0,
             managedTransferAttachmentAccess,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,managedTransferAttachmentStage);
         managedFramebufferBarrier(screen->depth.image,VK_IMAGE_ASPECT_DEPTH_BIT,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
@@ -774,7 +774,8 @@ std::uint32_t blitManagedFramebuffer(const VulkanTextureCommands::Blit& blit){
         VkClearAttachment clear[2]{};clear[0].aspectMask=VK_IMAGE_ASPECT_COLOR_BIT;clear[1].aspectMask=VK_IMAGE_ASPECT_DEPTH_BIT;
         clear[1].clearValue.depthStencil.depth=reversedDepth?0.f:1.f;
         VkClearRect rectangle{};rectangle.rect=pass.renderArea;rectangle.layerCount=1;
-        api.vkCmdClearAttachments(commandBufferForBlit,2,clear,1,&rectangle);
+        api.vkCmdClearAttachments(commandBufferForBlit,screen->screenColorInitialized?1:2,
+            screen->screenColorInitialized?clear+1:clear,1,&rectangle);
         api.vkCmdEndRenderPass(commandBufferForBlit);
     }
     constexpr auto shaderStage=managedTransferShaderStage;
@@ -981,109 +982,221 @@ JSValue managedImplementationColorRead(std::uint32_t name) {
     return 0;
 }
 
-std::uint32_t readManagedFramebuffer(VulkanTextureCommands::ReadPixels& read) {
-    constexpr std::uint32_t invalidOperation=0x0502;
-    const auto color=managedReadColor(read.read,read.readBuffer);
-    if(!color.image||color.samples!=VK_SAMPLE_COUNT_1_BIT)return invalidOperation;
-    const auto native=managedReadFormat(color.format);
-    if(!native.format)return invalidOperation;
-    const bool direct=read.format==native.format&&read.type==native.type;
-    const auto colorType=managedColorType(color.format);
-    const bool integer=colorType!=ManagedColorType::NonInteger;
-    const bool integerRGBA=integer&&read.format==0x8d99&&
-        read.type==(colorType==ManagedColorType::Signed?0x1404u:0x1405u);
-    const bool expand=!integer&&read.format==0x1908&&(read.type==native.type||
-        (read.type==0x1406&&native.type==0x140b));
-    if(!direct&&!integerRGBA&&!expand)return invalidOperation;
-    if(!read.width||!read.height)return 0;
-    const bool halfToFloat=native.type==0x140b&&read.type==0x1406;
-    const std::size_t sourcePixelBytes=native.packed?sizeof(std::uint32_t):native.components*native.componentBytes;
-    const std::size_t destPixelBytes=direct?sourcePixelBytes:(integerRGBA||halfToFloat)?16:4*native.componentBytes;
-    const std::size_t destStride=std::size_t(read.width)*destPixelBytes;
-    read.pixels.assign(destStride*std::size_t(read.height),std::byte{});
-    const auto left=std::clamp<std::int64_t>(read.x,0,color.width);
-    const auto bottom=std::clamp<std::int64_t>(read.y,0,color.height);
-    const auto right=std::clamp<std::int64_t>(std::int64_t(read.x)+read.width,0,color.width);
-    const auto top=std::clamp<std::int64_t>(std::int64_t(read.y)+read.height,0,color.height);
-    if(left>=right||bottom>=top)return 0;
-    const auto regionWidth=std::size_t(right-left),regionHeight=std::size_t(top-bottom);
-    const auto sourceStride=regionWidth*sourcePixelBytes;
-    const auto pack=[&](const std::byte* pixels,std::size_t stride){
-        for(std::size_t row=0;row<regionHeight;++row){
-            const auto* src=pixels+(color.screen?regionHeight-row-1:row)*stride;
-            auto* dst=read.pixels.data()+(std::size_t(bottom-read.y)+row)*destStride+
-                std::size_t(left-read.x)*destPixelBytes;
-            if(direct){std::memcpy(dst,src,sourceStride);continue;}
-            for(std::size_t col=0;col<regionWidth;++col){
-                if(integerRGBA){
-                    convertManagedIntegerRead(native,src,dst);
-                }else if(halfToFloat){
-                    float components[]{0.f,0.f,0.f,1.f};
-                    for(std::uint32_t i=0;i<native.components;++i){
+struct ManagedReadSubmission final : VulkanTextureCommands::Sync {
+    explicit ManagedReadSubmission(Impl& renderer) : owner(&renderer) {}
+    ~ManagedReadSubmission() override { release(); }
+
+    Impl* owner;
+    Buffer staging;
+    VkCommandBuffer commands = VK_NULL_HANDLE;
+    VkFence fence = VK_NULL_HANDLE;
+    ManagedTransferColor source;
+    std::shared_ptr<GpuTarget> screen;
+
+    void release() noexcept {
+        if (!owner) return;
+        if (commands) owner->api.vkFreeCommandBuffers(owner->device, owner->commandPool, 1, &commands);
+        if (fence) owner->api.vkDestroyFence(owner->device, fence, nullptr);
+        owner->destroyBuffer(staging);
+        source = {};
+        screen.reset();
+        owner = nullptr;
+    }
+
+    std::uint32_t clientWait(std::uint64_t timeout) override {
+        if (!owner) return 0x911d; // WAIT_FAILED
+        const auto status = owner->api.vkGetFenceStatus(owner->device, fence);
+        if (status == VK_SUCCESS) return 0x911a; // ALREADY_SIGNALED
+        if (status != VK_NOT_READY) return 0x911d;
+        if (!timeout) return 0x911b; // TIMEOUT_EXPIRED
+        const auto waited = owner->api.vkWaitForFences(owner->device, 1, &fence, VK_TRUE, timeout);
+        if (waited == VK_SUCCESS) return 0x911c; // CONDITION_SATISFIED
+        return waited == VK_TIMEOUT ? 0x911b : 0x911d;
+    }
+};
+
+void collectManagedReadSubmissions() {
+    std::erase_if(pendingManagedReads, [](const auto& submission) {
+        return !submission->owner ||
+            (submission.use_count() == 1 && submission->clientWait(0) == 0x911a);
+    });
+}
+
+void releaseManagedReadSubmissions() {
+    for (const auto& submission : pendingManagedReads) submission->release();
+    pendingManagedReads.clear();
+}
+
+void submitManagedRead(const std::shared_ptr<ManagedReadSubmission>& submission) {
+    VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    check(api.vkCreateFence(device, &fenceInfo, nullptr, &submission->fence), "vkCreateFence(framebuffer read)");
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = submission->commands ? 1u : 0u;
+    submit.pCommandBuffers = submission->commands ? &submission->commands : nullptr;
+    // Track the submission even if JavaScript-visible handles are deleted before GPU completion.
+    pendingManagedReads.push_back(submission);
+    const auto status = api.vkQueueSubmit(queue, 1, &submit, submission->fence);
+    if (status != VK_SUCCESS) pendingManagedReads.pop_back();
+    check(status, "vkQueueSubmit(framebuffer read)");
+}
+
+std::shared_ptr<VulkanTextureCommands::Sync> submitManagedReadFence() {
+    if (recording) endFrame();
+    collectManagedReadSubmissions();
+    auto submission = std::make_shared<ManagedReadSubmission>(*this);
+    submitManagedRead(submission);
+    return submission;
+}
+
+struct ManagedFramebufferReadback final : VulkanTextureCommands::Readback {
+    std::shared_ptr<ManagedReadSubmission> submission;
+    ManagedReadFormat native;
+    std::size_t width = 0, height = 0;
+    std::size_t sourcePixelBytes = 0, destPixelBytes = 0;
+    bool direct = false, integerRGBA = false, halfToFloat = false, flipY = false;
+
+    std::vector<std::byte> takePixels() override {
+        const auto completion = submission->clientWait(UINT64_MAX);
+        if (completion != 0x911a && completion != 0x911c)
+            throw std::runtime_error("Vulkan framebuffer readback fence wait failed");
+        const auto sourceStride = width * sourcePixelBytes;
+        const auto destStride = width * destPixelBytes;
+        std::vector<std::byte> pixels(destStride * height);
+        auto& renderer = *submission->owner;
+        const auto& staging = submission->staging;
+        void* mapped = nullptr;
+        check(renderer.api.vkMapMemory(renderer.device, staging.memory, 0, staging.size, 0, &mapped),
+            "vkMapMemory(framebuffer readback)");
+        const auto* data = static_cast<const std::byte*>(mapped);
+        for (std::size_t row = 0; row < height; ++row) {
+            const auto* src = data + (flipY ? height - row - 1 : row) * sourceStride;
+            auto* dst = pixels.data() + row * destStride;
+            if (direct) {
+                std::memcpy(dst, src, sourceStride);
+                continue;
+            }
+            for (std::size_t col = 0; col < width; ++col) {
+                if (integerRGBA) {
+                    convertManagedIntegerRead(native, src, dst);
+                } else if (halfToFloat) {
+                    float components[]{0.f, 0.f, 0.f, 1.f};
+                    for (std::uint32_t i = 0; i < native.components; ++i) {
                         std::uint16_t bits;
-                        std::memcpy(&bits,src+sizeof(bits)*i,sizeof(bits));
-                        components[i]=float(fromHalfFloat(bits));
+                        std::memcpy(&bits, src + sizeof(bits) * i, sizeof(bits));
+                        components[i] = float(fromHalfFloat(bits));
                     }
-                    std::memcpy(dst,components,sizeof(components));
-                }else{
-                    std::memcpy(dst,src,sourcePixelBytes);
-                    if(native.components<4){
-                        auto* alpha=dst+3*native.componentBytes;
-                        if(native.type==0x1401)*alpha=std::byte{255};
-                        else if(native.type==0x140b){
-                            constexpr std::uint16_t one=0x3c00;
-                            std::memcpy(alpha,&one,sizeof(one));
-                        }else{
-                            constexpr float one=1.f;
-                            std::memcpy(alpha,&one,sizeof(one));
+                    std::memcpy(dst, components, sizeof(components));
+                } else {
+                    std::memcpy(dst, src, sourcePixelBytes);
+                    if (native.components < 4) {
+                        auto* alpha = dst + 3 * native.componentBytes;
+                        if (native.type == 0x1401) *alpha = std::byte{255};
+                        else if (native.type == 0x140b) {
+                            constexpr std::uint16_t one = 0x3c00;
+                            std::memcpy(alpha, &one, sizeof(one));
+                        } else {
+                            constexpr float one = 1.f;
+                            std::memcpy(alpha, &one, sizeof(one));
                         }
                     }
                 }
-                src+=sourcePixelBytes;
-                dst+=destPixelBytes;
+                src += sourcePixelBytes;
+                dst += destPixelBytes;
             }
         }
-    };
-    if(recording)endFrame();
-    if(color.screen){
-        const auto screen=managedTransferScreen();
-        if(screen->initialized){
-            const auto pitch=std::size_t(color.width)*sourcePixelBytes;
-            const auto start=std::size_t(color.height-top)*pitch+std::size_t(left)*sourcePixelBytes;
-            pack(reinterpret_cast<const std::byte*>(screen->pixels.data())+start,pitch);
-        }
-        return 0;
+        renderer.api.vkUnmapMemory(renderer.device, staging.memory);
+        submission->release();
+        return pixels;
     }
+};
 
-    Buffer staging=createBuffer(sourceStride*regionHeight,VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-    const auto destroyStaging=[this](Buffer* buffer){destroyBuffer(*buffer);};
-    const std::unique_ptr<Buffer,decltype(destroyStaging)> stagingGuard(&staging,destroyStaging);
-    const auto commands=textureCommandBuffer;
-    check(api.vkResetCommandBuffer(commands,0),"vkResetCommandBuffer(framebuffer readback)");
+std::uint32_t readManagedFramebuffer(VulkanTextureCommands::ReadPixels& read) {
+    constexpr std::uint32_t invalidOperation = 0x0502;
+    const auto color = managedReadColor(read.read, read.readBuffer);
+    if (!color.image || color.samples != VK_SAMPLE_COUNT_1_BIT) return invalidOperation;
+    const auto native = managedReadFormat(color.format);
+    if (!native.format) return invalidOperation;
+    const bool direct = read.format == native.format && read.type == native.type;
+    const auto colorType = managedColorType(color.format);
+    const bool integer = colorType != ManagedColorType::NonInteger;
+    const bool integerRGBA = integer && read.format == 0x8d99 &&
+        read.type == (colorType == ManagedColorType::Signed ? 0x1404u : 0x1405u);
+    const bool expand = !integer && read.format == 0x1908 &&
+        (read.type == native.type || (read.type == 0x1406 && native.type == 0x140b));
+    if (!direct && !integerRGBA && !expand) return invalidOperation;
+    if (!read.width || !read.height) return 0;
+    const auto left = std::clamp<std::int64_t>(read.x, 0, color.width);
+    const auto bottom = std::clamp<std::int64_t>(read.y, 0, color.height);
+    const auto right = std::clamp<std::int64_t>(std::int64_t(read.x) + read.width, 0, color.width);
+    const auto top = std::clamp<std::int64_t>(std::int64_t(read.y) + read.height, 0, color.height);
+    if (left >= right || bottom >= top) return 0;
+    read.region = {int(left - read.x), int(bottom - read.y), int(right - left), int(top - bottom)};
+
+    if (recording) endFrame();
+    collectManagedReadSubmissions();
+    auto transfer = std::make_shared<ManagedReadSubmission>(*this);
+    transfer->source = color;
+    if (color.screen) transfer->screen = managedTransferScreen();
+
+    auto readback = std::make_shared<ManagedFramebufferReadback>();
+    readback->submission = transfer;
+    readback->native = native;
+    readback->width = std::size_t(read.region.width);
+    readback->height = std::size_t(read.region.height);
+    readback->direct = direct;
+    readback->integerRGBA = integerRGBA;
+    readback->halfToFloat = native.type == 0x140b && read.type == 0x1406;
+    readback->flipY = color.screen;
+    readback->sourcePixelBytes = native.packed ? sizeof(std::uint32_t) : native.components * native.componentBytes;
+    readback->destPixelBytes = direct ? readback->sourcePixelBytes :
+        (integerRGBA || readback->halfToFloat) ? 16 : 4 * native.componentBytes;
+    transfer->staging = createBuffer(readback->width * readback->height * readback->sourcePixelBytes,
+        VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+
+    // Every in-flight read has its own command buffer, fence and host-visible storage.
+    VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    allocate.commandPool = commandPool;
+    allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    allocate.commandBufferCount = 1;
+    check(api.vkAllocateCommandBuffers(device, &allocate, &transfer->commands),
+        "vkAllocateCommandBuffers(framebuffer readback)");
+    const auto commands = transfer->commands;
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
-    begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    check(api.vkBeginCommandBuffer(commands,&begin),"vkBeginCommandBuffer(framebuffer readback)");
-    constexpr auto layout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    prepareManagedTransferColor(commands,color,layout,VK_ACCESS_TRANSFER_READ_BIT);
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    check(api.vkBeginCommandBuffer(commands, &begin), "vkBeginCommandBuffer(framebuffer readback)");
+    constexpr auto layout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    const bool initializeColor = transfer->screen && !(transfer->screen->initializedLayers & 1u) &&
+        !transfer->screen->screenColorInitialized;
+    if (initializeColor) {
+        constexpr auto clearLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        managedTransferColorBarrier(commands, color, VK_IMAGE_LAYOUT_UNDEFINED, clearLayout, 0,
+            VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, managedTransferStage);
+        VkClearColorValue zero{};
+        zero.float32[3] = managedAlpha ? 0.f : 1.f;
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        api.vkCmdClearColorImage(commands, color.image, clearLayout, &zero, 1, &range);
+        managedTransferColorBarrier(commands, color, clearLayout, layout, VK_ACCESS_TRANSFER_WRITE_BIT,
+            VK_ACCESS_TRANSFER_READ_BIT, managedTransferStage, managedTransferStage);
+    } else {
+        prepareManagedTransferColor(commands, color, layout, VK_ACCESS_TRANSFER_READ_BIT);
+    }
     VkBufferImageCopy copy{};
-    copy.imageSubresource=color.subresource();
-    copy.imageOffset={int(left),int(bottom),0};
-    copy.imageExtent={std::uint32_t(regionWidth),std::uint32_t(regionHeight),1};
-    api.vkCmdCopyImageToBuffer(commands,color.image,layout,staging.buffer,1,&copy);
-    restoreManagedTransferColor(commands,color,layout,VK_ACCESS_TRANSFER_READ_BIT);
+    copy.imageSubresource = color.subresource();
+    copy.imageOffset = {int(left), color.screen ? int(color.height - top) : int(bottom), 0};
+    copy.imageExtent = {std::uint32_t(read.region.width), std::uint32_t(read.region.height), 1};
+    api.vkCmdCopyImageToBuffer(commands, color.image, layout, transfer->staging.buffer, 1, &copy);
+    restoreManagedTransferColor(commands, color, layout, VK_ACCESS_TRANSFER_READ_BIT);
     VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-    host.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;host.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
-    api.vkCmdPipelineBarrier(commands,managedTransferStage,VK_PIPELINE_STAGE_HOST_BIT,0,1,&host,0,nullptr,0,nullptr);
-    check(api.vkEndCommandBuffer(commands),"vkEndCommandBuffer(framebuffer readback)");
-    check(api.vkResetFences(device,1,&textureFence),"vkResetFences(framebuffer readback)");
-    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&commands;
-    check(api.vkQueueSubmit(queue,1,&submit,textureFence),"vkQueueSubmit(framebuffer readback)");
-    check(api.vkWaitForFences(device,1,&textureFence,VK_TRUE,UINT64_MAX),"vkWaitForFences(framebuffer readback)");
-    if(color.renderbuffer)color.renderbuffer->initialized=true;
-    void* mapped=nullptr;
-    check(api.vkMapMemory(device,staging.memory,0,staging.size,0,&mapped),"vkMapMemory(framebuffer readback)");
-    pack(static_cast<const std::byte*>(mapped),sourceStride);
-    api.vkUnmapMemory(device,staging.memory);
+    host.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    api.vkCmdPipelineBarrier(commands, managedTransferStage, VK_PIPELINE_STAGE_HOST_BIT, 0, 1,
+        &host, 0, nullptr, 0, nullptr);
+    check(api.vkEndCommandBuffer(commands), "vkEndCommandBuffer(framebuffer readback)");
+    submitManagedRead(transfer);
+    if (initializeColor) transfer->screen->screenColorInitialized = true;
+    if (color.renderbuffer) color.renderbuffer->initialized = true;
+    if (read.asynchronous) read.pending = std::move(readback);
+    else read.pixels = readback->takePixels();
     return 0;
 }
 

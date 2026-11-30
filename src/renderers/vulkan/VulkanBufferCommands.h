@@ -7,9 +7,7 @@
 #include <span>
 #include <vector>
 
-// Internal attribute command adapter, not a complete WebGL context. It accepts
-// the ArrayBufferView bufferData(3 args) and bufferSubData(3/4/5 args) forms used
-// by WebGLAttributes, with ARRAY_BUFFER / ELEMENT_ARRAY_BUFFER bindings.
+// Buffer commands for WebGLAttributes and PIXEL_PACK_BUFFER readback.
 // The owner must call shutdown before destroying its Vulkan device. Escaped JS
 // handles become inert; no callback or buffer owns the renderer through JSValue.
 class VulkanBufferCommands {
@@ -30,6 +28,14 @@ class VulkanBufferCommands {
     JSValue object() const;
     // VAO attachment commands retain storage after public buffer deletion.
     JSValue bindingInterface() const;
+    JSValue boundPixelPackBuffer() const;
+    // Capture the current buffer before submitting a read. The queued write
+    // has native-only captures and runs on the context thread when read back.
+    struct PixelPackDestination {
+        std::size_t size = 0;
+        std::function<void(std::function<void(Storage&)>)> enqueue;
+    };
+    PixelPackDestination pixelPackDestination() const;
     std::uint64_t revision(const JSValue& buffer) const;
     std::vector<std::byte> read(const JSValue& buffer) const;
     bool hasStorage(const JSValue& buffer) const;

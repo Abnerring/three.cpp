@@ -1,3 +1,10 @@
+# 2026-12-01 传统 Vulkan 异步像素读回
+
+- Windows 构建和 16 项定向 CTest 通过，其中 10 项使用 GPU。新增像素测试覆盖 MRT 附件选择、Promise 返回原始数组、并发传输、源目标销毁、默认帧缓冲首次绘制、像素打包和越界字节保留。
+- 固定版本的渲染器场景及缓冲命令差分均通过。重新生成的 C++ 文件逐字节一致。审计维持 1,251 项和 0 项 AST 解析错误。GPU 测试未启用 Vulkan 验证层。
+- 完整核心测试通过 1,784 个用例和 219,361 条断言。日志位于 D:/Temp/surui/threecpp-async-readback-core.log。
+- 构建及回归日志位于 D:/Temp/surui/threecpp-async-readback-build-final.log 和 threecpp-async-readback-regression.log。
+
 # 2026-12-01 传统 Vulkan 纹理复制和整数同步读回
 
 - Windows 构建及 14 项定向 CTest 通过，其中 11 项使用 GPU。另单独通过渲染目标回归的 285 条断言和 82 次渲染。

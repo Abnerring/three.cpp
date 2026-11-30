@@ -3885,6 +3885,11 @@ if(TARGET threecpp_vulkan AND THREECPP_NATIVE_ESSL)
     target_link_libraries(VulkanManagedIntegerReadbackTests PRIVATE threecpp::vulkan)
     add_test(NAME threecpp.vulkan-managed-integer-readback COMMAND VulkanManagedIntegerReadbackTests)
     set_tests_properties(threecpp.vulkan-managed-integer-readback PROPERTIES LABELS "Vulkan;GPU" TIMEOUT 300)
+
+    add_executable(VulkanManagedAsyncReadbackTests unit/src/renderers/VulkanManagedAsyncReadback.tests.cpp)
+    target_link_libraries(VulkanManagedAsyncReadbackTests PRIVATE threecpp::vulkan)
+    add_test(NAME threecpp.vulkan-managed-async-readback COMMAND VulkanManagedAsyncReadbackTests)
+    set_tests_properties(threecpp.vulkan-managed-async-readback PROPERTIES LABELS "Vulkan;GPU" TIMEOUT 300)
 endif()
 
 add_executable(CubeDepthRenderTargetParityProbe unit/utils/parity/CubeDepthRenderTargetParityProbe.cpp)
