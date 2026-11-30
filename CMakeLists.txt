@@ -705,6 +705,11 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/shaders/MirrorShader.cpp
         examples/jsm/shaders/NormalMapShader.cpp
         examples/jsm/shaders/OutputShader.cpp
+        examples/jsm/postprocessing/EffectComposer.cpp
+        examples/jsm/postprocessing/MaskPass.cpp
+        examples/jsm/postprocessing/Pass.cpp
+        examples/jsm/postprocessing/RenderPass.cpp
+        examples/jsm/postprocessing/ShaderPass.cpp
         examples/jsm/shaders/PoissonDenoiseShader.cpp
         examples/jsm/shaders/RGBShiftShader.cpp
         examples/jsm/shaders/SAOShader.cpp

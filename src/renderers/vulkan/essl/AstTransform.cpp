@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <map>
 #include <stdexcept>
+#include <unordered_set>
 namespace threecppEssl {
 using namespace glslang;
 namespace {
@@ -29,6 +30,33 @@ struct Symbols : TIntermTraverser {
         return true;
     }
 };
+
+void removeUnusedStageInputs(TIntermediate& stage) {
+    const auto isUserInput = [](const TIntermSymbol& symbol) {
+        const auto& qualifier = symbol.getQualifier();
+        return qualifier.storage == EvqVaryingIn && qualifier.builtIn == EbvNone;
+    };
+    struct References : TIntermTraverser {
+        std::unordered_set<long long> ids;
+
+        bool visitAggregate(TVisit, TIntermAggregate* node) override {
+            return node->getOp() != EOpLinkerObjects;
+        }
+        void visitSymbol(TIntermSymbol* symbol) override { ids.insert(symbol->getId()); }
+    } references;
+    stage.getTreeRoot()->traverse(&references);
+    // WebGL permits inactive attributes and unused fragment inputs that are
+    // absent from the preceding stage. Vulkan validates declared inputs.
+    for (auto* node : stage.getTreeRoot()->getAsAggregate()->getSequence()) {
+        auto* aggregate = node->getAsAggregate();
+        if (!aggregate || aggregate->getOp() != EOpLinkerObjects) continue;
+        auto& declarations = aggregate->getSequence();
+        std::erase_if(declarations, [&](auto* declaration) {
+            const auto* symbol = declaration->getAsSymbolNode();
+            return symbol && isUserInput(*symbol) && !references.ids.contains(symbol->getId());
+        });
+    }
+}
 
 // Change expression nodes and linker declarations, not their source spelling.
 // Both stages receive the same std140 member schema, including shared matrices.
@@ -290,6 +318,7 @@ void mapAst(TProgram& program, VulkanEsslProgram& result, std::span<const Vulkan
         TDefaultGlslIoResolver resolver(*program.getIntermediate(EShLangVertex));
         TGlslIoMapper ioMapper;
         if (!program.mapIO(&resolver, &ioMapper)) throw std::runtime_error(std::string(program.getInfoLog()) + program.getInfoDebugLog());
+        for (const auto stage : stages) removeUnusedStageInputs(*program.getIntermediate(stage));
 
 }
 } // namespace threecppEssl

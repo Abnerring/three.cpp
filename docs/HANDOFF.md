@@ -1,3 +1,9 @@
+# 2026-12-01 传统 Vulkan 后处理基础
+
+移植 EffectComposer、Pass、FullScreenQuad、RenderPass、ShaderPass、MaskPass 和 ClearMaskPass，对应固定版的五个模块。窗口外渲染通过交换半浮点缓冲、恢复调用者目标、应用普通和反向模板遮罩来执行。Vulkan SPIR-V 不再声明未使用的用户顶点属性和片段输入。
+
+固定版差分 37 条记录通过。Windows Vulkan 三个像素场景通过验证层。审计剩余 317 个缺失扩展，其中 25 个属于传统后处理。接下来补齐 OutputPass 等后处理模块、窗口呈现和现代 Vulkan 执行链。
+
 # 2026-12-01 传统 Vulkan 直接绘制到 3D 纹理切片
 
 WebGL3DRenderTarget 的构造沿用固定版上游逻辑，并从 Three.Core 公开。setRenderTarget 的层和 mip 选择映射到 Vulkan 2D 附件视图。同一 mip 上的多切片共享布局转换，像素读回在 Z 偏移选择切片。

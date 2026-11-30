@@ -1,3 +1,9 @@
+# 2026-12-01 传统 Vulkan 后处理验证
+
+- EffectComposer 与固定版 three.js 的 37 条行为记录一致，覆盖 Pass 顺序、尺寸、缓冲交换、定时、目标恢复和资源释放。
+- Windows GPU 验证覆盖无遮挡、普通和反向模板遮罩，三个场景均通过 Khronos Vulkan 验证层检查。额外的 ESSL 测试确认仅声明的用户输入不会出现在 Vulkan 顶点与片段接口。
+- 7 项定向 CTest 通过。固定版审计共 1,251 项，AST 解析错误为 0。日志位于 D:/Temp/surui/threecpp-effect-composer-ctest-final.log、threecpp-effect-composer-validation.log 和 threecpp-effect-composer-essl.log。
+
 # 2026-12-01 传统 Vulkan 直接绘制 3D 纹理切片验证
 
 - Windows 构建及纹理复制、异步读回、渲染目标和 MRT 四项 GPU CTest 通过。WebGL3DRenderTarget 测试验证非零 mip 和切片、裁剪清除与绘制、绑定 FBO 读回、同一 mip 的两个独立 MRT 输出，以及相邻切片和基础 mip 保留。

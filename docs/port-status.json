@@ -201,9 +201,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 619,
+    "partial-unverified": 624,
     "vulkan-port-pending": 290,
-    "missing": 322,
+    "missing": 317,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -217,8 +217,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 322,
-        "partial-unverified": 154,
+        "missing": 317,
+        "partial-unverified": 159,
         "dependency-unverified": 20
       }
     }
@@ -543,7 +543,7 @@
       "path": "examples/jsm/postprocessing",
       "upstreamFiles": 30,
       "moduleCount": 30,
-      "modulesWithCppFiles": 0,
+      "modulesWithCppFiles": 5,
       "verifiedComplete": 0
     },
     {
@@ -30927,11 +30927,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "c864aa90391b905e598d615c2b12c5ddf9ff933921cd3b8fedca87c73843ada0",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/EffectComposer.h",
+      "implementation": "examples/jsm/postprocessing/EffectComposer.cpp",
       "expectedHeader": "examples/jsm/postprocessing/EffectComposer.h",
       "expectedImplementation": "examples/jsm/postprocessing/EffectComposer.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -31118,11 +31118,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "69320db4496d38bf39678641faed2380c3b7a5385f890e7ebf7f5931d7c962bb",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/MaskPass.h",
+      "implementation": "examples/jsm/postprocessing/MaskPass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/MaskPass.h",
       "expectedImplementation": "examples/jsm/postprocessing/MaskPass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -31199,11 +31199,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "eff21980a81726073dc6bc8fe7682919ca9e07b7ef3494923c3fb7d4ae41ab4b",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/Pass.h",
+      "implementation": "examples/jsm/postprocessing/Pass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/Pass.h",
       "expectedImplementation": "examples/jsm/postprocessing/Pass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -31226,11 +31226,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "45498dbe5b68153cb73dcbf75c09a54c126289188fee7d2dcda884bdefd20156",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/RenderPass.h",
+      "implementation": "examples/jsm/postprocessing/RenderPass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/RenderPass.h",
       "expectedImplementation": "examples/jsm/postprocessing/RenderPass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -31469,11 +31469,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "f20b9c20d93fdd4bd708b38732e8acfe3acd4441b3f510f5d47d11e6bfe3c689",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/ShaderPass.h",
+      "implementation": "examples/jsm/postprocessing/ShaderPass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/ShaderPass.h",
       "expectedImplementation": "examples/jsm/postprocessing/ShaderPass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "partial-static",
       "verification": {

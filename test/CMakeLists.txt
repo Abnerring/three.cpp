@@ -3881,6 +3881,13 @@ if(TARGET threecpp_vulkan AND THREECPP_NATIVE_ESSL)
     add_test(NAME threecpp.vulkan-managed-texture-copies COMMAND VulkanManagedTextureCopiesTests)
     set_tests_properties(threecpp.vulkan-managed-texture-copies PROPERTIES LABELS "Vulkan;GPU" TIMEOUT 300)
 
+    if(THREECPP_BUILD_ADDONS)
+        add_executable(VulkanEffectComposerTests unit/src/renderers/VulkanEffectComposer.tests.cpp)
+        target_link_libraries(VulkanEffectComposerTests PRIVATE threecpp::addons threecpp::vulkan)
+        add_test(NAME threecpp.vulkan-effect-composer COMMAND VulkanEffectComposerTests)
+        set_tests_properties(threecpp.vulkan-effect-composer PROPERTIES LABELS "Vulkan;GPU" TIMEOUT 300)
+    endif()
+
     add_executable(VulkanManagedIntegerReadbackTests unit/src/renderers/VulkanManagedIntegerReadback.tests.cpp)
     target_link_libraries(VulkanManagedIntegerReadbackTests PRIVATE threecpp::vulkan)
     add_test(NAME threecpp.vulkan-managed-integer-readback COMMAND VulkanManagedIntegerReadbackTests)
@@ -3890,6 +3897,14 @@ if(TARGET threecpp_vulkan AND THREECPP_NATIVE_ESSL)
     target_link_libraries(VulkanManagedAsyncReadbackTests PRIVATE threecpp::vulkan)
     add_test(NAME threecpp.vulkan-managed-async-readback COMMAND VulkanManagedAsyncReadbackTests)
     set_tests_properties(threecpp.vulkan-managed-async-readback PROPERTIES LABELS "Vulkan;GPU" TIMEOUT 300)
+endif()
+
+if(THREECPP_BUILD_ADDONS AND THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)
+    add_executable(EffectComposerParityProbe unit/utils/parity/EffectComposerParityProbe.cpp)
+    target_link_libraries(EffectComposerParityProbe PRIVATE threecpp::addons)
+    add_test(NAME threecpp.effect-composer-source-parity
+        COMMAND "${THREECPP_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/unit/utils/parity/compare-effect-composer.mjs"
+            "${THREEJS_SOURCE_DIR}" "$<TARGET_FILE:EffectComposerParityProbe>")
 endif()
 
 add_executable(CubeDepthRenderTargetParityProbe unit/utils/parity/CubeDepthRenderTargetParityProbe.cpp)

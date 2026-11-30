@@ -45,6 +45,19 @@ int main(int argc,char** argv) {
             for(const auto& mapping:r.attributeMappings)require((mapping.builtIn>=0)==(mapping.location==~0u),"Builtin consumed as a buffer attribute");
             for(const auto& mapping:r.varyingMappings)if(mapping.vertexDeclared&&mapping.fragmentDeclared)require(mapping.vertexLocation==mapping.fragmentLocation,"Linked varying mismatch");
         }
+        const auto fullscreen = VulkanShaderCompiler::compileESSL({
+            "#version 300 es\nprecision highp float; in vec3 position; in vec3 normal; out vec2 uv;"
+            "void main(){uv=position.xy;gl_Position=vec4(position,1.);}",
+            "#version 300 es\nprecision highp float; in vec2 uv; in vec3 unusedVarying; out vec4 color;"
+            "void main(){color=vec4(uv,0.,1.);}"});
+        if (!fullscreen.linked) throw std::runtime_error("Fullscreen shader compile: " + fullscreen.diagnostics);
+        const auto hasInput = [&](unsigned stage, const char* name) {
+            const auto& inputs = fullscreen.interfaces[stage].inputs;
+            return std::any_of(inputs.begin(), inputs.end(), [&](const auto& input) { return input.name == name; });
+        };
+        require(hasInput(0, "position") && !hasInput(0, "normal"), "Inactive vertex input reached Vulkan");
+        require(hasInput(1, "uv") && !hasInput(1, "unusedVarying"), "Inactive fragment input reached Vulkan");
+
         const VulkanEsslSourcePair structured{
             "#version 300 es\nprecision highp float;in vec3 position;uniform mat4 transform;struct Light{vec3 color;float strength;};uniform Light lights[2];uniform vec2 offsets[2];uniform sampler2D images[2];out vec2 uv;void main(){uv=offsets[1];gl_Position=transform*vec4(position+lights[1].color*lights[1].strength+texture(images[1],uv).xyz,1.);}",
             "#version 300 es\nprecision highp float;uniform sampler2D images[2];in vec2 uv;out vec4 color;void main(){color=texture(images[0],uv)+vec4(gl_FragCoord.y*.001);}"};
