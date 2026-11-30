@@ -1,3 +1,9 @@
+# 2026-12-01 Vulkan 节点材质绘制
+
+- Windows 通过 WebGPURenderer.render() 绘制两个 MeshBasicNodeMaterial 网格。像素验证覆盖 fragmentNode 颜色、背景、相机与物体矩阵、深度遮挡，以及 positionNode 的 uniform 改值后移动网格。
+- 原生绘制、TSL 计算、底层 Vulkan 计算、Win32 呈现、传统绘制及 MRT 六项定向 CTest 通过。节点绘制通过 Khronos Vulkan 同步验证。
+- 固定版审计仍为 1,251 项，扩展缺失 292 项。现代路径目前按对象提交绘制，节点纹理、输出转换、MRT 和完整材质仍待接入。
+
 # 2026-12-01 TSL 执行 Vulkan 存储缓冲计算
 
 - 测试从 WebGPURenderer.compute() 执行原生 TSL Fn，经过 WGSL 生成、Tint 编译、Vulkan 调度和异步读回。修改同一节点的 count（10→5）后，只更新前五项，复用 Vulkan 管线，onInit 仅调用一次。还覆盖部分读回到已有 ArrayBuffer。

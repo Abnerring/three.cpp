@@ -3,13 +3,26 @@
 #include "core/JSPromise.h"
 #include "core/JSWeakMap.h"
 #include "core/NativeArray.h"
+#include "core/RenderTarget.h"
+#include "math/Frustum.h"
+#include "math/Matrix4.h"
+#include "math/Vector4.h"
 #include "nodes/core/ContextNode.h"
 #include "nodes/core/NodeFrame.h"
+#include "nodes/lighting/LightsNode.h"
 #include "renderers/common/InspectorBase.h"
+#include "renderers/common/RenderLists.h"
 #include "renderers/common/RendererComputeProgram.h"
 #include "renderers/vulkan/VulkanCompute.h"
+#include "renderers/vulkan/VulkanNodeRender.h"
+#include "renderers/webgpu/nodes/WGSLNodeBuilder.h"
+#include "scenes/Scene.h"
 #include "utils.h"
+#ifdef THREECPP_HAS_NATIVE_TINT
+#include "renderers/vulkan/VulkanWgslCompiler.h"
+#endif
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -20,6 +33,50 @@ using Args = std::vector<JSValue>;
 
 JSValue argument(const Args& args, std::size_t i, JSValue fallback = {}) {
     return i >= args.size() || args[i].isUndefined() ? fallback : args[i];
+}
+
+JSValue call(const JSValue& object, const char* method, const Args& args = {}) {
+    return object.get(method).call(object, args);
+}
+
+template <typename Function>
+void forEach(const JSValue& array, Function&& function) {
+    const auto count = array.get("length").toNumber();
+    for (double i = 0; i < count; ++i) function(array.get(JSValue(i)));
+}
+
+void projectObject(const JSValue& object, const JSValue& camera, const JSValue& list, const JSValue& frustum,
+                   const JSValue& projection, const JSValue& position, bool sort, JSValue groupOrder) {
+    if (object.get("visible").strictEquals(false)) return;
+    if (call(object.get("layers"), "test", {camera.get("layers")}).toBoolean()) {
+        if (object.get("isGroup").toBoolean()) {
+            groupOrder = object.get("renderOrder");
+        } else if (object.get("isLOD").toBoolean()) {
+            if (object.get("autoUpdate").strictEquals(true)) call(object, "update", {camera});
+        } else if (object.get("isLight").toBoolean()) {
+            call(list, "pushLight", {object});
+        } else if (object.get("isMesh").toBoolean() &&
+                   (!object.get("frustumCulled").toBoolean() || call(object, "intersectsFrustum", {frustum}).toBoolean())) {
+            const auto geometry = object.get("geometry");
+            const auto material = object.get("material");
+            if (sort) {
+                if (geometry.get("boundingSphere").isNull()) call(geometry, "computeBoundingSphere");
+                call(position, "copy", {geometry.get("boundingSphere").get("center")});
+                call(position, "applyMatrix4", {object.get("matrixWorld")});
+                call(position, "applyMatrix4", {projection});
+            }
+            const auto push = [&](const JSValue& selected, const JSValue& group) {
+                if (selected.isObject() && selected.get("visible").toBoolean())
+                    call(list, "push", {object, geometry, selected, groupOrder, position.get("z"), group, nullptr});
+            };
+            if (material.type() == JSValue::Type::Array)
+                forEach(geometry.get("groups"), [&](const JSValue& group) { push(material.get(group.get("materialIndex")), group); });
+            else push(material, nullptr);
+        }
+    }
+    forEach(object.get("children"), [&](const JSValue& child) {
+        projectObject(child, camera, list, frustum, projection, position, sort, groupOrder);
+    });
 }
 
 template <typename Function>
@@ -69,6 +126,9 @@ struct Renderer::State {
     NodeFrame frame;
     JSWeakMap programs;
     JSValue initPromise;
+    std::vector<JSValue> renderLists;
+    std::size_t renderDepth = 0;
+    JSValue fallbackScene;
 
     State(VulkanRendererParameters parameters, VulkanRenderer* backend) : parameters(parameters), backend(backend) {}
 
@@ -138,6 +198,176 @@ struct Renderer::State {
         frame.camera = nullptr;
         frame.material = nullptr;
         frame.compute = computeNode;
+    }
+
+    void drawObject(const JSValue& renderer, const JSValue& scene, const JSValue& camera,
+                    const JSValue& item, const JSValue& lights) {
+#ifdef THREECPP_HAS_NATIVE_TINT
+        const auto object = item.get("object");
+        const auto geometry = item.get("geometry");
+        const auto material = item.get("material");
+        const auto group = item.get("group");
+        const Args callback{renderer, scene, camera, geometry, material, group};
+        call(object, "onBeforeRender", callback);
+        if (!material.get("isNodeMaterial").strictEquals(true))
+            throw std::logic_error("Vulkan node drawing requires a node material");
+
+        const auto range = geometry.get("drawRange");
+        const auto index = geometry.get("index");
+        const auto position = geometry.get("attributes").get("position");
+        const auto count = (index.isNull() ? position : index).get("count").toNumber();
+        double start = range.get("start").toNumber();
+        double end = start + range.get("count").toNumber();
+        if (!group.isNull()) {
+            const double groupStart = group.get("start").toNumber();
+            start = std::max(start, groupStart);
+            end = std::min(end, groupStart + group.get("count").toNumber());
+        }
+        start = std::max(0.0, start);
+        end = std::min(end, count);
+
+        if (end > start) {
+            const auto program = buildWGSLGraphicsProgram(object, renderer, scene, camera, lights, material);
+            const auto vertex = VulkanWgslCompiler::compile(program.vertexSource, "main", "TSL vertex");
+            if (!vertex.compiled) throw std::runtime_error(vertex.diagnostics);
+            const auto fragment = VulkanWgslCompiler::compile(program.fragmentSource, "main", "TSL fragment");
+            if (!fragment.compiled) throw std::runtime_error(fragment.diagnostics);
+
+            const auto update = [&](const JSValue& nodes, void (NodeFrame::*method)(JSValue)) {
+                forEach(nodes, [&](const JSValue& node) {
+                    frame.renderer = renderer;
+                    frame.scene = scene;
+                    frame.camera = camera;
+                    frame.objectReference = object;
+                    frame.material = material;
+                    frame.compute = nullptr;
+                    (frame.*method)(node);
+                });
+            };
+            update(program.updateBeforeNodes, &NodeFrame::updateBeforeNode);
+            update(program.updateNodes, &NodeFrame::updateNode);
+
+            std::vector<VulkanNodeRender::Attribute> attributes;
+            for (const auto& attribute : program.attributes)
+                attributes.push_back({attribute.location, attribute.name, attribute.attribute});
+            std::vector<std::vector<std::byte>> bytes;
+            std::vector<VulkanNodeRender::UniformBinding> uniforms;
+            bytes.reserve(program.uniformBindings.size());
+            for (const auto& uniform : program.uniformBindings)
+                uniforms.push_back({uniform.group, uniform.binding, bytes.emplace_back(uniform.bytes())});
+
+            VulkanNodeRender::Draw command;
+            command.vertex = vertex.spirv;
+            command.fragment = fragment.spirv;
+            command.geometry = geometry;
+            command.material = material;
+            command.attributes = attributes;
+            command.uniforms = uniforms;
+            command.start = static_cast<std::uint32_t>(byteIndex(start));
+            command.count = static_cast<std::uint32_t>(byteIndex(end - start));
+            command.frontFaceCW = call(object.get("matrixWorld"), "determinant").toNumber() < 0;
+            VulkanNodeRender::draw(*backend, command);
+            const auto stats = renderer.get("info").get("render");
+            increment(stats, "drawCalls");
+            auto counters = stats;
+            counters.set("triangles", stats.get("triangles").toNumber() + command.count / 3);
+            update(program.updateAfterNodes, &NodeFrame::updateAfterNode);
+        }
+        call(object, "onAfterRender", callback);
+#else
+        (void)renderer;
+        (void)scene;
+        (void)camera;
+        (void)item;
+        (void)lights;
+        throw std::logic_error("TSL drawing requires the native Tint compiler");
+#endif
+    }
+
+    JSValue render(const JSValue& renderer, const JSValue& scene, JSValue camera) {
+        if (renderer.get("_initialized").strictEquals(false))
+            throw std::logic_error("THREE.Renderer: .render() called before the backend is initialized. Use \"await renderer.init();\" before rendering.");
+        if (renderer.get("_isDeviceLost").strictEquals(true)) return {};
+        if (camera.get("isArrayCamera").toBoolean())
+            throw std::logic_error("Vulkan node drawing does not yet support ArrayCamera");
+
+        struct Restore {
+            State& state;
+            JSValue renderId, renderer, material, camera, object, scene, compute;
+            ~Restore() {
+                --state.renderDepth;
+                state.frame.renderId = renderId;
+                state.frame.renderer = renderer;
+                state.frame.material = material;
+                state.frame.camera = camera;
+                state.frame.objectReference = object;
+                state.frame.scene = scene;
+                state.frame.compute = compute;
+            }
+        } restore{*this, frame.renderId, frame.renderer, frame.material, frame.camera, frame.objectReference,
+                  frame.scene, frame.compute};
+        const auto depth = renderDepth++;
+        if (depth == renderLists.size()) renderLists.push_back(nativeRenderListsConstructor().construct());
+        const auto lists = renderLists[depth];
+        auto info = renderer.get("info");
+        const auto stats = info.get("render");
+        increment(info, "calls");
+        increment(stats, "calls");
+        increment(stats, "frameCalls");
+        frame.renderId = info.get("calls");
+
+        const auto timestamp = "r:" + stats.get("frameCalls").toString() + ":f" + info.get("frame").toString();
+        const auto inspector = renderer.get("inspector");
+        const auto target = call(renderer, "getRenderTarget");
+        call(inspector, "beginRender", {timestamp, scene, camera, target});
+        if (scene.get("matrixWorldAutoUpdate").strictEquals(true)) call(scene, "updateMatrixWorld");
+        const auto coordinates = renderer.get("coordinateSystem");
+        if (!camera.get("coordinateSystem").strictEquals(coordinates)) {
+            camera.set("coordinateSystem", coordinates);
+            call(camera, "updateProjectionMatrix");
+        }
+        if (camera.get("parent").isNull() && camera.get("matrixWorldAutoUpdate").strictEquals(true))
+            call(camera, "updateMatrixWorld");
+
+        if (fallbackScene.isUndefined()) fallbackScene = nativeSceneConstructor().construct();
+        const auto sceneRef = scene.get("isScene").strictEquals(true) ? scene : fallbackScene;
+        call(sceneRef, "onBeforeRender", {renderer, scene, camera, target});
+        const auto projection = nativeMatrix4Constructor().construct();
+        call(projection, "multiplyMatrices", {camera.get("projectionMatrix"), camera.get("matrixWorldInverse")});
+        const auto frustum = nativeFrustumConstructor().construct();
+        call(frustum, "setFromProjectionMatrix", {projection, coordinates, camera.get("reversedDepth")});
+        call(lists, "update", {JSValue(frame.frameId)});
+        const auto list = call(lists, "get", {scene, camera, renderer.get("lighting")});
+        call(list, "begin");
+        const auto sort = renderer.get("sortObjects").strictEquals(true);
+        projectObject(scene, camera, list, frustum, projection, nativeVector4Constructor().construct(), sort, 0);
+        call(list, "finish");
+        if (sort) call(list, "sort", {renderer.get("_opaqueSort"), renderer.get("_transparentSort")});
+
+        const auto background = sceneRef.get("background");
+        const bool backgroundColor = background.isObject() && background.get("isColor").strictEquals(true);
+        if (renderer.get("autoClear").strictEquals(true) || backgroundColor) {
+            const auto previous = backend->getClearColor();
+            const auto previousAlpha = backend->getClearAlpha();
+            if (backgroundColor) backend->setClearColor(Color(background.get("r").toNumber(), background.get("g").toNumber(),
+                                                             background.get("b").toNumber()), 1);
+            try {
+                backend->clear(renderer.get("autoClearColor").toBoolean(), renderer.get("autoClearDepth").toBoolean());
+            } catch (...) {
+                if (backgroundColor) backend->setClearColor(previous, previousAlpha);
+                throw;
+            }
+            if (backgroundColor) backend->setClearColor(previous, previousAlpha);
+        }
+        const auto lights = list.get("lightsNode");
+        for (const auto* bucket : {"opaque", "transparent"}) {
+            if (!renderer.get(bucket).strictEquals(true)) continue;
+            forEach(list.get(bucket), [&](const JSValue& item) { drawObject(renderer, sceneRef, camera, item, lights); });
+        }
+        frame.renderId = restore.renderId;
+        call(sceneRef, "onAfterRender", {renderer, scene, camera, target});
+        call(inspector, "finishRender", {timestamp});
+        return {};
     }
 
     JSValue programFor(const JSValue& node, const JSValue& renderer) {
@@ -274,6 +504,24 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     object_.set("_isDeviceLost", false);
     object_.set("_nodes", nullptr);
     object_.set("coordinateSystem", WebGPUCoordinateSystem);
+    for (const auto* name : {"depth", "autoClear", "autoClearColor", "autoClearDepth", "sortObjects", "opaque", "transparent"})
+        object_.set(name, true);
+    object_.set("outputColorSpace", SRGBColorSpace);
+    object_.set("toneMapping", NoToneMapping);
+    object_.set("toneMappingExposure", 1);
+    object_.set("currentSamples", 0);
+    auto library = JSValue::object();
+    library.set("fromMaterial", JSValue::function(+[](const JSValue&, const Args& args, const Args&) -> JSValue {
+        const auto material = argument(args, 0);
+        return material.isObject() && material.get("isNodeMaterial").toBoolean() ? material : JSValue(nullptr);
+    }, {}, "fromMaterial", 1));
+    object_.set("library", library);
+    auto lighting = JSValue::object();
+    lighting.set("enabled", true);
+    lighting.set("getNode", JSValue::function(+[](const JSValue&, const Args&, const Args&) -> JSValue {
+        return nativeLightsNodeConstructor().construct();
+    }));
+    object_.set("lighting", lighting);
     if (webgpu) object_.set("isWebGPURenderer", true);
     object_.set("contextNode", nativeContextNodeBinding("context").call());
     auto debug = JSValue::object();
@@ -292,7 +540,7 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     object_.set("inspector", inspector);
     const auto weak = std::make_shared<State::Token>(state_);
     const auto token = JSValue::hostObject(weak, weak.get(), State::tokenType);
-    for (const auto* name : {"init", "compute", "computeAsync", "getArrayBufferAsync"}) {
+    for (const auto* name : {"init", "render", "compute", "computeAsync", "getArrayBufferAsync", "getRenderTarget", "getMRT"}) {
         object_.set(name, JSValue::function(+[](const JSValue& renderer, const Args& args, const Args& c) -> JSValue {
             const auto method = c[1];
             if (method.strictEquals("init")) return State::init(renderer, c[0]);
@@ -301,14 +549,41 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
             const auto state = State::lock(c[0]);
             if (method.strictEquals("compute"))
                 return state->compute(renderer, argument(args, 0), argument(args, 1, nullptr));
+            if (method.strictEquals("render"))
+                return state->render(renderer, argument(args, 0), argument(args, 1));
+            if (method.strictEquals("getMRT")) return nullptr;
+            if (method.strictEquals("getRenderTarget")) {
+                const auto target = state->backend ? state->backend->getRenderTarget() : nullptr;
+                if (!target) return nullptr;
+                auto result = JSValue::object();
+                result.set("depthBuffer", target->depthBuffer);
+                result.set("samples", target->samples);
+                result.set("textures", JSValue::array());
+                return result;
+            }
             return state->readback(args);
-        }, {token, name}, name, std::string_view(name) == "init" ? 0 : 1));
+        }, {token, name}, name, std::string_view(name) == "render" ? 2 : name[0] == 'c' ||
+            std::string_view(name) == "getArrayBufferAsync" ? 1 : 0));
+    }
+    for (const auto* name : {"currentColorSpace", "currentToneMapping", "isOutputTarget"}) {
+        JSPropertyDescriptor descriptor;
+        descriptor.getter = JSValue::function(+[](const JSValue& renderer, const Args&, const Args& c) -> JSValue {
+            const bool output = call(renderer, "getRenderTarget").isNull();
+            if (c[0].strictEquals("isOutputTarget")) return output;
+            if (c[0].strictEquals("currentToneMapping"))
+                return output ? renderer.get("toneMapping") : JSValue(NoToneMapping);
+            return output ? renderer.get("outputColorSpace") : JSValue(LinearSRGBColorSpace);
+        }, {name});
+        descriptor.configurable = true;
+        object_.defineProperty(name, descriptor);
     }
 }
 
 Renderer::~Renderer() = default;
 
 JSValue Renderer::init() { return object_.get("init").call(object_); }
+
+JSValue Renderer::render(JSValue scene, JSValue camera) { return call(object_, "render", {scene, camera}); }
 
 JSValue Renderer::compute(JSValue nodes, JSValue size) {
     return object_.get("compute").call(object_, {nodes, size});

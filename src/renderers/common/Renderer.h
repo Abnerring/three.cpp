@@ -11,6 +11,7 @@ class Renderer {
     Renderer& operator=(const Renderer&) = delete;
 
     JSValue init();
+    JSValue render(JSValue scene, JSValue camera);
     JSValue compute(JSValue computeNodes, JSValue dispatchSize = nullptr);
     JSValue computeAsync(JSValue computeNodes, JSValue dispatchSize = nullptr);
     JSValue getArrayBufferAsync(JSValue attribute, JSValue target = nullptr,

@@ -42,3 +42,25 @@ struct WGSLComputeProgram {
 };
 
 WGSLComputeProgram buildWGSLComputeProgram(const JSValue& computeNode, const JSValue& renderer);
+
+struct WGSLVertexAttribute {
+    std::uint32_t location;
+    std::string name;
+    std::string type;
+    JSValue attribute;
+};
+
+struct WGSLGraphicsProgram {
+    std::string vertexSource;
+    std::string fragmentSource;
+    std::vector<WGSLVertexAttribute> attributes;
+    std::vector<WGSLComputeUniformBinding> uniformBindings;
+    JSValue updateNodes;
+    JSValue updateBeforeNodes;
+    JSValue updateAfterNodes;
+};
+
+WGSLGraphicsProgram buildWGSLGraphicsProgram(const JSValue& object, const JSValue& renderer,
+                                             const JSValue& scene, const JSValue& camera,
+                                             const JSValue& lightsNode = nullptr,
+                                             const JSValue& material = {});

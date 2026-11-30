@@ -131,6 +131,7 @@ class VulkanRenderer {
 
   private:
     friend struct VulkanCompute;
+    friend struct VulkanNodeRender;
     struct Impl;
     std::unique_ptr<Impl> impl;
 };

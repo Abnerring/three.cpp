@@ -17,11 +17,12 @@ struct ManagedProgramDrawSnapshot {
     std::shared_ptr<VulkanProgramCommands::LinkedProgram> program;
     PipelineState state;
     int side = FrontSide;
-    bool frontFaceCW = false, reversed = false;
+    bool frontFaceCW = false, reversed = false, nodeCoordinates = false;
     bool invalidSampling = false;
     std::uint32_t firstInstance = 0;
     std::map<VulkanProgramUniforms::Key, std::vector<std::byte>> blocks;
     std::map<VulkanProgramUniforms::Key, std::vector<TextureRef>> samplers;
+    std::map<VulkanProgramUniforms::Key, BufferRef> storage;
 };
 struct ManagedProgramPrepared {
     std::shared_ptr<VulkanProgramCommands::LinkedProgram> program;
@@ -33,6 +34,12 @@ struct ManagedProgramPrepared {
 };
 std::vector<std::shared_ptr<ManagedProgramGpu>> managedProgramGpus;
 std::vector<std::shared_ptr<ManagedProgramPrepared>> managedProgramPrepared;
+struct NodeGraphicsPipeline {
+    std::vector<std::uint32_t> vertex, fragment;
+    std::string vertexEntry, fragmentEntry;
+    std::shared_ptr<ManagedProgramGpu> gpu;
+};
+std::vector<NodeGraphicsPipeline> nodeGraphicsPipelines;
 struct ManagedStencilClearGpu {
     std::unique_ptr<VulkanShaderModules> modules;
     std::unique_ptr<VulkanPipelineLayout> layout;
@@ -60,6 +67,7 @@ void resetManagedProgramDraw() {
     // Impl must wait for the device, then call this before destroying the device.
     managedProgramPrepared.clear();
     managedProgramGpus.clear();
+    nodeGraphicsPipelines.clear();
     if (managedStencilClearGpu) {
         for (const auto& [renderPass, pipeline] : managedStencilClearGpu->pipelines)
             api.vkDestroyPipeline(device, pipeline, nullptr);
@@ -263,19 +271,12 @@ ManagedProgramDrawSnapshot captureManagedProgramDraw(const PipelineState& state,
     return result;
 }
 
-std::shared_ptr<ManagedProgramGpu> managedProgramGpu(
-        const std::shared_ptr<VulkanProgramCommands::LinkedProgram>& program) {
-    std::erase_if(managedProgramGpus, [](const auto& gpu) { return gpu->owner.expired(); });
-    for (const auto& gpu : managedProgramGpus)
-        if (gpu->generation == program->generation && gpu->owner.lock() == program) return gpu;
+std::shared_ptr<ManagedProgramGpu> createManagedGraphicsGpu(std::span<const VulkanShaderModules::Stage> stages) {
     auto gpu = std::shared_ptr<ManagedProgramGpu>(new ManagedProgramGpu{}, [this](auto* value) {
         for (const auto& [key, pipeline] : value->pipelines)
             api.vkDestroyPipeline(device, pipeline, nullptr);
         delete value;
     });
-    gpu->owner = program; gpu->generation = program->generation;
-    const VulkanShaderModules::Stage stages[] = {
-        {program->result.modules[0].words, "main"}, {program->result.modules[1].words, "main"}};
     gpu->modules = std::make_unique<VulkanShaderModules>(device,
         VulkanShaderModules::Dispatch{api.vkCreateShaderModule, api.vkDestroyShaderModule}, stages);
     VkPhysicalDeviceProperties properties{}; api.vkGetPhysicalDeviceProperties(physicalDevice, &properties);
@@ -284,7 +285,20 @@ std::shared_ptr<ManagedProgramGpu> managedProgramGpu(
             api.vkCreatePipelineLayout, api.vkDestroyPipelineLayout},
         gpu->modules->interfaces(), properties.limits, VulkanPipelineLayout::DescriptorCounts{}, 1);
     if (!gpu->layout->description().pushConstants.empty())
-        throw std::logic_error("Original managed GLSL unexpectedly requires push constants");
+        throw std::logic_error("Managed Vulkan graphics programs cannot use push constants");
+    return gpu;
+}
+
+std::shared_ptr<ManagedProgramGpu> managedProgramGpu(
+        const std::shared_ptr<VulkanProgramCommands::LinkedProgram>& program) {
+    std::erase_if(managedProgramGpus, [](const auto& gpu) { return gpu->owner.expired(); });
+    for (const auto& gpu : managedProgramGpus)
+        if (gpu->generation == program->generation && gpu->owner.lock() == program) return gpu;
+    const VulkanShaderModules::Stage stages[] = {
+        {program->result.modules[0].words, "main"}, {program->result.modules[1].words, "main"}};
+    auto gpu = createManagedGraphicsGpu(stages);
+    gpu->owner = program;
+    gpu->generation = program->generation;
     managedProgramGpus.push_back(gpu);
     return gpu;
 }
@@ -394,8 +408,11 @@ VkPipeline managedProgramPipeline(const ManagedProgramDrawSnapshot& draw, Manage
     } else {
         if (draw.side < 0 || draw.side > 2 || state.blending < 0 || state.blending > 4)
             throw std::invalid_argument("Unsupported managed material state");
-        raster.cullMode = draw.side == DoubleSide ? VK_CULL_MODE_NONE : draw.side == BackSide ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_BACK_BIT;
-        raster.frontFace = draw.frontFaceCW ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+        const bool backSide = draw.side == BackSide;
+        raster.cullMode = draw.side == DoubleSide ? VK_CULL_MODE_NONE :
+            backSide && !draw.nodeCoordinates ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_BACK_BIT;
+        const bool clockwise = draw.frontFaceCW != (backSide && draw.nodeCoordinates);
+        raster.frontFace = clockwise ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
         depth.depthCompareOp = depthCompare(state.depthFunc, draw.reversed);
         blend.colorWriteMask = state.colorWrite ? 15 : 0;
         blend.blendEnable = state.blending != NoBlending && !(state.blending == NormalBlending && !state.transparent);
@@ -439,7 +456,7 @@ VkPipeline managedProgramPipeline(const ManagedProgramDrawSnapshot& draw, Manage
     color.pAttachments = blends.data();
     std::string key;
     const auto add = [&](auto value) { key.append(reinterpret_cast<const char*>(&value), sizeof(value)); };
-    if(active->managedAttachment)
+    if(active->managedAttachment && !draw.nodeCoordinates)
         raster.frontFace = raster.frontFace == VK_FRONT_FACE_CLOCKWISE ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
     add(mode); add(active->colorFormat); add(activeRenderPass()); add(raster.cullMode); add(raster.frontFace); add(raster.depthBiasEnable);
     add(raster.depthBiasConstantFactor); add(raster.depthBiasSlopeFactor); add(depth.depthTestEnable);
@@ -529,13 +546,24 @@ void managedProgramDescriptors(const ManagedProgramDrawSnapshot& snapshot, Manag
                 const VkDescriptorBufferInfo info{buffer->buffer, 0, found->second.size()};
                 write.pBufferInfo = &info; api.vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
                 draw.buffers.push_back(std::move(buffer));
-            } else if (binding.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+            } else if (binding.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && binding.descriptorCount == 1) {
+                const auto found = snapshot.storage.find(key);
+                if (found == snapshot.storage.end()) throw std::logic_error("Missing storage buffer binding");
+                const auto& buffer = found->second;
+                const VkDescriptorBufferInfo info{buffer->buffer, 0, buffer->size};
+                write.pBufferInfo = &info; api.vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+                draw.buffers.push_back(buffer);
+            } else if (binding.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+                       binding.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+                       binding.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER) {
                 const auto found = snapshot.samplers.find(key);
                 if (found == snapshot.samplers.end() || found->second.size() != binding.descriptorCount)
-                    throw std::logic_error("Missing original sampler-unit snapshot");
+                    throw std::logic_error("Missing sampled texture or sampler binding");
                 std::vector<VkDescriptorImageInfo> images;
                 for (const auto& texture : found->second) {
-                    images.push_back({texture->sampler, texture->image.view, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+                    const auto sampler = binding.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ? VK_NULL_HANDLE : texture->sampler;
+                    const auto image = binding.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ? VK_NULL_HANDLE : texture->image.view;
+                    images.push_back({sampler, image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
                     draw.textures.push_back(texture);
                 }
                 write.pImageInfo = images.data(); api.vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);

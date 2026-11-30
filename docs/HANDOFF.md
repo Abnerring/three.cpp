@@ -1,3 +1,9 @@
+# 2026-12-01 Vulkan 节点材质绘制
+
+WebGPURenderer.render() 复用原生 RenderLists 完成裁剪和排序，并用 NodeFrame 更新节点。MeshBasicNodeMaterial 生成顶点与片段 WGSL，经 Tint 编译后使用现有 Vulkan 设备绘制。
+
+Windows 像素读回验证了两个网格的片段颜色、深度遮挡和 positionNode 的 uniform 更新。Khronos 同步验证通过。后续需要继续实现节点纹理、MRT、现代光照、绘制缓存和 ReadbackBuffer 映射生命周期。
+
 # 2026-12-01 TSL 执行 Vulkan 存储缓冲计算
 
 WebGPURenderer 复用 Vulkan 设备和队列。Renderer 按节点身份和 version 缓存构建结果，按 NodeFrame 更新 uniform。WGSLNodeBuilder 通过原生节点遍历生成 WGSL。固定版 Tint 生成 SPIR-V 1.3，并由 SPIRV-Tools 按 Vulkan 1.1 验证。依赖归档和许可证记录在 upstream.json。离线归档路径可通过 THREECPP_TINT_ARCHIVE_DIR 配置。

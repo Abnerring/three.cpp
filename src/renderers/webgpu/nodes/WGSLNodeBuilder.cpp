@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <initializer_list>
 #include <limits>
 #include <stdexcept>
 #include <string_view>
@@ -120,11 +121,19 @@ std::string structBinding(const std::string& name, const std::string& members, c
         " var<" + access + "> " + name + " : " + type + ";\n";
 }
 
-std::string getBindings(const JSValue& builder, WGSLComputeProgram& program) {
-    const auto uniforms = builder.get("uniforms").get("compute");
+std::string getBindings(const JSValue& builder, std::initializer_list<const char*> stages,
+                        std::vector<WGSLComputeUniformBinding>& uniformBindings,
+                        std::vector<WGSLComputeStorageBinding>* storageBindings = nullptr) {
+    std::vector<JSValue> uniforms;
+    for (const auto* stage : stages) {
+        const auto stageUniforms = builder.get("uniforms").get(stage);
+        for (std::uint32_t i = 0; i < stageUniforms.length(); ++i)
+            uniforms.push_back(stageUniforms.get(JSValue(i)));
+    }
+
     std::vector<Group> groups;
-    for (std::uint32_t i = 0; i < uniforms.length(); ++i) {
-        const auto node = uniforms.get(JSValue(i)).get("groupNode");
+    for (const auto& uniform : uniforms) {
+        const auto node = uniform.get("groupNode");
         const auto name = node.get("name").toString();
         if (std::none_of(groups.begin(), groups.end(), [&](const Group& group) { return group.name == name; }))
             groups.push_back({name, node.get("order").toNumber()});
@@ -132,14 +141,16 @@ std::string getBindings(const JSValue& builder, WGSLComputeProgram& program) {
     std::stable_sort(groups.begin(), groups.end(), [](const Group& a, const Group& b) { return a.order < b.order; });
 
     std::string declarations;
-    for (std::uint32_t i = 0; i < uniforms.length(); ++i) {
-        const auto uniform = uniforms.get(JSValue(i));
+    std::vector<std::vector<std::string>> fieldNames;
+    for (const auto& uniform : uniforms) {
         const auto node = uniform.get("node");
         const auto inputType = uniform.get("type").toString();
         const auto name = uniform.get("name").toString();
         auto& group = findGroup(groups, uniform);
         const auto groupIndex = static_cast<std::uint32_t>(&group - groups.data());
         if (isStorage(inputType)) {
+            if (!storageBindings)
+                throw std::invalid_argument("WGSLNodeBuilder: storage bindings are not supported for graphics yet");
             const auto binding = group.nextBinding++;
             const auto attribute = node.get("value");
             const auto readOnly = node.get("access").strictEquals("readOnly");
@@ -151,16 +162,20 @@ std::string getBindings(const JSValue& builder, WGSLComputeProgram& program) {
                 if (node.get("isAtomic").strictEquals(true)) type = "atomic<" + type + ">";
                 declarations += structBinding(name, "\tvalue : array< " + type + " >", access, groupIndex, binding);
             }
-            program.storageBindings.push_back({groupIndex, binding, attribute, readOnly});
+            storageBindings->push_back({groupIndex, binding, attribute, readOnly});
         } else {
             const auto layout = uniformLayout(inputType);
             if (group.uniformMembers.empty()) {
-                group.uniformIndex = program.uniformBindings.size();
-                program.uniformBindings.push_back({groupIndex, group.nextBinding++, 0, {}});
+                group.uniformIndex = uniformBindings.size();
+                uniformBindings.push_back({groupIndex, group.nextBinding++, 0, {}});
+                fieldNames.emplace_back();
             } else {
+                const auto& names = fieldNames[group.uniformIndex];
+                if (std::find(names.begin(), names.end(), name) != names.end()) continue;
                 group.uniformMembers += ",\n";
             }
-            auto& binding = program.uniformBindings[group.uniformIndex];
+            fieldNames[group.uniformIndex].push_back(name);
+            auto& binding = uniformBindings[group.uniformIndex];
             const auto offset = alignTo(binding.byteSize, layout.alignment());
             binding.fields.push_back({node, inputType, offset});
             binding.byteSize = offset + layout.size();
@@ -171,15 +186,15 @@ std::string getBindings(const JSValue& builder, WGSLComputeProgram& program) {
 
     for (const auto& group : groups) {
         if (group.uniformMembers.empty()) continue;
-        auto& binding = program.uniformBindings[group.uniformIndex];
+        auto& binding = uniformBindings[group.uniformIndex];
         binding.byteSize = alignTo(binding.byteSize, group.uniformAlignment);
         declarations += structBinding(group.name, group.uniformMembers, "uniform", binding.group, binding.binding);
     }
     return declarations;
 }
 
-std::string getStructs(const JSValue& builder) {
-    const auto structs = builder.get("structs").get("compute");
+std::string getStructs(const JSValue& builder, const char* stage) {
+    const auto structs = builder.get("structs").get(stage);
     std::string code;
     for (std::uint32_t i = 0; i < structs.length(); ++i) {
         const auto entry = structs.get(JSValue(i));
@@ -210,12 +225,27 @@ std::string getVars(const JSValue& builder, const Args& args) {
     return code;
 }
 
+JSValue getBuiltin(const JSValue& builder, const char* stage, const char* name,
+                   const char* property, const char* type) {
+    auto builtins = builder.get("_builtins").get(stage);
+    builtins.set(property, std::string("@builtin(") + name + ") " + property + " : " + type);
+    return property;
+}
+
 JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures) {
     auto builder = receiver;
     const auto& method = captures[0].string();
     const auto a = arg(args, 0);
     if (method == "getType") return typeName(a.toString());
-    if (method == "getInstanceIndex") return "instanceIndex";
+    if (method == "getInstanceIndex") {
+        if (builder.get("shaderStage").strictEquals("vertex"))
+            return getBuiltin(builder, "vertex", "instance_index", "instanceIndex", "u32");
+        return "instanceIndex";
+    }
+    if (method == "getVertexIndex") return getBuiltin(builder, "vertex", "vertex_index", "vertexIndex", "u32");
+    if (method == "getFragCoord") return getBuiltin(builder, "fragment", "position", "fragCoord", "vec4<f32>");
+    if (method == "getFrontFacing") return getBuiltin(builder, "fragment", "front_facing", "frontFacing", "bool");
+    if (method == "getOutputStructName") return "output";
     if (method == "getInvocationLocalIndex") {
         builder.set("_invocationLocalIndex", true);
         return "invocationLocalIndex";
@@ -237,6 +267,9 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
     }
     if (method == "getPropertyName") {
         const auto name = a.get("name");
+        if (a.get("isNodeVarying").strictEquals(true) && a.get("needsInterpolation").strictEquals(true) &&
+            arg(args, 1, builder.get("shaderStage")).strictEquals("vertex"))
+            return "varyings." + name.toString();
         if (!a.get("isNodeUniform").toBoolean()) return name;
         const auto type = a.get("type").toString();
         if (isStorage(type) || type == "buffer") return isCustomStruct(a) ? name : JSValue(name.toString() + ".value");
@@ -297,24 +330,103 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
     throw std::logic_error("WGSLNodeBuilder: unknown method " + method);
 }
 
-JSValue createBuilder(const JSValue& computeNode, const JSValue& renderer) {
+JSValue createBuilder(const JSValue& object, const JSValue& renderer) {
     const auto base = nativeNodeBuilderConstructor();
-    auto builder = base.construct({computeNode, renderer, nativeWGSLNodeParserConstructor().construct()});
+    auto builder = base.construct({object, renderer, nativeWGSLNodeParserConstructor().construct()});
     auto prototype = JSValue::object(base.get("prototype"));
     for (const auto* name : {"getType", "getInstanceIndex", "getInvocationLocalIndex", "isAvailable",
          "hasBuiltin", "getUniformFromNode", "getPropertyName", "generateArrayDeclaration", "getVar", "getVars",
          "generateConstStatement", "generateLetStatement", "getBitcastMethod", "getTernary", "getScopedArray",
-         "buildFunctionCode", "getMethod"}) {
+         "buildFunctionCode", "getMethod", "getVertexIndex", "getFragCoord", "getFrontFacing", "getOutputStructName"}) {
         prototype.set(name, JSValue::function(dispatch, {name, base.get("prototype")}, name, 0));
     }
     // Assembly runs after traversal so the C++ reflection layout and WGSL
     // declarations are built from the same resources in the same order.
     prototype.set("buildCode", JSValue::function(+[](const JSValue&, const Args&, const Args&) -> JSValue { return {}; }));
     builder.setPrototype(prototype);
-    builder.set("compute", computeNode);
     builder.set("allowEarlyReturns", true);
     builder.set("_scopedArrays", JSValue::object(nullptr));
+    auto builtins = JSValue::object(nullptr);
+    builtins.set("vertex", JSValue::object(nullptr));
+    builtins.set("fragment", JSValue::object(nullptr));
+    builder.set("_builtins", builtins);
     return builder;
+}
+
+void appendMember(std::string& members, const std::string& member) {
+    if (!members.empty()) members += ",\n\t";
+    members += member;
+}
+
+std::string getStageParameters(const JSValue& builder, const char* stage) {
+    const auto builtins = builder.get("_builtins").get(stage);
+    std::string parameters;
+    for (const auto& property : builtins.ownPropertyNames())
+        appendMember(parameters, builtins.get(property).toString());
+    return parameters;
+}
+
+std::string getVertexInputs(const JSValue& builder, std::vector<WGSLVertexAttribute>& attributes) {
+    auto parameters = getStageParameters(builder, "vertex");
+    const auto inputs = call(builder, "getAttributesArray");
+    for (std::uint32_t i = 0; i < inputs.length(); ++i) {
+        const auto input = inputs.get(JSValue(i));
+        const auto name = input.get("name").toString();
+        const auto type = input.get("type").toString();
+        const auto node = input.get("node");
+        const auto attribute = node.toBoolean() ? node.get("attribute") :
+            call(builder.get("geometry"), "getAttribute", {name});
+        if (!attribute.isObject())
+            throw std::invalid_argument("WGSLNodeBuilder: missing vertex attribute " + name);
+        attributes.push_back({i, name, type, attribute});
+        appendMember(parameters, "@location( " + std::to_string(i) + " ) " + name + " : " + typeName(type));
+    }
+    return parameters;
+}
+
+std::string getVaryings(const JSValue& builder) {
+    const auto varyings = builder.get("varyings");
+    std::string members;
+    std::uint32_t location = 0;
+    for (std::uint32_t i = 0; i < varyings.length(); ++i) {
+        const auto varying = varyings.get(JSValue(i));
+        if (!varying.get("needsInterpolation").toBoolean()) {
+            auto vars = builder.get("vars").get("vertex");
+            if (vars.isUndefined()) {
+                vars = JSValue::array();
+                auto stageVars = builder.get("vars");
+                stageVars.set("vertex", vars);
+            }
+            if (!call(vars, "includes", {varying}).toBoolean())
+                call(vars, "push", {varying});
+            continue;
+        }
+        const auto type = varying.get("type").toString();
+        auto member = "@location( " + std::to_string(location++) + " )";
+        const auto interpolation = varying.get("interpolationType");
+        if (!interpolation.isNull()) {
+            member += " @interpolate( " + interpolation.toString();
+            const auto sampling = varying.get("interpolationSampling");
+            if (!sampling.isNull()) member += ", " + sampling.toString();
+            member += " )";
+        } else if (type == "int" || type == "uint" || type.starts_with("ivec") || type.starts_with("uvec")) {
+            member += " @interpolate(flat, either)";
+        }
+        appendMember(members, member + " " + varying.get("name").toString() + " : " + typeName(type));
+    }
+    return members;
+}
+
+std::string getStageFlow(const JSValue& builder, const char* stage, JSValue* value = nullptr) {
+    auto code = builder.get("flowCode").get(stage).toString();
+    const auto flows = builder.get("flowNodes").get(stage);
+    for (std::uint32_t i = 0; i < flows.length(); ++i) {
+        const auto node = flows.get(JSValue(i));
+        const auto flow = call(builder, "getFlowData", {node});
+        code += flow.get("code").toString();
+        if (value) *value = flow.get("result");
+    }
+    return code;
 }
 } // namespace
 
@@ -353,18 +465,19 @@ WGSLComputeProgram buildWGSLComputeProgram(const JSValue& computeNode, const JSV
     WGSLComputeProgram result{};
     result.workgroupSize = workgroupSize(computeNode);
     auto builder = createBuilder(computeNode, renderer);
+    builder.set("compute", computeNode);
     const auto onNodeBuilderCreated = renderer.get("debug").get("onNodeBuilderCreated");
     if (!onNodeBuilderCreated.isNull() && !onNodeBuilderCreated.isUndefined())
         onNodeBuilderCreated.call({}, {builder, computeNode});
     call(builder, "build");
     builder.set("shaderStage", "compute");
-    const auto groups = getBindings(builder, result);
+    const auto groups = getBindings(builder, {"compute"}, result.uniformBindings, &result.storageBindings);
     const auto& [x, y, z] = result.workgroupSize;
     const auto sx = std::to_string(x), sy = std::to_string(y), sz = std::to_string(z);
     auto source = call(builder, "getSignature").toString() + "\nvar<private> instanceIndex : u32;\n";
     const auto arrays = builder.get("_scopedArrays");
     for (const auto& key : arrays.ownPropertyNames()) source += arrays.get(key).toString();
-    source += getStructs(builder) + groups;
+    source += getStructs(builder, "compute") + groups;
     source += call(builder, "getVars", {"compute", true}).toString();
     source += call(builder, "getCodes", {"compute"}).toString();
     source += "\n@compute @workgroup_size( " + sx + ", " + sy + ", " + sz + " )\n"
@@ -377,13 +490,75 @@ WGSLComputeProgram buildWGSLComputeProgram(const JSValue& computeNode, const JSV
     source += " ) {\n\tinstanceIndex = globalId.x\n"
               "\t\t+ globalId.y * ( " + sx + " * numWorkgroups.x )\n"
               "\t\t+ globalId.z * ( " + sx + " * numWorkgroups.x ) * ( " + sy + " * numWorkgroups.y );\n";
-    source += builder.get("flowCode").get("compute").toString();
-    const auto flows = builder.get("flowNodes").get("compute");
-    for (std::uint32_t i = 0; i < flows.length(); ++i) {
-        const auto node = flows.get(JSValue(i));
-        source += call(builder, "getFlowData", {node}).get("code").toString();
-    }
+    source += getStageFlow(builder, "compute");
     result.source = std::move(source) + "}\n";
+    builder.set("computeShader", result.source);
+    result.updateNodes = builder.get("updateNodes");
+    result.updateBeforeNodes = builder.get("updateBeforeNodes");
+    result.updateAfterNodes = builder.get("updateAfterNodes");
+    return result;
+}
+
+WGSLGraphicsProgram buildWGSLGraphicsProgram(const JSValue& object, const JSValue& renderer,
+                                             const JSValue& scene, const JSValue& camera,
+                                             const JSValue& lightsNode, const JSValue& material) {
+    if (!object.isObject() || !object.get("geometry").isObject())
+        throw std::invalid_argument("WGSLNodeBuilder: expected an object with material and geometry");
+    const auto activeMaterial = material.isUndefined() ? object.get("material") : material;
+    if (!activeMaterial.isObject())
+        throw std::invalid_argument("WGSLNodeBuilder: expected an active material");
+    auto builder = createBuilder(object, renderer);
+    builder.set("material", activeMaterial);
+    auto context = builder.get("context");
+    context.set("material", activeMaterial);
+    builder.set("scene", scene);
+    builder.set("camera", camera);
+    builder.set("lightsNode", lightsNode);
+    const auto onBuilderCreated = renderer.get("debug").get("onNodeBuilderCreated");
+    if (onBuilderCreated.isCallable()) onBuilderCreated.call({}, {builder, object});
+    call(builder, "build");
+
+    WGSLGraphicsProgram result{};
+    const auto bindings = getBindings(builder, {"fragment", "vertex"}, result.uniformBindings);
+    const auto vertexInputs = getVertexInputs(builder, result.attributes);
+    const auto varyings = getVaryings(builder);
+    auto vertexMembers = varyings;
+    appendMember(vertexMembers, "@builtin(position) builtinClipSpace : vec4<f32>");
+    auto fragmentInputs = varyings;
+    const auto fragmentBuiltins = getStageParameters(builder, "fragment");
+    if (!fragmentBuiltins.empty()) appendMember(fragmentInputs, fragmentBuiltins);
+    const auto signature = call(builder, "getSignature").toString();
+    JSValue vertexValue, fragmentValue;
+    const auto vertexFlow = getStageFlow(builder, "vertex", &vertexValue);
+    const auto fragmentFlow = getStageFlow(builder, "fragment", &fragmentValue);
+    if (!vertexValue.toBoolean() || !fragmentValue.toBoolean())
+        throw std::runtime_error("WGSLNodeBuilder: node material did not produce a vertex and fragment result");
+
+    result.vertexSource = signature + getStructs(builder, "vertex") + bindings +
+        "struct VaryingsStruct {\n\t" + vertexMembers + "\n};\n"
+        "var<private> varyings : VaryingsStruct;\n" +
+        call(builder, "getVars", {"vertex", true}).toString() +
+        call(builder, "getCodes", {"vertex"}).toString() +
+        "\n@vertex fn main( " + vertexInputs + " ) -> VaryingsStruct {\n" +
+        vertexFlow + "\tvaryings.builtinClipSpace = " + vertexValue.toString() + ";\n"
+        "\treturn varyings;\n}\n";
+
+    builder.set("shaderStage", "fragment");
+    const auto outputType = call(builder, "getOutputType");
+    const auto fragmentNodes = builder.get("flowNodes").get("fragment");
+    const auto fragmentRoot = fragmentNodes.get(JSValue(fragmentNodes.length() - 1));
+    const auto valueType = call(fragmentRoot, "getNodeType", {builder});
+    fragmentValue = call(builder, "format", {fragmentValue, valueType, outputType});
+    builder.set("shaderStage", nullptr);
+    result.fragmentSource = signature + getStructs(builder, "fragment") + bindings +
+        "struct OutputStruct {\n\t@location(0) color : " + typeName(outputType.toString()) + "\n};\n"
+        "var<private> output : OutputStruct;\n" +
+        call(builder, "getVars", {"fragment", true}).toString() +
+        call(builder, "getCodes", {"fragment"}).toString() +
+        "\n@fragment fn main( " + fragmentInputs + " ) -> OutputStruct {\n" +
+        fragmentFlow + "\toutput.color = " + fragmentValue.toString() + ";\n\treturn output;\n}\n";
+    builder.set("vertexShader", result.vertexSource);
+    builder.set("fragmentShader", result.fragmentSource);
     result.updateNodes = builder.get("updateNodes");
     result.updateBeforeNodes = builder.get("updateBeforeNodes");
     result.updateAfterNodes = builder.get("updateAfterNodes");

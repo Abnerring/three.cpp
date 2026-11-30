@@ -31,6 +31,7 @@
 #include "renderers/webgl/WebGLMorphtargets.h"
 #include "renderers/shaders/DFGLUTData.h"
 #include "renderers/vulkan/VulkanProgramCommands.h"
+#include "renderers/vulkan/VulkanNodeRender.h"
 #include "renderers/vulkan/VulkanTextureCommands.h"
 #include "core/NativeArray.h"
 #include "core/JSGlobal.h"
@@ -3329,7 +3330,7 @@ struct VulkanRenderer::Impl {
         if (std::trunc(requested.z) < 0 || std::trunc(requested.w) < 0) return;
         effective.copy(requested);
     }
-    VkRect2D scissorRectangle() const {
+    VkRect2D scissorRectangle(bool nodeCoordinates = false) const {
         if (!currentScissorTest) return {{0, 0}, {width, height}};
         // WebGL's integer rectangle may extend beyond the framebuffer. Vulkan
         // requires nonnegative offsets, so intersect in lower-left coordinates
@@ -3342,25 +3343,26 @@ struct VulkanRenderer::Impl {
         const auto bottom = std::clamp(y, 0.0, double(height));
         const auto right = std::clamp(x + w, left, double(width));
         const auto top = std::clamp(y + h, bottom, double(height));
-        return {{static_cast<std::int32_t>(left), static_cast<std::int32_t>(active->managedAttachment ? bottom : height - top)},
+        return {{static_cast<std::int32_t>(left), static_cast<std::int32_t>(nodeCoordinates || active->managedAttachment ? bottom : height - top)},
                 {static_cast<std::uint32_t>(right - left), static_cast<std::uint32_t>(top - bottom)}};
     }
-    void applyViewportAndScissor() {
+    void applyViewportAndScissor(bool nodeCoordinates = false) {
         if (!recording) return;
         const auto x = std::trunc(gpuViewport.x), bottom = std::trunc(gpuViewport.y);
         const auto w = std::min(std::trunc(gpuViewport.z), double(maxViewportDimensions[0]));
         const auto h = std::min(std::trunc(gpuViewport.w), double(maxViewportDimensions[1]));
         if (!std::isfinite(x) || !std::isfinite(bottom) || !std::isfinite(w) || !std::isfinite(h))
             throw std::invalid_argument("Viewport components must be finite");
-        auto rectangle = scissorRectangle();
+        auto rectangle = scissorRectangle(nodeCoordinates);
         VkViewport viewport{0, 0, 1, 1, 0, 1};
         if (w > 0 && h > 0) {
-            const auto y = active->managedAttachment ? bottom : height - bottom - h;
+            const auto flipY = nodeCoordinates || active->managedAttachment;
+            const auto y = flipY ? bottom : height - bottom - h;
             if (x < viewportBounds[0] || y < viewportBounds[0] ||
                 x + w > viewportBounds[1] || y + h > viewportBounds[1])
                 throw std::invalid_argument("Viewport exceeds Vulkan device coordinate bounds");
-            viewport = {static_cast<float>(x), static_cast<float>(active->managedAttachment ? y + h : y),
-                        static_cast<float>(w), static_cast<float>(active->managedAttachment ? -h : h), 0, 1};
+            viewport = {static_cast<float>(x), static_cast<float>(flipY ? y + h : y),
+                        static_cast<float>(w), static_cast<float>(flipY ? -h : h), 0, 1};
         } else {
             // Vulkan disallows zero viewport width. An empty draw scissor has
             // the same rasterization result while clears retain their own box.
@@ -3370,7 +3372,7 @@ struct VulkanRenderer::Impl {
         api.vkCmdSetScissor(commandBuffer, 0, 1, &rectangle);
     }
     void beginFrame(bool clearColorAttachment, bool clearDepthAttachment, const Color& color,
-                    HIGH_PRECISION alpha, bool srgb, GpuTarget* sampledCube = nullptr) {
+                    HIGH_PRECISION alpha, bool srgb, GpuTarget* sampledCube = nullptr, bool storageAccess = false) {
         ensureBoundTarget();
         if (active->managedAttachment) {
             beginManagedFramebufferFrame(clearColorAttachment, clearDepthAttachment, color, alpha, srgb);
@@ -3384,6 +3386,14 @@ struct VulkanRenderer::Impl {
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         check(api.vkBeginCommandBuffer(commandBuffer, &begin), "vkBeginCommandBuffer");
+        if (storageAccess) {
+            VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            api.vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1,
+                &barrier, 0, nullptr, 0, nullptr);
+        }
         if (sampledCube)
             for (std::uint32_t layer = 0; layer < sampledCube->layers; ++layer)
                 imageBarrier(sampledCube->color.image, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -3548,7 +3558,12 @@ struct VulkanRenderer::Impl {
 #include "renderers/vulkan/VulkanManagedRenderer.inc"
 #include "renderers/vulkan/VulkanWindowPresentation.inc"
 #include "renderers/vulkan/VulkanCompute.inc"
+#include "renderers/vulkan/VulkanNodeRender.inc"
 };
+
+void VulkanNodeRender::draw(VulkanRenderer& renderer, const Draw& command) {
+    renderer.impl->drawNodeGraphics(command);
+}
 
 void VulkanCompute::dispatch(VulkanRenderer& renderer, std::span<const std::uint32_t> spirv,
                              std::span<const StorageBinding> bindings, std::array<std::uint32_t, 3> groups,
