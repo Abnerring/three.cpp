@@ -1,3 +1,9 @@
+# 2026-12-01 现代 Vulkan 四倍 MSAA 深度纹理
+
+- 按固定版 WebGPUUtils 将目标采样数映射为 1 或 4。二维 MSAA 目标直接绑定可采样的 Vulkan 深度附件。WGSL 使用 texture_depth_multisampled_2d，普通采样和坐标读取默认使用样本 0，显式 level 指定样本索引。
+- Windows GPU 验证解析颜色关闭时仍能读取深度，区分图元写入值和深度清除值。Khronos Vulkan 同步验证、4 项定向 CTest 和移植审计通过。
+- 继续补齐多采样附件的 discard、TSL gather、数组与立方体目标以及显式深度的非零 mip。
+
 # 2026-12-01 现代 Vulkan 二维渲染目标深度纹理
 
 - 单采样二维目标在 mip 0 使用显式 DepthTexture。按纹理身份、版本、格式及尺寸复用图像。共享深度纹理由其所属目标管理尺寸。改变深度附件时保留兼容的颜色图像。

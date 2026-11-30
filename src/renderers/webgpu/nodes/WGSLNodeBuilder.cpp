@@ -51,6 +51,13 @@ bool isDepthTexture(const JSValue& texture) {
     return texture.get("isDepthTexture").strictEquals(true);
 }
 
+bool isMultisampledDepthTexture(const JSValue& texture) {
+    if (!isDepthTexture(texture)) return false;
+    const auto target = texture.get("renderTarget");
+    // WebGPU target sample counts below four are single-sampled.
+    return target.isObject() && target.get("samples").toNumber() >= 4;
+}
+
 bool supportsTextureComparison(const JSValue& builder, const JSValue& texture) {
     if (!isDepthTexture(texture) || texture.get("compareFunction").isNull()) return false;
     const auto renderer = builder.get("renderer");
@@ -60,7 +67,7 @@ bool supportsTextureComparison(const JSValue& builder, const JSValue& texture) {
 }
 
 bool usesTextureLoad(const JSValue& builder, const JSValue& texture) {
-    if (!call(builder, "getComponentTypeFromTexture", {texture}).strictEquals("float"))
+    if (isMultisampledDepthTexture(texture) || !call(builder, "getComponentTypeFromTexture", {texture}).strictEquals("float"))
         return true;
     // The backend does not expose WebGPU's optional float32-filterable feature.
     const bool comparison = supportsTextureComparison(builder, texture);
@@ -140,7 +147,7 @@ std::string textureLoad(const std::string& property, const std::string& uv, cons
 
 std::string textureDimensions(const JSValue& texture, const std::string& property, const std::string& level) {
     // Both sampled and storage views of a StorageTexture query the base extent.
-    if (texture.get("isStorageTexture").strictEquals(true))
+    if (texture.get("isStorageTexture").strictEquals(true) || isMultisampledDepthTexture(texture))
         return "textureDimensions( " + property + " )";
     return "textureDimensions( " + property + ", " + level + " )";
 }
@@ -290,9 +297,9 @@ std::string getBindings(const JSValue& builder, std::initializer_list<const char
                 mipLevel = static_cast<std::uint32_t>(level);
             }
             std::optional<std::uint32_t> sampler;
-            const bool comparison = !storageImage && supportsTextureComparison(builder, texture) &&
-                call(node, "isSampleCompare").toBoolean();
+            bool comparison = false;
             if (!storageImage && !usesTextureLoad(builder, texture)) {
+                comparison = supportsTextureComparison(builder, texture) && call(node, "isSampleCompare").toBoolean();
                 sampler = group.nextBinding++;
                 const auto samplerType = comparison ? "sampler_comparison" : "sampler";
                 declarations += bindingDeclaration(groupIndex, *sampler) + " var " + name + "_sampler : " + samplerType + ";\n";
@@ -300,7 +307,7 @@ std::string getBindings(const JSValue& builder, std::initializer_list<const char
             const auto image = group.nextBinding++;
             const auto type = storageImage ?
                 "texture_storage_" + dimension + "<" + std::string(storageFormat) + ", " + storageTextureAccess(node, stage) + ">" :
-                isDepthTexture(texture) ? "texture_depth_2d" :
+                isDepthTexture(texture) ? (isMultisampledDepthTexture(texture) ? "texture_depth_multisampled_2d" : "texture_depth_2d") :
                 "texture_" + dimension + "<" + typeName(call(builder, "getComponentTypeFromTexture", {texture}).toString()) + ">";
             declarations += bindingDeclaration(groupIndex, image) + " var " + name + " : " + type + ";\n";
             textureBindings->push_back({groupIndex, image, sampler, node, mipLevel, comparison});
@@ -461,6 +468,8 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
         const auto layer = textureLayer(dimension, depth);
         const bool fragment = builder.get("shaderStage").strictEquals("fragment");
         if (method == "generateTextureCompare") {
+            if (isMultisampledDepthTexture(a))
+                throw std::invalid_argument("WGSLNodeBuilder: multisampled depth textures cannot use a comparison sampler");
             if (!supportsTextureComparison(builder, a))
                 throw std::invalid_argument("WGSLNodeBuilder: depth comparison requires a DepthTexture with a comparison function");
             if (!fragment)

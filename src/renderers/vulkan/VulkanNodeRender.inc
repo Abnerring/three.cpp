@@ -293,12 +293,11 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
         throw std::invalid_argument("Vulkan node render targets require two-dimensional attachments");
     const auto depthTexture = target.get("depthTexture");
     const bool explicitDepth = depthTexture.toBoolean();
-    const auto samples = std::max(1u, nodeInputInteger(target.get("samples"), "render target sample count"));
+    // WebGPUUtils.getSampleCount selects between single-sample and four-sample images.
+    const auto samples = nodeInputInteger(target.get("samples"), "render target sample count") >= 4 ? 4u : 1u;
     if (explicitDepth && (!depthTexture.get("isDepthTexture").strictEquals(true) ||
-                          depthTexture.get("isCubeTexture").toBoolean() || samples > 1 || mip))
-        throw std::invalid_argument("Vulkan node depth textures require a single-sample 2D render target at mip zero");
-    if (!std::has_single_bit(samples))
-        throw std::invalid_argument("Vulkan node render target sample count must be a power of two");
+                          depthTexture.get("isCubeTexture").toBoolean() || mip))
+        throw std::invalid_argument("Vulkan node depth textures require a 2D render target at mip zero");
     if (samples > 1 && (!target.get("storeMultisampledColorBuffer").toBoolean() ||
                         !target.get("storeMultisampledDepthBuffer").toBoolean() ||
                         !target.get("storeMultisampledStencilBuffer").toBoolean()))
@@ -343,7 +342,8 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
     const auto depthVersion = explicitDepth ? depthTexture.get("version").toNumber() : -1;
     const bool reuseDepth = depthData && depthData->image && depthData->version == depthVersion &&
         depthData->image->config.format == managedTextureFormat(depthFormat).format &&
-        depthData->image->config.width == targetWidth && depthData->image->config.height == targetHeight;
+        depthData->image->config.width == targetWidth && depthData->image->config.height == targetHeight &&
+        depthData->image->samples == samples;
     std::vector<JSValue> textures;
     std::vector<std::uint32_t> formats, mipLevels;
     textures.reserve(count);
@@ -481,11 +481,16 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
                     next.depthImage = reuseDepth ? depthData->depthImage : nodeFramebufferCall(gl, "createTexture");
                     if (!reuseDepth) {
                         nodeFramebufferCall(gl, "bindTexture", {tex2D, next.depthImage});
-                        nodeFramebufferCall(gl, "texParameteri", {tex2D, 0x2800, 0x2600});
-                        nodeFramebufferCall(gl, "texParameteri", {tex2D, 0x2801, 0x2600});
-                        nodeFramebufferCall(gl, "texStorage2D", {tex2D, 1, depthFormat, targetWidth, targetHeight});
                         const auto storage = std::dynamic_pointer_cast<ManagedTextureStorage>(
                             managedTextureCommands->storage(next.depthImage));
+                        if (samples > 1 && storage) {
+                            storage->allocateNodeMultisampleDepth(depthFormat, targetWidth, targetHeight,
+                                                                  VkSampleCountFlagBits(samples));
+                        } else {
+                            nodeFramebufferCall(gl, "texParameteri", {tex2D, 0x2800, 0x2600});
+                            nodeFramebufferCall(gl, "texParameteri", {tex2D, 0x2801, 0x2600});
+                            nodeFramebufferCall(gl, "texStorage2D", {tex2D, 1, depthFormat, targetWidth, targetHeight});
+                        }
                         if (!storage || !storage->resource)
                             throw std::logic_error("Vulkan node depth texture allocation did not return an image");
                     }
@@ -813,6 +818,8 @@ ManagedTextureShape nodeStorageTextureShape(const TextureConfig& config) {
 }
 
 VkImageViewType nodeImageViewType(const VulkanShaderInterface::Descriptor& descriptor) {
+    if (descriptor.imageDimension == SpvDim2D && !descriptor.imageArray)
+        return VK_IMAGE_VIEW_TYPE_2D;
     if (!descriptor.imageMultisampled && descriptor.imageDepth != 1) {
         if (descriptor.imageDimension == SpvDim2D)
             return descriptor.imageArray ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
@@ -1131,8 +1138,9 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::P
             for (const auto& descriptor : stage.descriptors) {
                 if (descriptor.set == texture.set && descriptor.binding == texture.binding &&
                     descriptor.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
-                    resource->config.viewType != nodeImageViewType(descriptor))
-                    throw std::invalid_argument("Texture image dimension does not match the graphics shader");
+                    (resource->config.viewType != nodeImageViewType(descriptor) ||
+                     descriptor.imageMultisampled != (resource->samples > VK_SAMPLE_COUNT_1_BIT)))
+                    throw std::invalid_argument("Texture image dimension or sample count does not match the graphics shader");
             }
         }
         if (resource->target.get() == active.get() || (resource->image.image &&

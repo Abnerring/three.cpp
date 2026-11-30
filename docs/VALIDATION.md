@@ -1,3 +1,8 @@
+# 2026-12-01 现代 Vulkan 四倍 MSAA 深度纹理
+
+- 二维目标直接将四倍多采样深度图像绑定为 Vulkan 深度附件和 WGSL 纹理。Windows 像素测试覆盖普通 TSL 采样、整数坐标读取、图元深度和清除值，关闭颜色解析时仍可读取深度。
+- Khronos Vulkan 同步验证、4 项定向 CTest 和移植审计通过。数组、立方体、非零 mip 和丢弃多采样附件仍待实现。
+
 # 2026-12-01 现代 Vulkan 二维渲染目标深度纹理
 
 - Windows Vulkan 像素验证单采样二维目标在 mip 0 写入显式 DepthTexture，TSL 普通采样和 LessEqualCompare 的通过、失败、等值比较均与预期相符。

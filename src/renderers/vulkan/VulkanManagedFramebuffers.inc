@@ -173,6 +173,7 @@ struct ManagedFramebufferStorage final:VulkanTextureCommands::FramebufferStorage
                 }
                 image={attachment.texture.get(),true,level,layer};format=t.config.format;
                 imageWidth=mipExtent(t.config.width,level);imageHeight=mipExtent(t.config.height,level);
+                if(t.resource->samples>VK_SAMPLE_COUNT_1_BIT)imageSamples=int(t.resource->samples);
             }else if(attachment.renderbuffer&&attachment.renderbuffer->image){
                 const auto& r=*attachment.renderbuffer->image;if(!r.image.image||!r.width||!r.height)return 0x8cd6;
                 image={attachment.renderbuffer.get(),false,0,0};format=r.format;imageWidth=r.width;imageHeight=r.height;
@@ -227,7 +228,7 @@ struct ManagedFramebufferStorage final:VulkanTextureCommands::FramebufferStorage
         const auto& first=attachments.begin()->second;
         const auto width=first.texture?std::max(1u,first.texture->config.width>>first.level):first.renderbuffer->image->width;
         const auto height=first.texture?std::max(1u,first.texture->config.height>>first.level):first.renderbuffer->image->height;
-        const auto samples=first.texture?VK_SAMPLE_COUNT_1_BIT:first.renderbuffer->image->samples;
+        const auto samples=first.texture?first.texture->resource->samples:first.renderbuffer->image->samples;
         const auto stillCurrent=[&]{
             if(!cached||!std::ranges::equal(cachedOutputs,outputs)||
                cached->width!=width||cached->height!=height||cached->samples!=samples||

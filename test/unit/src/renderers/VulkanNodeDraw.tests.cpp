@@ -1083,6 +1083,37 @@ void runRenderTargetDepthTexture(WebGPURenderer& renderer) {
     require(preserved.get("0").strictEquals(255), "Replacing the depth attachment lost rendered color");
 }
 
+void runMultisampledRenderTargetDepthTexture(WebGPURenderer& renderer) {
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
+    call(camera.get("position"), "set", {.1, 0, 4});
+    const auto depthTexture = nativeDepthTextureConstructor().construct({16, 12, FloatType});
+    auto options = JSValue::object();
+    options.set("depthTexture", depthTexture);
+    options.set("samples", 4);
+    options.set("resolveColorBuffer", false);
+    const auto target = nativeRenderTargetConstructor().construct({16, 12, options});
+
+    const auto tsl = nativeTSLBase();
+    const auto vec4 = tsl.get("vec4");
+    const auto scene = nativeSceneConstructor().construct();
+    const auto geometry = nativePlaneGeometryConstructor().construct({.8, 1.8});
+    call(scene, "add", {quad(geometry, vec4.call({}, {1, 1, 1, 1}), -.4, 2, 0)});
+    renderer.setRenderTarget(target);
+    renderer.render(scene, camera);
+    renderer.setRenderTarget(nullptr);
+
+    // The ordinary depth read uses sample 0 as well as the explicit integer texel load.
+    const auto sample = nativeTextureNodeBinding("texture").call({}, {depthTexture});
+    const auto coords = tsl.get("ivec2").call({}, {3, 5});
+    const auto load = nativeTextureNodeBinding("textureLoad").call({}, {depthTexture, coords});
+    auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+    material.set("fragmentNode", vec4.call({}, {sample, load, 0, 1}));
+    renderer.render(textureScene(material), camera);
+    const auto pixels = renderer.vulkanBackend().readPixels();
+    expectPixel(pixels, 12, 24, {64, 64, 0}, "MSAA sample 0 from a written depth texel", 1);
+    expectPixel(pixels, 36, 24, {255, 64, 0}, "MSAA sample 0 from cleared depth and a fixed written texel", 1);
+}
+
 void runSrgbTextureNode(WebGPURenderer& renderer, const JSValue& camera) {
     const auto bytes = nativeGlobalBinding("Uint8Array").construct({4});
     setTexel(bytes, 0, {128, 64, 192});
@@ -1144,6 +1175,7 @@ void run(bool validation) {
     runMultipleRenderTargetBlendConstants(renderer, camera);
     runRenderTargetMipLevel(renderer, camera);
     runRenderTargetDepthTexture(renderer);
+    runMultisampledRenderTargetDepthTexture(renderer);
     runSrgbTextureNode(renderer, camera);
     runGraphicsStorageTextures(renderer, camera);
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);

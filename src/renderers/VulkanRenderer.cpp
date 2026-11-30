@@ -904,6 +904,7 @@ struct VulkanRenderer::Impl {
     struct TextureResource {
         std::shared_ptr<GpuTarget> target;
         Image image;
+        VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
         VkSampler sampler = VK_NULL_HANDLE;
         std::vector<VkImageView> storageViews;
         VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;

@@ -94,10 +94,14 @@ void validateManagedTexture(const TextureConfig& c,const ManagedTextureShape& sh
 }
 TextureRef createManagedTextureResource(const TextureConfig& config,const ManagedTextureShape& shape,
     const ManagedTextureSampler& settings,const TextureRef& previous,const std::vector<ManagedTexturePatch>& patches,
-    const std::vector<VkImageSubresourceRange>& clears={},bool generate=false){
+    const std::vector<VkImageSubresourceRange>& clears={},bool generate=false,
+    VkSampleCountFlagBits samples=VK_SAMPLE_COUNT_1_BIT){
     validateManagedTexture(config,shape,generate,settings.compare);
     const auto aspect=managedTextureAspect(config.format);
     const bool depth=aspect&VK_IMAGE_ASPECT_DEPTH_BIT;
+    if(samples>VK_SAMPLE_COUNT_1_BIT &&
+       (!depth||shape.target!=0x0de1||config.levels!=1||previous||!patches.empty()||generate))
+        throw std::invalid_argument("Invalid multisampled depth texture allocation");
     const auto sampledAspect=depth?VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT):aspect;
     // Source uploads may follow draws into the same image. Finish those writes
     // before copying their committed contents into a replacement generation.
@@ -105,12 +109,12 @@ TextureRef createManagedTextureResource(const TextureConfig& config,const Manage
     auto result=TextureRef(new TextureResource{},[this](TextureResource* texture){
         if(texture->sampler)api.vkDestroySampler(device,texture->sampler,nullptr);
         destroyImage(texture->image);delete texture;--info.textureImages;
-    });++info.textureImages;result->config=config;
+    });++info.textureImages;result->config=config;result->samples=samples;
     auto& image=result->image;
     VkImageCreateInfo create{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     create.flags=shape.target==0x8513?VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT:0;
     create.imageType=shape.type();create.format=config.format;create.extent={config.width,config.height,shape.mipDepth(0)};
-    create.mipLevels=config.levels;create.arrayLayers=shape.layers();create.samples=VK_SAMPLE_COUNT_1_BIT;
+    create.mipLevels=config.levels;create.arrayLayers=shape.layers();create.samples=samples;
     create.tiling=VK_IMAGE_TILING_OPTIMAL;create.usage=VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_SAMPLED_BIT;
     VkFormatProperties attachmentProperties{};api.vkGetPhysicalDeviceFormatProperties(physicalDevice,config.format,&attachmentProperties);
     if(depth){
@@ -125,6 +129,8 @@ TextureRef createManagedTextureResource(const TextureConfig& config,const Manage
     const auto supported=api.vkGetPhysicalDeviceImageFormatProperties(physicalDevice,create.format,create.imageType,create.tiling,create.usage,create.flags,&actualLimits);
     if(supported==VK_ERROR_FORMAT_NOT_SUPPORTED)throw std::invalid_argument("Native Vulkan image usage combination is not supported");
     check(supported,"vkGetPhysicalDeviceImageFormatProperties(native usage)");
+    if(!(actualLimits.sampleCounts&samples))
+        throw std::invalid_argument("The Vulkan image format does not support the requested sample count");
     if(create.extent.width>actualLimits.maxExtent.width||create.extent.height>actualLimits.maxExtent.height||create.extent.depth>actualLimits.maxExtent.depth||create.arrayLayers>actualLimits.maxArrayLayers||create.mipLevels>actualLimits.maxMipLevels)
         throw std::invalid_argument("Native Vulkan image dimensions exceed its actual usage limits");
     create.sharingMode=VK_SHARING_MODE_EXCLUSIVE;
@@ -235,6 +241,18 @@ struct ManagedTextureStorage final:VulkanTextureCommands::Storage {
     Impl& owner()const{const auto token=lifecycle.lock();if(!token||!token->owner||!token->owner->device)throw JSTypeError("Native Vulkan texture storage has been retired");return *token->owner;}
     void define(std::uint32_t layer,std::uint32_t level){const auto key=std::pair{layer,level};if(std::find(defined.begin(),defined.end(),key)==defined.end())defined.push_back(key);}
     bool isDefined(std::uint32_t layer,std::uint32_t level)const{return std::find(defined.begin(),defined.end(),std::pair{layer,level})!=defined.end();}
+    void allocateNodeMultisampleDepth(std::uint32_t format, std::uint32_t width, std::uint32_t height,
+                                      VkSampleCountFlagBits samples) {
+        auto next = managedTextureFormat(format);
+        next.width = width;
+        next.height = height;
+        const ManagedTextureShape textureShape{0x0de1, 1};
+        resource = owner().createManagedTextureResource(next, textureShape, {}, {}, {}, {}, false, samples);
+        config = next;
+        shape = textureShape;
+        immutable = true;
+        define(0, 0);
+    }
     void allocate(const VulkanTextureCommands::Allocation& a)override{
         auto& renderer=owner();auto next=*this;
         const auto target=managedTextureTarget(a.target);
