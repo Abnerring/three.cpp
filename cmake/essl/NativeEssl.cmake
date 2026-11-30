@@ -63,6 +63,7 @@ function(threecpp_add_essl)
     add_library(threecpp::spirv_validator ALIAS SPIRV-Tools-static)
     add_library(threecpp_essl_native STATIC
         "${_threecpp_essl_root}/src/renderers/vulkan/essl/CompilerCore.cpp"
+        "${_threecpp_essl_root}/src/renderers/vulkan/essl/ComputeCompile.cpp"
         "${_threecpp_essl_root}/src/renderers/vulkan/essl/AstTransform.cpp"
         "${_threecpp_essl_root}/src/renderers/vulkan/essl/SpirvEmit.cpp")
     target_compile_features(threecpp_essl_native PUBLIC cxx_std_20)

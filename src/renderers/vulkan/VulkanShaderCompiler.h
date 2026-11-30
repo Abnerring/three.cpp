@@ -21,6 +21,15 @@ class VulkanShaderCompiler {
     // Available when built with THREECPP_NATIVE_ESSL. Does not require the CLI constructor.
 #ifdef THREECPP_HAS_NATIVE_ESSL
     using ESSLResult = VulkanEsslResult;
+    struct ComputeResult {
+        bool compiled = false;
+        std::string diagnostics;
+        std::vector<std::uint32_t> spirv;
+    };
+
+    // Compile Vulkan GLSL with entry point main to SPIR-V 1.0 for Vulkan 1.1.
+    static ComputeResult compileCompute(const std::string& source,
+                                        const std::string& name = "shader.comp");
     static ESSLResult compileESSL(const VulkanEsslSourcePair& pair);
     static ESSLResult compileESSL(const VulkanEsslSourcePair& pair,
                                   std::span<const VulkanEsslAttributeBinding> attributes);

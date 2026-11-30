@@ -129,6 +129,7 @@ class VulkanRenderer {
     std::vector<std::string> getValidationMessages() const;
 
   private:
+    friend struct VulkanCompute;
     struct Impl;
     std::unique_ptr<Impl> impl;
 };

@@ -10,7 +10,6 @@ struct Process {
     Process() { if(!glslang::InitializeProcess()) throw std::runtime_error("glslang initialization failed"); }
     ~Process() { glslang::FinalizeProcess(); }
 };
-Process& process() { static Process state; return state; }
 std::uint32_t stages(EShLanguageMask mask) {
     return ((mask & EShLangVertexMask)?1u:0u) | ((mask & EShLangFragmentMask)?2u:0u);
 }
@@ -25,12 +24,18 @@ void parse(glslang::TShader& shader,const std::string& source,const std::string&
         throw std::runtime_error(std::string(shader.getInfoLog())+shader.getInfoDebugLog());
 }
 }
+
+std::mutex& glslangProcessMutex() {
+    static Process process;
+    return process.mutex;
+}
+
 VulkanEsslStageResult validateStage(VulkanEsslStage stage,const std::string& source,const std::string& name) {
     VulkanEsslStageResult result;
     try {
         if(stage!=VulkanEsslStage::Vertex&&stage!=VulkanEsslStage::Fragment)throw std::invalid_argument("Unsupported ESSL stage");
         const auto language=stage==VulkanEsslStage::Vertex?EShLangVertex:EShLangFragment;
-        auto& state=process();std::lock_guard guard(state.mutex);
+        std::lock_guard guard(glslangProcessMutex());
         glslang::TShader shader(language);
         result.phase=stage==VulkanEsslStage::Vertex?"parse-original-vertex":"parse-original-fragment";
         parse(shader,source,name,language);
@@ -45,8 +50,7 @@ VulkanEsslStageResult validateStage(VulkanEsslStage stage,const std::string& sou
 VulkanEsslProgram compile(const VulkanEsslSourcePair& pair,std::span<const VulkanEsslAttributeBinding> attributes) {
     VulkanEsslProgram result;
     try {
-        auto& state=process();
-        std::lock_guard guard(state.mutex);
+        std::lock_guard guard(glslangProcessMutex());
         glslang::TShader vertex(EShLangVertex),fragment(EShLangFragment);
         result.phase="parse-original-vertex";parse(vertex,pair.vertex,pair.vertexName,EShLangVertex);
         result.phase="parse-original-fragment";parse(fragment,pair.fragment,pair.fragmentName,EShLangFragment);

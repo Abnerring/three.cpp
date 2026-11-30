@@ -1,3 +1,9 @@
+# 2026-12-01 Vulkan 存储缓冲计算
+
+- 3 项定向 CTest 通过。Vulkan 计算和 Win32 呈现均通过 Khronos Vulkan 同步验证。
+- GPU 验证覆盖直接调度、按调用数调度、尾部保护、重复写入、局部上传、部分读回、释放后重新绑定，以及 GPU 生成动态间接参数后直接调度。
+- 测试使用 glslang 编译手写 GLSL。现代 Renderer 和 TSL 的端到端验证待接入。固定版审计通过，共 1,251 项，扩展缺失 292 项，AST 解析错误为 0。
+
 # 2026-12-01 Win32 Vulkan 窗口呈现
 
 - CTest 的 Win32 窗口测试通过。Win32 窗口和 EffectComposer 两项测试均通过 Khronos Vulkan 同步验证。日志位于 D:/Temp/surui/threecpp-win32-presentation-vvl.log 和 D:/Temp/surui/threecpp-win32-effect-composer-vvl.log。

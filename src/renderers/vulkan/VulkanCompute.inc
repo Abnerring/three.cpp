@@ -1,0 +1,310 @@
+void clearComputeResources() {
+    for (const auto& program : computePrograms)
+        if (program->pipeline) api.vkDestroyPipeline(device, program->pipeline, nullptr);
+    computePrograms.clear();
+    auto storage = std::move(computeStorage);
+    for (const auto& entry : storage) {
+        try {
+            const auto attribute = entry.attribute.lock();
+            const auto listener = entry.listener.lock();
+            if (attribute && listener && listener->isCallable())
+                attribute->get("removeEventListener").call(*attribute, {"dispose", *listener});
+        } catch (...) {} // Destruction also retires listeners whose removal callback throws.
+    }
+}
+
+ComputeProgram& computeProgram(std::span<const std::uint32_t> words) {
+    for (const auto& program : computePrograms)
+        if (std::ranges::equal(program->words, words)) return *program;
+
+    const VulkanShaderModules::Stage source{words};
+    VulkanShaderModules module(device, {api.vkCreateShaderModule, api.vkDestroyShaderModule},
+                               std::span(&source, 1));
+    const auto& reflected = module.interfaces().front();
+    if (reflected.stage != VK_SHADER_STAGE_COMPUTE_BIT || !reflected.pushConstants.empty())
+        throw std::invalid_argument("Expected a compute shader without push constants");
+    std::uint64_t invocations = 1;
+    for (std::size_t i = 0; i < reflected.localSize.size(); ++i) {
+        const auto dimension = reflected.localSize[i];
+        if (dimension == 0 || dimension > computeLimits.maxComputeWorkGroupSize[i] ||
+            invocations > computeLimits.maxComputeWorkGroupInvocations / dimension)
+            throw std::out_of_range("Unsupported compute local workgroup size");
+        invocations *= dimension;
+    }
+    for (const auto& binding : reflected.descriptors) {
+        if (binding.type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || binding.count != 1 ||
+            !binding.arrayDimensions.empty())
+            throw std::invalid_argument("Compute pipeline requires single storage buffer descriptors");
+    }
+
+    const auto stage = module.pipelineStages().front();
+    auto program = std::make_unique<ComputeProgram>();
+    program->words.assign(words.begin(), words.end());
+    program->localSize = reflected.localSize;
+    program->layout = std::make_unique<VulkanPipelineLayout>(device,
+        VulkanPipelineLayout::Dispatch{api.vkCreateDescriptorSetLayout, api.vkDestroyDescriptorSetLayout,
+                                       api.vkCreatePipelineLayout, api.vkDestroyPipelineLayout},
+        module.interfaces(), computeLimits);
+    computePrograms.reserve(computePrograms.size() + 1);
+    VkComputePipelineCreateInfo create{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    create.stage = stage;
+    create.layout = program->layout->handle();
+    const auto result = api.vkCreateComputePipelines(device, VK_NULL_HANDLE, 1, &create, nullptr, &program->pipeline);
+    if (result != VK_SUCCESS && program->pipeline) api.vkDestroyPipeline(device, program->pipeline, nullptr);
+    check(result, "vkCreateComputePipelines");
+    return *computePrograms.emplace_back(std::move(program));
+}
+
+auto findComputeStorage(const JSValue& attribute) {
+    std::erase_if(computeStorage, [](const auto& storage) { return storage.attribute.expired(); });
+    return std::ranges::find_if(computeStorage, [&](const auto& storage) {
+        const auto owner = storage.attribute.lock();
+        return owner && owner->strictEquals(attribute);
+    });
+}
+
+JSValue computeStorageDisposeListener() {
+    auto self = JSValue::object(nullptr);
+    const auto token = JSValue::hostObject(lifecycle, lifecycle.get(), "VulkanRenderer.Lifecycle");
+    const auto listener = JSValue::function(+[](const JSValue& attribute, const auto&, const auto& captures) -> JSValue {
+        const auto lifetime = std::static_pointer_cast<Lifecycle>(captures[0].hostPayload("VulkanRenderer.Lifecycle"));
+        if (!lifetime || !lifetime->owner) return {};
+        auto& owner = *lifetime->owner;
+        const auto position = owner.findComputeStorage(attribute);
+        const auto fn = captures[1].get("listener");
+        if (position != owner.computeStorage.end()) {
+            const auto installed = position->listener.lock();
+            if (installed && installed->strictEquals(fn)) owner.computeStorage.erase(position);
+        }
+        attribute.get("removeEventListener").call(attribute, {"dispose", fn});
+        return {};
+    }, {token, self});
+    self.set("listener", listener);
+    return listener;
+}
+
+static std::size_t computeComponentIndex(const JSValue& value, std::size_t max) {
+    const double n = value.toNumber();
+    if (!std::isfinite(n) || n < 0 || std::trunc(n) != n || n > static_cast<double>(max))
+        throw std::out_of_range("Storage attribute update range exceeds the array");
+    return static_cast<std::size_t>(n);
+}
+
+BufferRef uploadComputeStorage(const JSValue& attribute) {
+    const auto version = attribute.get("version").toNumber();
+    const auto dynamic = attribute.get("usage").strictEquals(DynamicDrawUsage);
+    auto storage = findComputeStorage(attribute);
+    const bool creating = storage == computeStorage.end();
+    if (storage != computeStorage.end() && !(storage->version < version) &&
+        !dynamic) return storage->buffer;
+    const auto existing = creating ? BufferRef{} : storage->buffer;
+    const auto previousSize = creating ? 0 : storage->byteLength;
+
+    const auto array = NativeArray_detail::unwrap(attribute.get("array"));
+    const auto bytes = std::visit([](const auto& values) -> Uint8Array {
+        using T = std::decay_t<decltype(values)>;
+        if constexpr (std::is_same_v<T, JSValue>) {
+            throw JSTypeError("Compute storage requires a native typed array");
+        } else {
+            if (T::BYTES_PER_ELEMENT != 4)
+                throw JSTypeError("Compute storage requires 32-bit array elements");
+            return Uint8Array(values.buffer, double(std::size_t(values.byteOffset)),
+                              double(std::size_t(values.byteLength)));
+        }
+    }, array.storage());
+    const auto byteLength = bytes.size();
+    if (byteLength > computeLimits.maxStorageBufferRange)
+        throw std::out_of_range("Storage attribute exceeds maxStorageBufferRange");
+
+    using Range = std::pair<std::size_t, std::size_t>;
+    std::vector<Range> uploads;
+    if (!creating && previousSize != byteLength)
+        throw std::invalid_argument("Cannot resize an uploaded compute storage attribute");
+    const auto ranges = attribute.get("updateRanges");
+    if (creating || ranges.get("length").strictEquals(0)) {
+        uploads.emplace_back(0, byteLength);
+    } else {
+        const auto arrayLength = byteLength / 4;
+        const auto rangeCount = ranges.get("length").toNumber();
+        for (double i = 0; i < rangeCount; ++i) {
+            const auto range = ranges.get(JSValue(i));
+            const auto first = computeComponentIndex(range.get("start"), arrayLength);
+            const auto count = computeComponentIndex(range.get("count"), arrayLength - first);
+            uploads.emplace_back(first * 4, count * 4);
+        }
+    }
+
+    const std::uint32_t empty = 0;
+    const bool indirect = attribute.get("isIndirectStorageBufferAttribute").strictEquals(true);
+    const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+        (indirect ? VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT : 0);
+    auto buffer = creating ? sharedBuffer(std::max<std::size_t>(4, byteLength), usage,
+        byteLength ? nullptr : &empty) : existing;
+    if (byteLength) {
+        void* mapped = nullptr;
+        check(api.vkMapMemory(device, buffer->memory, 0, buffer->size, 0, &mapped), "vkMapMemory(compute upload)");
+        for (const auto& [first, count] : uploads)
+            for (std::size_t i = first; i < first + count; ++i) static_cast<std::byte*>(mapped)[i] = std::byte(bytes[i]);
+        api.vkUnmapMemory(device, buffer->memory);
+    }
+
+    if (creating) {
+        const auto listener = (attribute.get("isStorageBufferAttribute").strictEquals(true) ||
+            attribute.get("isStorageInstancedBufferAttribute").strictEquals(true)) ? computeStorageDisposeListener() : JSValue{};
+        computeStorage.push_back({JSWeakValue(attribute), buffer, version, byteLength, JSWeakValue(listener)});
+        if (listener.isCallable()) {
+            try {
+                attribute.get("addEventListener").call(attribute, {"dispose", listener});
+            } catch (...) {
+                std::erase_if(computeStorage, [&](const auto& entry) { return entry.buffer == buffer; });
+                throw;
+            }
+        }
+    } else {
+        if (!ranges.get("length").strictEquals(0)) attribute.get("clearUpdateRanges").call(attribute);
+        storage = findComputeStorage(attribute);
+        if (storage != computeStorage.end() && storage->buffer == buffer) storage->version = version;
+    }
+    return buffer;
+}
+
+void dispatchCompute(std::span<const std::uint32_t> words, std::span<const VulkanCompute::StorageBinding> bindings,
+                     std::array<std::uint32_t, 3> groups, std::optional<std::uint64_t> count,
+                     const JSValue& indirect = {}) {
+    if (!queueSupportsCompute) throw std::runtime_error("The Vulkan renderer queue does not support compute");
+    if (computing || disposing) throw std::logic_error("Cannot reenter Vulkan compute submission");
+    const struct ResetComputing {
+        bool& flag;
+        ~ResetComputing() { flag = false; }
+    } reset{computing};
+    computing = true;
+
+    const auto& program = computeProgram(words);
+    const auto limits = std::to_array(computeLimits.maxComputeWorkGroupCount);
+    if (count) groups = VulkanComputeDispatchSize::fromCount(*count, program.localSize, limits);
+    for (std::size_t i = 0; i < groups.size(); ++i)
+        if (groups[i] > limits[i]) throw std::out_of_range("Compute workgroup count exceeds device limit");
+
+    const auto layouts = program.layout->setLayouts();
+    const auto& descriptions = program.layout->description().sets;
+    std::vector<const VulkanCompute::StorageBinding*> ordered;
+    for (std::size_t set = 0; set < descriptions.size(); ++set) {
+        for (const auto& entry : descriptions[set]) {
+            const auto match = std::ranges::find_if(bindings, [&](const auto& binding) {
+                return binding.set == set && binding.binding == entry.binding;
+            });
+            if (match == bindings.end()) throw std::invalid_argument("Missing compute storage binding");
+            ordered.push_back(&*match);
+        }
+    }
+    if (ordered.size() != bindings.size()) throw std::invalid_argument("Unexpected or duplicate compute storage binding");
+
+    struct DescriptorPool {
+        Impl& impl;
+        VkDescriptorPool handle = VK_NULL_HANDLE;
+        ~DescriptorPool() {
+            if (handle) impl.api.vkDestroyDescriptorPool(impl.device, handle, nullptr);
+        }
+    } pool{*this};
+    std::vector<VkDescriptorSet> sets(layouts.size());
+    if (!layouts.empty()) {
+        const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<std::uint32_t>(ordered.size())};
+        VkDescriptorPoolCreateInfo create{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+        create.maxSets = static_cast<std::uint32_t>(layouts.size());
+        create.poolSizeCount = 1;
+        create.pPoolSizes = &size;
+        check(api.vkCreateDescriptorPool(device, &create, nullptr, &pool.handle), "vkCreateDescriptorPool(compute)");
+        VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+        allocate.descriptorPool = pool.handle;
+        allocate.descriptorSetCount = create.maxSets;
+        allocate.pSetLayouts = layouts.data();
+        check(api.vkAllocateDescriptorSets(device, &allocate, sets.data()), "vkAllocateDescriptorSets(compute)");
+    }
+    std::vector<VkDescriptorBufferInfo> buffers(ordered.size());
+    std::vector<VkWriteDescriptorSet> writes(ordered.size());
+    // The same attribute may be bound multiple times. Upload once per dispatch and retain it until completion.
+    std::vector<std::pair<JSValue, BufferRef>> uploaded;
+    const auto acquireStorage = [&](const JSValue& attribute) {
+        const auto found = std::ranges::find_if(uploaded, [&](const auto& item) {
+            return item.first.strictEquals(attribute);
+        });
+        return found == uploaded.end() ?
+            uploaded.emplace_back(attribute, uploadComputeStorage(attribute)).second : found->second;
+    };
+    BufferRef indirectBuffer;
+    if (!indirect.isUndefined() && !indirect.get("isIndirectStorageBufferAttribute").strictEquals(true))
+        throw JSTypeError("Expected an IndirectStorageBufferAttribute");
+    for (std::size_t i = 0; i < ordered.size(); ++i) {
+        const auto& entry = *ordered[i];
+        const auto buffer = acquireStorage(entry.attribute);
+        buffers[i] = {buffer->buffer, 0, buffer->size};
+        auto& write = writes[i];
+        write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        write.dstSet = sets[entry.set];
+        write.dstBinding = entry.binding;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        write.pBufferInfo = &buffers[i];
+    }
+    if (!indirect.isUndefined()) {
+        // An indirect-only argument reads the resident GPU data, even for dynamic attributes.
+        const auto storage = findComputeStorage(indirect);
+        indirectBuffer = storage == computeStorage.end() ? uploadComputeStorage(indirect) : storage->buffer;
+        if (indirectBuffer->size < sizeof(VkDispatchIndirectCommand))
+            throw std::out_of_range("Indirect storage requires three workgroup counts");
+    }
+    if (!writes.empty()) api.vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
+
+    // Share the synchronous transfer command buffer and fence. Neither remains in use after a call.
+    const auto commands = textureCommandBuffer;
+    check(api.vkResetCommandBuffer(commands, 0), "vkResetCommandBuffer(compute)");
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    check(api.vkBeginCommandBuffer(commands, &begin), "vkBeginCommandBuffer(compute)");
+    VkMemoryBarrier shader{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    shader.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    shader.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    if (indirectBuffer) {
+        shader.dstAccessMask |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+        stages |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+    }
+    api.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, stages,
+                             0, 1, &shader, 0, nullptr, 0, nullptr);
+    api.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, program.pipeline);
+    if (!sets.empty()) api.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, program.layout->handle(),
+        0, static_cast<std::uint32_t>(sets.size()), sets.data(), 0, nullptr);
+    if (indirectBuffer) api.vkCmdDispatchIndirect(commands, indirectBuffer->buffer, 0);
+    else api.vkCmdDispatch(commands, groups[0], groups[1], groups[2]);
+    VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    host.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+    host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    api.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                             0, 1, &host, 0, nullptr, 0, nullptr);
+    check(api.vkEndCommandBuffer(commands), "vkEndCommandBuffer(compute)");
+    check(api.vkResetFences(device, 1, &textureFence), "vkResetFences(compute)");
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &commands;
+    check(api.vkQueueSubmit(queue, 1, &submit, textureFence), "vkQueueSubmit(compute)");
+    check(api.vkWaitForFences(device, 1, &textureFence, VK_TRUE, UINT64_MAX), "vkWaitForFences(compute)");
+}
+
+std::vector<std::byte> readComputeStorage(const JSValue& attribute, std::size_t offset, std::size_t count) {
+    if (computing || disposing) throw std::logic_error("Cannot read storage during Vulkan compute submission");
+    const auto storage = findComputeStorage(attribute);
+    if (storage == computeStorage.end()) throw std::invalid_argument("Compute storage attribute has not been uploaded");
+    if (offset > storage->byteLength) throw std::out_of_range("Storage read offset exceeds the buffer");
+    if (count == std::dynamic_extent) count = storage->byteLength - offset;
+    if (count > storage->byteLength - offset || offset % 4 || count % 4)
+        throw std::out_of_range("Storage read must be four-byte aligned and fit the buffer");
+    std::vector<std::byte> result(count);
+    if (count) {
+        void* mapped = nullptr;
+        check(api.vkMapMemory(device, storage->buffer->memory, 0, storage->buffer->size, 0, &mapped),
+              "vkMapMemory(compute read)");
+        std::memcpy(result.data(), static_cast<const std::byte*>(mapped) + offset, count);
+        api.vkUnmapMemory(device, storage->buffer->memory);
+    }
+    return result;
+}

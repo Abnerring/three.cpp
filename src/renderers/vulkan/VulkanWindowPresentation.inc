@@ -69,17 +69,22 @@ void createWindowSurface() {
 std::optional<std::pair<std::uint32_t, std::uint32_t>> windowQueueFamilies(
     VkPhysicalDevice candidate, const std::vector<VkQueueFamilyProperties>& families) {
     if (!hasExtension(enumerateDeviceExtensions(candidate), VK_KHR_SWAPCHAIN_EXTENSION_NAME)) return {};
-    std::optional<std::uint32_t> graphics, present;
+    std::optional<std::uint32_t> graphics, computeGraphics, present, combined;
     for (std::uint32_t i = 0; i < families.size(); ++i) {
         if (!families[i].queueCount) continue;
         VkBool32 supported = VK_FALSE;
         check(presentation.getSupport(candidate, i, presentation.surface, &supported),
             "vkGetPhysicalDeviceSurfaceSupportKHR");
         const bool draws = (families[i].queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0;
-        if (draws && supported) return std::pair{i, i};
+        const bool computes = (families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0;
+        if (draws && computes && supported) return std::pair{i, i};
+        if (draws && computes && !computeGraphics) computeGraphics = i;
+        if (draws && supported && !combined) combined = i;
         if (draws && !graphics) graphics = i;
         if (supported && !present) present = i;
     }
+    if (computeGraphics && present) return std::pair{*computeGraphics, *present};
+    if (combined) return std::pair{*combined, *combined};
     if (graphics && present) return std::pair{*graphics, *present};
     return {};
 }

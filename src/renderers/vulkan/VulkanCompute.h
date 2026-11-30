@@ -1,0 +1,29 @@
+#pragma once
+
+#include "core/JSValue.h"
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <span>
+#include <vector>
+
+class VulkanRenderer;
+
+// Backend interface for compute shaders emitted by node builders. Uses the same
+// device and queue as the renderer. A submission completes before returning.
+struct VulkanCompute {
+    struct StorageBinding {
+        std::uint32_t set;
+        std::uint32_t binding;
+        JSValue attribute;
+    };
+
+    static void dispatch(VulkanRenderer& renderer, std::span<const std::uint32_t> spirv,
+                         std::span<const StorageBinding> bindings, std::array<std::uint32_t, 3> groups);
+    static void dispatchCount(VulkanRenderer& renderer, std::span<const std::uint32_t> spirv,
+                              std::span<const StorageBinding> bindings, std::uint64_t count);
+    static void dispatchIndirect(VulkanRenderer& renderer, std::span<const std::uint32_t> spirv,
+                                 std::span<const StorageBinding> bindings, const JSValue& attribute);
+    static std::vector<std::byte> readStorage(VulkanRenderer& renderer, const JSValue& attribute,
+                                              std::size_t offset = 0, std::size_t count = std::dynamic_extent);
+};

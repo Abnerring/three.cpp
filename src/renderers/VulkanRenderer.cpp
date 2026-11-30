@@ -56,6 +56,8 @@
 #include "renderers/webgl/WebGLProperties.h"
 #include "renderers/vulkan/VulkanBindingCommands.h"
 #include "renderers/vulkan/VulkanBufferCommands.h"
+#include "renderers/vulkan/VulkanCompute.h"
+#include "renderers/vulkan/VulkanComputeDispatchSize.h"
 #include "renderers/vulkan/VulkanShaderModules.h"
 #include "renderers/vulkan/VulkanPipelineLayout.h"
 #include "renderers/vulkan/VulkanUniformBuffer.h"
@@ -183,7 +185,8 @@ void check(VkResult result, const char* operation) {
     X(vkCmdCopyImage) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) \
     X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) \
     X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkResetDescriptorPool) \
-    X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets)
+    X(vkAllocateDescriptorSets) X(vkUpdateDescriptorSets) X(vkCmdBindDescriptorSets) \
+    X(vkCreateComputePipelines) X(vkCmdDispatch) X(vkCmdDispatchIndirect)
 
 struct VulkanApi {
 #ifdef _WIN32
@@ -359,6 +362,8 @@ struct VulkanRenderer::Impl {
     VkDevice device = VK_NULL_HANDLE;
     VkQueue queue = VK_NULL_HANDLE;
     std::uint32_t queueFamily = 0;
+    bool queueSupportsCompute = false;
+    VkPhysicalDeviceLimits computeLimits{};
 #ifdef _WIN32
     struct WindowPresentation {
         HWND window = nullptr;
@@ -751,6 +756,22 @@ struct VulkanRenderer::Impl {
         return storage;
     }
     using BufferRef = std::shared_ptr<Buffer>;
+    struct ComputeStorage {
+        JSWeakValue attribute;
+        BufferRef buffer;
+        double version;
+        std::size_t byteLength;
+        JSWeakValue listener;
+    };
+    struct ComputeProgram {
+        std::vector<std::uint32_t> words;
+        std::array<std::uint32_t, 3> localSize{};
+        std::unique_ptr<VulkanPipelineLayout> layout;
+        VkPipeline pipeline = VK_NULL_HANDLE;
+    };
+    std::vector<ComputeStorage> computeStorage;
+    std::vector<std::unique_ptr<ComputeProgram>> computePrograms;
+    bool computing = false;
     // The command adapter owns the upload buffers independently of the decoded
     // float/uint32 draw buffers. Reads below come from mapped Vulkan memory.
     struct AttributeStorage final : VulkanBufferCommands::Storage {
@@ -1178,11 +1199,14 @@ struct VulkanRenderer::Impl {
                                   : properties.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU
                                       ? 2
                                       : 1;
-                if (score > bestScore) {
+                const bool supportsCompute = (families[i].queueFlags & VK_QUEUE_COMPUTE_BIT) != 0;
+                if (score > bestScore || (score == bestScore && supportsCompute && !queueSupportsCompute)) {
                     bestScore = score;
                     physicalDevice = candidate;
                     physicalDeviceVersion = properties.apiVersion;
                     queueFamily = i;
+                    queueSupportsCompute = supportsCompute;
+                    computeLimits = properties.limits;
 #ifdef _WIN32
                     if (windowQueues) presentation.queueFamily = windowQueues->second;
 #endif
@@ -1192,7 +1216,7 @@ struct VulkanRenderer::Impl {
                     maxTextureSize = properties.limits.maxImageDimension2D;
                     maxAnisotropy = properties.limits.maxSamplerAnisotropy;
                 }
-                break;
+                if (supportsCompute) break;
             }
         }
         if (physicalDevice == VK_NULL_HANDLE)
@@ -1213,6 +1237,7 @@ struct VulkanRenderer::Impl {
         enabled.samplerAnisotropy = supported.samplerAnisotropy;
         enabled.largePoints = supported.largePoints;
         enabled.independentBlend = supported.independentBlend;
+        enabled.robustBufferAccess = supported.robustBufferAccess;
         independentBlend = supported.independentBlend == VK_TRUE;
         largePoints = supported.largePoints == VK_TRUE;
         samplerAnisotropy = supported.samplerAnisotropy == VK_TRUE;
@@ -1472,6 +1497,7 @@ struct VulkanRenderer::Impl {
         if (device && api.vkDeviceWaitIdle)
             api.vkDeviceWaitIdle(device);
         if (device) {
+            clearComputeResources();
 #ifdef _WIN32
             destroyWindowSwapchain();
             if (presentation.acquired) api.vkDestroySemaphore(device, presentation.acquired, nullptr);
@@ -3521,7 +3547,28 @@ struct VulkanRenderer::Impl {
 #include "renderers/vulkan/VulkanManagedContext.inc"
 #include "renderers/vulkan/VulkanManagedRenderer.inc"
 #include "renderers/vulkan/VulkanWindowPresentation.inc"
+#include "renderers/vulkan/VulkanCompute.inc"
 };
+
+void VulkanCompute::dispatch(VulkanRenderer& renderer, std::span<const std::uint32_t> spirv,
+                             std::span<const StorageBinding> bindings, std::array<std::uint32_t, 3> groups) {
+    renderer.impl->dispatchCompute(spirv, bindings, groups, std::nullopt);
+}
+
+void VulkanCompute::dispatchCount(VulkanRenderer& renderer, std::span<const std::uint32_t> spirv,
+                                  std::span<const StorageBinding> bindings, std::uint64_t count) {
+    renderer.impl->dispatchCompute(spirv, bindings, {}, count);
+}
+
+void VulkanCompute::dispatchIndirect(VulkanRenderer& renderer, std::span<const std::uint32_t> spirv,
+                                     std::span<const StorageBinding> bindings, const JSValue& attribute) {
+    renderer.impl->dispatchCompute(spirv, bindings, {}, std::nullopt, attribute);
+}
+
+std::vector<std::byte> VulkanCompute::readStorage(VulkanRenderer& renderer, const JSValue& attribute,
+                                                 std::size_t offset, std::size_t count) {
+    return renderer.impl->readComputeStorage(attribute, offset, count);
+}
 
 VulkanRenderer::VulkanRenderer(const VulkanRendererParameters& parameters)
     : impl(std::make_unique<Impl>()) {

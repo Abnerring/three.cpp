@@ -349,6 +349,7 @@ target_sources(threecpp PRIVATE
     src/nodes/accessors/Batch.cpp
     src/nodes/accessors/Instance.cpp
     src/renderers/common/StorageBufferAttribute.cpp
+    src/renderers/common/IndirectStorageBufferAttribute.cpp
     src/renderers/common/StorageInstancedBufferAttribute.cpp
     src/nodes/core/SpriteUtils.cpp
     src/nodes/utils/SetNode.cpp
@@ -814,6 +815,7 @@ if(THREECPP_BUILD_VULKAN)
     set_target_properties(threecpp_spirv_reflect PROPERTIES POSITION_INDEPENDENT_CODE ON)
     add_library(threecpp_vulkan src/renderers/VulkanRenderer.cpp
         src/renderers/vulkan/VulkanBufferCommands.cpp src/renderers/vulkan/VulkanBindingCommands.cpp
+        src/renderers/vulkan/VulkanComputeDispatchSize.cpp
         src/renderers/vulkan/VulkanProgramCommands.cpp
         src/renderers/vulkan/VulkanTextureCommands.cpp
         src/renderers/vulkan/VulkanShaderCompiler.cpp
@@ -833,7 +835,8 @@ if(THREECPP_BUILD_VULKAN)
     option(THREECPP_NATIVE_ESSL "Build the pinned native ESSL compiler for source GLSL rendering" ON)
     if(THREECPP_NATIVE_ESSL)
         include(cmake/essl/NativeEssl.cmake)
-        target_sources(threecpp_vulkan PRIVATE src/renderers/vulkan/VulkanShaderCompilerESSL.cpp)
+        target_sources(threecpp_vulkan PRIVATE src/renderers/vulkan/VulkanShaderCompilerESSL.cpp
+            src/renderers/vulkan/VulkanShaderCompilerCompute.cpp)
         target_link_libraries(threecpp_vulkan PRIVATE threecpp_essl_native)
         target_compile_definitions(threecpp_vulkan PUBLIC THREECPP_HAS_NATIVE_ESSL=1)
     endif()
