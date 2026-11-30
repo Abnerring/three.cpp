@@ -1,15 +1,26 @@
+#include "cameras/OrthographicCamera.h"
 #include "core/JSGlobal.h"
 #include "core/JSJobs.h"
 #include "core/JSPromise.h"
 #include "core/NativeArray.h"
+#include "core/RenderTarget.h"
+#include "geometries/PlaneGeometry.h"
+#include "materials/nodes/MeshBasicNodeMaterial.h"
 #include "nodes/accessors/StorageBufferNode.h"
+#include "nodes/accessors/TextureNode.h"
 #include "nodes/core/IndexNode.h"
 #include "nodes/tsl/TSLBase.h"
+#include "objects/Mesh.h"
 #include "renderers/common/ReadbackBuffer.h"
 #include "renderers/common/StorageBufferAttribute.h"
 #include "renderers/webgpu/WebGPURenderer.h"
+#include "scenes/Scene.h"
+#include "textures/DataTexture.h"
+#include "textures/DepthTexture.h"
 
+#include <array>
 #include <chrono>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
@@ -265,6 +276,63 @@ void expectDetachedReadbackTarget(WebGPURenderer& renderer, const JSValue& attri
     require(emptyReason.get("name").strictEquals("TypeError"), "An empty readback still requires an attached target");
 }
 
+void expectTextureGather(WebGPURenderer& renderer) {
+    const auto tsl = nativeTSLBase();
+    const auto texture = nativeTextureNodeBinding("texture");
+    const auto center = tsl.get("vec2").call({}, {.5, .5});
+    const auto floats = nativeGlobalBinding("Float32Array");
+    const auto attribute = nativeStorageBufferAttributeConstructor().construct({1, 4, floats});
+    const auto output = nativeStorageBufferNodeBinding("storage").call({}, {attribute, "vec4", 1});
+
+    const auto expectGather = [&](const JSValue& node, const std::array<double, 4>& expected, const char* label) {
+        const auto fn = tsl.get("Fn").call({}, {JSValue::function(
+            +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+                call(call(captures[0], "element", {0}), "assign", {captures[1]});
+                return {};
+            }, {output, node})});
+        renderer.compute(call(fn.call(), "compute", {1}));
+        const auto values = floats.construct({await(renderer.getArrayBufferAsync(attribute))});
+        require(values.get("length").strictEquals(4), "Unexpected compute gather result length");
+        for (std::size_t i = 0; i < expected.size(); ++i) {
+            const double actual = values.get(JSValue(i)).toNumber();
+            if (!(std::abs(actual - expected[i]) <= 1e-6)) {
+                throw std::runtime_error(std::string(label) + " component " + std::to_string(i) +
+                    " expected " + std::to_string(expected[i]) + ", got " + std::to_string(actual));
+            }
+        }
+    };
+
+    auto bytes = nativeGlobalBinding("Uint8Array").construct({16});
+    const std::array<int, 4> greens{16, 80, 112, 176};
+    for (std::size_t i = 0; i < greens.size(); ++i) bytes.set(JSValue(i * 4 + 1), greens[i]);
+    auto color = nativeDataTextureConstructor().construct({bytes, 2, 2});
+    color.set("needsUpdate", true);
+    const auto colorGather = call(texture.call({}, {color, center}), "gather", {1});
+    expectGather(colorGather, {112. / 255., 176. / 255., 80. / 255., 16. / 255.}, "Nearest RGBA8 compute gather");
+
+    auto depth = nativeDepthTextureConstructor().construct({2, 2, FloatType});
+    depth.set("compareFunction", LessEqualCompare);
+    auto options = JSValue::object();
+    options.set("depthTexture", depth);
+    const auto target = nativeRenderTargetConstructor().construct({2, 2, options});
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
+    call(camera.get("position"), "set", {0, 0, 4});
+    auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+    material.set("fragmentNode", tsl.get("vec4").call({}, {1, 1, 1, 1}));
+    const auto geometry = nativePlaneGeometryConstructor().construct({1, 2});
+    const auto mesh = nativeMeshConstructor().construct({geometry, material});
+    call(mesh.get("position"), "set", {-.5, 0, 2});
+    const auto scene = nativeSceneConstructor().construct();
+    call(scene, "add", {mesh});
+    renderer.setRenderTarget(target);
+    renderer.render(scene, camera);
+    renderer.setRenderTarget(nullptr);
+
+    // The left column holds depth .25 and the right column retains the clear value 1.
+    const auto comparison = call(texture.call({}, {depth, center}), "compare", {.5});
+    expectGather(call(comparison, "gather"), {0, 1, 1, 0}, "Depth comparison compute gather");
+}
+
 void run(bool validation) {
     VulkanRendererParameters parameters;
     parameters.width = parameters.height = 8;
@@ -330,6 +398,7 @@ void run(bool validation) {
     expectReadbackAllocationReentry(renderer, attribute);
     expectDetachedReadbackTarget(renderer, attribute);
     expectReadbackSubmissionOrder(renderer, attribute, compute);
+    expectTextureGather(renderer);
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }
 } // namespace

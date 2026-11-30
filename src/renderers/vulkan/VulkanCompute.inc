@@ -46,7 +46,8 @@ ComputeProgram& computeProgram(std::span<const std::uint32_t> words) {
         const auto imageFormat = binding.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
             ? nodeStorageImageFormat(binding.imageFormat) : VK_FORMAT_UNDEFINED;
         program->images.push_back({binding.set, binding.binding, viewType, imageFormat,
-                                   binding.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && !binding.imageReadOnly});
+                                   binding.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && !binding.imageReadOnly,
+                                   binding.imageMultisampled});
     }
 
     const auto stage = module.pipelineStages().front();
@@ -213,6 +214,7 @@ void dispatchCompute(std::span<const std::uint32_t> words, std::span<const Vulka
         VkImageViewType viewType = VK_IMAGE_VIEW_TYPE_MAX_ENUM;
         VkFormat storageFormat = VK_FORMAT_UNDEFINED;
         bool writesImage = false;
+        bool multisampled = false;
     };
     std::vector<Binding> ordered;
     std::map<VkDescriptorType, std::uint32_t> descriptorCounts;
@@ -243,6 +245,7 @@ void dispatchCompute(std::span<const std::uint32_t> words, std::span<const Vulka
                     binding.viewType = image->viewType;
                     binding.storageFormat = image->format;
                     binding.writesImage = image->writable;
+                    binding.multisampled = image->multisampled;
                 }
                 ++textureCount;
             }
@@ -292,6 +295,9 @@ void dispatchCompute(std::span<const std::uint32_t> words, std::span<const Vulka
     uniformBuffers.reserve(uniforms.size());
     std::vector<TextureRef> dirtyMipmaps;
     std::vector<NodeTextureSnapshot> textureResources;
+    // Keep each descriptor's resource alive even if a later binding replaces its cached sampler.
+    std::vector<TextureRef> boundTextures;
+    boundTextures.reserve(textures.size());
     // The same attribute may be bound multiple times. Upload once per dispatch and retain it until completion.
     std::vector<std::pair<JSValue, BufferRef>> uploaded;
     const auto acquireStorage = [&](const JSValue& attribute) {
@@ -314,18 +320,25 @@ void dispatchCompute(std::span<const std::uint32_t> words, std::span<const Vulka
         write.descriptorType = entry.type;
         if (entry.texture) {
             const auto& texture = entry.texture->texture;
-            const auto resource = nodeTextureBinding(texture, entry.type, textureResources);
-            if (entry.type != VK_DESCRIPTOR_TYPE_SAMPLER && resource->config.viewType != entry.viewType)
-                throw std::invalid_argument("Texture image dimension does not match the compute shader");
-            if (entry.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && entry.storageFormat != resource->config.format)
-                throw std::invalid_argument("Storage texture image format does not match the compute shader");
-            // Three.js Bindings marks mipmaps dirty for every storage access, including read-only.
-            if (entry.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && resource->config.levels > 1 &&
-                texture.get("mipmapsAutoUpdate").strictEquals(true))
-                dirtyMipmaps.push_back(resource);
-            const auto view = entry.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
-                ? storageTextureView(*resource, entry.texture->mipLevel) : resource->image.view;
-            images[i] = {resource->sampler, view, resource->layout};
+            const auto& resource = boundTextures.emplace_back(
+                nodeTextureBinding(texture, entry.type, textureResources, entry.texture->comparisonSampler));
+            if (entry.type == VK_DESCRIPTOR_TYPE_SAMPLER) {
+                images[i] = {resource->sampler, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_UNDEFINED};
+            } else {
+                if (resource->config.viewType != entry.viewType ||
+                    entry.multisampled != (resource->samples > VK_SAMPLE_COUNT_1_BIT))
+                    throw std::invalid_argument("Texture image dimension or sample count does not match the compute shader");
+                VkImageView view = resource->image.view;
+                if (entry.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
+                    if (entry.storageFormat != resource->config.format)
+                        throw std::invalid_argument("Storage texture image format does not match the compute shader");
+                    // Three.js Bindings marks mipmaps dirty for every storage access, including read-only.
+                    if (resource->config.levels > 1 && texture.get("mipmapsAutoUpdate").strictEquals(true))
+                        dirtyMipmaps.push_back(resource);
+                    view = storageTextureView(*resource, entry.texture->mipLevel);
+                }
+                images[i] = {VK_NULL_HANDLE, view, resource->layout};
+            }
             write.pImageInfo = &images[i];
         } else {
             const auto buffer = entry.storage ? acquireStorage(entry.storage->attribute) :

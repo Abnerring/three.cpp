@@ -1,3 +1,9 @@
+# 2026-12-01 现代 Vulkan 纹理 gather
+
+- Vulkan 图形与计算路径接通 TSL 的普通 gather 和深度比较 gather。最近邻纹理的 gather 保留采样器。多采样深度按上游的四分量顺序钳制坐标，并读取样本 0。
+- SPIR-V 反射校验纹理维度及采样状态。计算提交保留描述符使用的资源，并同步上传写入与着色器读取。
+- Windows 节点绘制和计算的 Khronos 同步验证、两项相关 CTest 及 1,251 项移植审计通过。接下来对齐丢弃多采样附件、数组与立方体目标及显式深度的非零 mip。
+
 # 2026-12-01 现代 Vulkan 四倍 MSAA 深度纹理
 
 - 按固定版 WebGPUUtils 将目标采样数映射为 1 或 4。二维 MSAA 目标直接绑定可采样的 Vulkan 深度附件。WGSL 使用 texture_depth_multisampled_2d，普通采样和坐标读取默认使用样本 0，显式 level 指定样本索引。

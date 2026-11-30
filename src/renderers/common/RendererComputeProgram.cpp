@@ -25,6 +25,7 @@ struct CompiledProgram {
         Location image;
         std::optional<std::uint32_t> samplerBinding;
         std::uint32_t mipLevel;
+        bool comparisonSampler;
     };
     std::vector<std::uint32_t> words;
     std::vector<Location> storage;
@@ -70,7 +71,7 @@ JSValue buildRendererComputeProgram(const JSValue& computeNode, const JSValue& r
     for (const auto& resource : build.textureBindings) {
         textures.set(JSValue(program->textures.size()), resource.node);
         program->textures.push_back({{resource.group, resource.imageBinding}, resource.samplerBinding,
-                                      resource.mipLevel});
+                                      resource.mipLevel, resource.comparisonSampler});
     }
     auto result = JSValue::object();
     result.set("native", JSValue::hostObject(program, program.get(), programType));
@@ -114,7 +115,8 @@ void dispatchRendererComputeProgram(VulkanRenderer& backend, const JSValue& prog
         const auto texture = textureNodes.get(JSValue(i)).get("value");
         textures.push_back({resource.image.set, resource.image.binding, texture, resource.mipLevel});
         if (resource.samplerBinding)
-            textures.push_back({resource.image.set, *resource.samplerBinding, texture});
+            textures.push_back({resource.image.set, *resource.samplerBinding, texture, 0,
+                                resource.comparisonSampler});
     }
     if (size.type() == JSValue::Type::Number) {
         VulkanCompute::dispatchCount(backend, compiled->words, storage, dispatchCount(size, 9007199254740991.0),

@@ -99,6 +99,7 @@ TextureRef createManagedTextureResource(const TextureConfig& config,const Manage
     validateManagedTexture(config,shape,generate,settings.compare);
     const auto aspect=managedTextureAspect(config.format);
     const bool depth=aspect&VK_IMAGE_ASPECT_DEPTH_BIT;
+    const auto shaderStages=nodeTextureShaderStages();
     if(samples>VK_SAMPLE_COUNT_1_BIT &&
        (!depth||shape.target!=0x0de1||config.levels!=1||previous||!patches.empty()||generate))
         throw std::invalid_argument("Invalid multisampled depth texture allocation");
@@ -189,7 +190,7 @@ TextureRef createManagedTextureResource(const TextureConfig& config,const Manage
     barrier(image.image,0,config.levels,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
     if(previous){
         barrier(previous->image.image,0,previous->config.levels,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-            VK_ACCESS_SHADER_READ_BIT,VK_ACCESS_TRANSFER_READ_BIT,VK_PIPELINE_STAGE_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
+            VK_ACCESS_SHADER_READ_BIT,VK_ACCESS_TRANSFER_READ_BIT,shaderStages,VK_PIPELINE_STAGE_TRANSFER_BIT);
         std::vector<VkImageCopy> regions;
         for(std::uint32_t level=0;level<std::min(config.levels,previous->config.levels);++level){
             for(const auto plane:{VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_ASPECT_DEPTH_BIT,VK_IMAGE_ASPECT_STENCIL_BIT}){
@@ -202,7 +203,7 @@ TextureRef createManagedTextureResource(const TextureConfig& config,const Manage
         }
         api.vkCmdCopyImage(textureCommandBuffer,previous->image.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,image.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,std::uint32_t(regions.size()),regions.data());
         barrier(previous->image.image,0,previous->config.levels,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_ACCESS_TRANSFER_READ_BIT,VK_ACCESS_SHADER_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            VK_ACCESS_TRANSFER_READ_BIT,VK_ACCESS_SHADER_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,shaderStages);
         barrier(image.image,0,config.levels,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
     }
     for(const auto& clear:clears)clearRanges(1,&clear);
@@ -214,9 +215,9 @@ TextureRef createManagedTextureResource(const TextureConfig& config,const Manage
         blit.srcOffsets[1]={int(std::max(1u,config.width>>(level-1))),int(std::max(1u,config.height>>(level-1))),int(shape.mipDepth(level-1))};
         blit.dstOffsets[1]={int(std::max(1u,config.width>>level)),int(std::max(1u,config.height>>level)),int(shape.mipDepth(level))};
         api.vkCmdBlitImage(textureCommandBuffer,image.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,image.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,1,&blit,VK_FILTER_LINEAR);
-        barrier(image.image,level-1,1,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_ACCESS_TRANSFER_READ_BIT,VK_ACCESS_SHADER_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+        barrier(image.image,level-1,1,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_ACCESS_TRANSFER_READ_BIT,VK_ACCESS_SHADER_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,shaderStages);
     }
-    barrier(image.image,generate?config.levels-1:0,generate?1:config.levels,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    barrier(image.image,generate?config.levels-1:0,generate?1:config.levels,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,shaderStages);
     check(api.vkEndCommandBuffer(textureCommandBuffer),"vkEndCommandBuffer(managed texture)");
     check(api.vkResetFences(device,1,&textureFence),"vkResetFences(managed texture)");
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&textureCommandBuffer;

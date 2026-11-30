@@ -28,6 +28,7 @@ struct VulkanCompute {
         std::uint32_t binding;
         JSValue texture;
         std::uint32_t mipLevel = 0;
+        bool comparisonSampler = false;
     };
 
     static void dispatch(VulkanRenderer& renderer, std::span<const std::uint32_t> spirv,

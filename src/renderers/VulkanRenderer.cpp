@@ -798,6 +798,7 @@ struct VulkanRenderer::Impl {
             VkImageViewType viewType;
             VkFormat format;
             bool writable;
+            bool multisampled;
         };
         std::vector<std::uint32_t> words;
         std::array<std::uint32_t, 3> localSize{};

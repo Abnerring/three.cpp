@@ -1,7 +1,9 @@
 #include "renderers/webgpu/nodes/WGSLNodeBuilder.h"
 
 #include "constants.h"
+#include "nodes/code/ExpressionNode.h"
 #include "nodes/core/NodeBuilder.h"
+#include "nodes/core/VarNode.h"
 #include "renderers/webgpu/nodes/WGSLNodeParser.h"
 #include "renderers/webgpu/utils/WebGPUTextureUtils.h"
 
@@ -170,6 +172,24 @@ std::string nearestTextureSample(const JSValue& texture, const std::string& prop
     return textureLoad(property, texel, level, layer);
 }
 
+std::string multisampledDepthGather(const JSValue& builder, const JSValue& texture, const std::string& property,
+                                   const std::string& uv, const JSValue& offset) {
+    const auto expression = nativeExpressionNodeConstructor();
+    const auto variable = nativeVarNodeConstructor();
+    const auto extent = expression.construct({textureDimensions(texture, property, "0u"), "uvec2"});
+    const auto dimensions = call(variable.construct({extent}), "build", {builder}).toString();
+    auto coordSnippet = "vec2<i32>( floor( " + uv + " * vec2<f32>( " + dimensions + " ) - 0.5 ) )";
+    if (offset.toBoolean()) coordSnippet += " + " + offset.toString();
+    const auto coord = call(variable.construct({expression.construct({coordSnippet, "ivec2"})}), "build", {builder}).toString();
+    const auto coordMax = "vec2<i32>( " + dimensions + " ) - 1";
+    const auto load = [&](int x, int y) {
+        const auto texel = "clamp( " + coord + " + vec2<i32>( " + std::to_string(x) + ", " + std::to_string(y) +
+            " ), vec2<i32>( 0 ), " + coordMax + " )";
+        return textureLoad(property, texel, "0u", {});
+    };
+    return "vec4<f32>( " + load(0, 1) + ", " + load(1, 1) + ", " + load(1, 0) + ", " + load(0, 0) + " )";
+}
+
 bool isCustomStruct(const JSValue& uniform) {
     const auto node = uniform.get("node"), attribute = node.get("value");
     if (node.get("structTypeNode").isNull()) return false;
@@ -298,8 +318,10 @@ std::string getBindings(const JSValue& builder, std::initializer_list<const char
             }
             std::optional<std::uint32_t> sampler;
             bool comparison = false;
-            if (!storageImage && !usesTextureLoad(builder, texture)) {
-                comparison = supportsTextureComparison(builder, texture) && call(node, "isSampleCompare").toBoolean();
+            const auto gather = builder.get("_textureGatherSamplers").get(name);
+            if (!storageImage && (gather.toBoolean() || !usesTextureLoad(builder, texture))) {
+                comparison = gather.strictEquals("comparison") ||
+                    (gather.isUndefined() && supportsTextureComparison(builder, texture) && call(node, "isSampleCompare").toBoolean());
                 sampler = group.nextBinding++;
                 const auto samplerType = comparison ? "sampler_comparison" : "sampler";
                 declarations += bindingDeclaration(groupIndex, *sampler) + " var " + name + "_sampler : " + samplerType + ";\n";
@@ -441,6 +463,39 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
         const auto offset = arg(args, 5);
         if (offset.toBoolean()) coord += " + " + offset.toString();
         return "textureLoad( " + property + ", " + coord + layer + " )";
+    }
+    if (method == "generateTextureGather" || method == "generateTextureGatherCompare") {
+        requireTexture(a);
+        const auto dimension = textureDimension(a);
+        if (dimension == TextureDimension::ThreeD)
+            throw std::invalid_argument("WGSLNodeBuilder: texture gather requires a 2D texture or 2D texture array");
+        const auto property = arg(args, 1).toString();
+        const auto uv = arg(args, 2).toString();
+        const auto layer = textureLayer(dimension, arg(args, 4));
+        const auto offset = arg(args, 5);
+        const bool compare = method == "generateTextureGatherCompare";
+        if (isMultisampledDepthTexture(a)) {
+            if (compare)
+                throw std::invalid_argument("WGSLNodeBuilder: multisampled depth textures cannot use a comparison sampler");
+            return multisampledDepthGather(builder, a, property, uv, offset);
+        }
+        if (compare && !supportsTextureComparison(builder, a))
+            throw std::invalid_argument("WGSLNodeBuilder: depth comparison requires a DepthTexture with a comparison function");
+
+        // A gather needs a sampler even when ordinary sampling of this texture uses textureLoad.
+        auto samplers = builder.get("_textureGatherSamplers");
+        const auto samplerType = compare ? "comparison" : "regular";
+        const auto sampler = samplers.get(property);
+        if (!sampler.isUndefined() && !sampler.strictEquals(samplerType))
+            throw std::invalid_argument("WGSLNodeBuilder: a texture binding cannot share regular and comparison gather samplers");
+        samplers.set(property, samplerType);
+
+        const auto value = arg(args, 3).toString();
+        const auto extra = offset.toBoolean() ? ", " + offset.toString() : std::string{};
+        const auto sampleArgs = property + ", " + property + "_sampler, " + uv + layer;
+        if (compare) return "textureGatherCompare( " + sampleArgs + ", " + value + extra + " )";
+        const auto component = isDepthTexture(a) ? std::string{} : value + ", ";
+        return "textureGather( " + component + sampleArgs + extra + " )";
     }
     if (method == "generateTexture" || method == "generateTextureCompare" || method == "generateTextureLevel" ||
         method == "generateTextureBias" || method == "generateTextureGrad" ||
@@ -600,7 +655,8 @@ JSValue createBuilder(const JSValue& object, const JSValue& renderer) {
          "hasBuiltin", "getUniformFromNode", "getPropertyName", "generateArrayDeclaration", "getVar", "getVars",
          "generateConstStatement", "generateLetStatement", "getBitcastMethod", "getTernary", "getScopedArray",
          "buildFunctionCode", "getMethod", "getVertexIndex", "getFragCoord", "getFragDepth", "getFrontFacing", "getOutputStructName", "isFlipY",
-         "generateTexture", "generateTextureCompare", "generateTextureLevel", "generateTextureBias", "generateTextureGrad",
+         "generateTexture", "generateTextureCompare", "generateTextureGather", "generateTextureGatherCompare",
+         "generateTextureLevel", "generateTextureBias", "generateTextureGrad",
          "generateTextureSize", "generateTextureLoad", "generateStorageTextureLoad", "generateTextureStore"}) {
         prototype.set(name, JSValue::function(dispatch, {name, base.get("prototype")}, name, 0));
     }
@@ -610,6 +666,7 @@ JSValue createBuilder(const JSValue& object, const JSValue& renderer) {
     builder.setPrototype(prototype);
     builder.set("allowEarlyReturns", true);
     builder.set("_scopedArrays", JSValue::object(nullptr));
+    builder.set("_textureGatherSamplers", JSValue::object(nullptr));
     auto builtins = JSValue::object(nullptr);
     builtins.set("vertex", JSValue::object(nullptr));
     builtins.set("fragment", JSValue::object(nullptr));

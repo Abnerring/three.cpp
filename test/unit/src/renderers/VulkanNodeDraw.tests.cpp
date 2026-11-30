@@ -1114,6 +1114,79 @@ void runMultisampledRenderTargetDepthTexture(WebGPURenderer& renderer) {
     expectPixel(pixels, 36, 24, {255, 64, 0}, "MSAA sample 0 from cleared depth and a fixed written texel", 1);
 }
 
+void runTextureGather(WebGPURenderer& renderer) {
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
+    call(camera.get("position"), "set", {.1, 0, 4});
+    const auto tsl = nativeTSLBase();
+    const auto vec2 = tsl.get("vec2");
+    const auto center = vec2.call({}, {.5, .5});
+    const auto texture = nativeTextureNodeBinding("texture");
+
+    const auto expectGather = [&](const JSValue& node, const std::array<int, 4>& expected, const char* message) {
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        material.set("fragmentNode", node);
+        renderer.render(textureScene(material), camera);
+        const auto pixels = renderer.vulkanBackend().readPixels();
+        expectPixel(pixels, 24, 24, {std::uint8_t(expected[0]), std::uint8_t(expected[1]), std::uint8_t(expected[2])}, message, 1);
+        const auto alpha = pixels[(24 * size + 24) * 4 + 3];
+        if (std::abs(int(alpha) - expected[3]) > 1) {
+            throw std::runtime_error(std::string(message) + " expected fourth component " +
+                std::to_string(expected[3]) + ", got " + std::to_string(alpha));
+        }
+    };
+
+    const auto scene = nativeSceneConstructor().construct();
+    const auto geometry = nativePlaneGeometryConstructor().construct({1, 1});
+    const auto fragment = tsl.get("vec4").call({}, {1, 1, 1, 1});
+    // Depth rows are [.375, .875] and [.625, .125], starting at the top.
+    const auto topLeft = quad(geometry, fragment, -.4, 1.5, 0);
+    const auto topRight = quad(geometry, fragment, .6, -.5, 1);
+    const auto bottomLeft = quad(geometry, fragment, -.4, .5, 2);
+    const auto bottomRight = quad(geometry, fragment, .6, 2.5, 3);
+    topLeft.get("position").set("y", .5);
+    topRight.get("position").set("y", .5);
+    bottomLeft.get("position").set("y", -.5);
+    bottomRight.get("position").set("y", -.5);
+    call(scene, "add", {topLeft, topRight, bottomLeft, bottomRight});
+
+    for (const int samples : {0, 4}) {
+        auto depthTexture = nativeDepthTextureConstructor().construct({2, 2, FloatType});
+        if (samples == 0) depthTexture.set("compareFunction", LessEqualCompare);
+        auto options = JSValue::object();
+        options.set("samples", samples);
+        options.set("depthTexture", depthTexture);
+        const auto target = nativeRenderTargetConstructor().construct({2, 2, options});
+        renderer.setRenderTarget(target);
+        renderer.render(scene, camera);
+        renderer.setRenderTarget(nullptr);
+
+        const auto depth = texture.call({}, {depthTexture, center});
+        const auto gather = call(depth, "gather");
+        // The four components are bottom left, bottom right, top right, top left.
+        expectGather(gather, {159, 32, 223, 96}, samples == 0 ? "Depth gather" : "MSAA depth gather from sample 0");
+        if (samples == 0) {
+            expectGather(call(gather, "compare", {.625}), {255, 0, 255, 0}, "LessEqualCompare depth gather");
+        } else {
+            const auto offset = tsl.get("ivec2").call({}, {-1, 0});
+            expectGather(call(gather, "offset", {offset}), {159, 159, 96, 96}, "MSAA depth gather clamps the offset left edge");
+            const auto outside = vec2.call({}, {1.25, .5});
+            const auto right = call(texture.call({}, {depthTexture, outside}), "gather");
+            expectGather(right, {32, 32, 223, 223}, "MSAA depth gather clamps the right edge");
+        }
+    }
+
+    const auto bytes = nativeGlobalBinding("Uint8Array").construct({16});
+    setTexel(bytes, 0, {32, 16, 224});
+    setTexel(bytes, 1, {48, 80, 208});
+    setTexel(bytes, 2, {64, 112, 192});
+    setTexel(bytes, 3, {96, 176, 160});
+    auto color = nativeDataTextureConstructor().construct({bytes, 2, 2});
+    color.set("minFilter", LinearFilter);
+    color.set("magFilter", LinearFilter);
+    color.set("needsUpdate", true);
+    expectGather(call(texture.call({}, {color, center}), "gather", {1}), {112, 176, 80, 16}, "RGBA8 green channel gather");
+}
+
 void runSrgbTextureNode(WebGPURenderer& renderer, const JSValue& camera) {
     const auto bytes = nativeGlobalBinding("Uint8Array").construct({4});
     setTexel(bytes, 0, {128, 64, 192});
@@ -1176,6 +1249,7 @@ void run(bool validation) {
     runRenderTargetMipLevel(renderer, camera);
     runRenderTargetDepthTexture(renderer);
     runMultisampledRenderTargetDepthTexture(renderer);
+    runTextureGather(renderer);
     runSrgbTextureNode(renderer, camera);
     runGraphicsStorageTextures(renderer, camera);
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
