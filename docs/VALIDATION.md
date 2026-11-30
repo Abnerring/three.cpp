@@ -1,3 +1,9 @@
+# 2026-12-01 Vulkan 32 位整数存储纹理
+
+- Windows GPU 验证 r32sint、rg32sint、rgba32sint、r32uint、rg32uint、rgba32uint 的计算写入、存储读取和普通采样。整数读回逐分量匹配，覆盖负值和超过 2²⁴ 的值。采样会拒绝与纹理声明分量类型不符的 internalFormat。
+- 固定版差分对照 12 种 format 与 type 组合的节点类型和 WGSL 存储绑定。四项定向 CTest、Khronos 同步验证和 1,251 项移植审计通过。
+
+
 # 2026-12-01 Vulkan 浮点和有符号归一化存储纹理
 
 - Windows GPU 测试覆盖 rgba8snorm、rgba16float、rgba32float、rg32float 和 r32float 的计算写入与读回，验证负值、超出 1 的浮点值和单通道到 vec4 的转换。另验证 rgba32float 的片元采样，以及 internalFormat 与着色器格式不匹配时拒绝绑定。

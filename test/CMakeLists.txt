@@ -1485,6 +1485,9 @@ if(THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)
 endif()
 add_executable(ThreeJsStorageTextureNodeParityProbe unit/utils/parity/StorageTextureNodeParityProbe.cpp)
 target_link_libraries(ThreeJsStorageTextureNodeParityProbe PRIVATE threecpp::threecpp)
+if(TARGET threecpp::vulkan)
+    target_link_libraries(ThreeJsStorageTextureNodeParityProbe PRIVATE threecpp::vulkan)
+endif()
 if(THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)
     add_test(NAME threecpp.threejs-storage-texture-node-parity
         COMMAND "${THREECPP_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/unit/utils/parity/compare-storage-texture-node.mjs"

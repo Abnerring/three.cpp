@@ -113,6 +113,12 @@ constexpr auto storageImageFormats = std::to_array<VulkanStorageImageFormat>({
     {"rgba32float", VK_FORMAT_R32G32B32A32_SFLOAT, SpvImageFormatRgba32f},
     {"rg32float", VK_FORMAT_R32G32_SFLOAT, SpvImageFormatRg32f, true},
     {"r32float", VK_FORMAT_R32_SFLOAT, SpvImageFormatR32f},
+    {"rgba32sint", VK_FORMAT_R32G32B32A32_SINT, SpvImageFormatRgba32i},
+    {"rg32sint", VK_FORMAT_R32G32_SINT, SpvImageFormatRg32i, true},
+    {"r32sint", VK_FORMAT_R32_SINT, SpvImageFormatR32i},
+    {"rgba32uint", VK_FORMAT_R32G32B32A32_UINT, SpvImageFormatRgba32ui},
+    {"rg32uint", VK_FORMAT_R32G32_UINT, SpvImageFormatRg32ui, true},
+    {"r32uint", VK_FORMAT_R32_UINT, SpvImageFormatR32ui},
 });
 
 // A stack camera has no owning shared_ptr. Its clipping view borrows live matrix

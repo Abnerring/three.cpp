@@ -530,6 +530,100 @@ void runStorageTextureFormats(WebGPURenderer& renderer, const JSValue& camera) {
     }
 }
 
+void runIntegerStorageTextureFormats(WebGPURenderer& renderer) {
+    struct FormatCase {
+        int format;
+        int channels;
+        const char* signedType;
+        const char* unsignedType;
+    };
+    constexpr FormatCase formats[] = {
+        {RedIntegerFormat, 1, "int", "uint"},
+        {RGIntegerFormat, 2, "ivec2", "uvec2"},
+        {RGBAIntegerFormat, 4, "ivec4", "uvec4"},
+    };
+    constexpr std::array<std::int64_t, 4> signedValues{-16777217, 2147483647, -2147483647, 33554435};
+    constexpr std::array<std::int64_t, 4> unsignedValues{16777217, 4294967295LL, 2147483651LL, 33554437};
+    const auto tsl = nativeTSLBase();
+    const auto storeTexel = tsl.get("uvec2").call({}, {1, 0});
+    const auto loadTexel = tsl.get("ivec2").call({}, {1, 0});
+    const auto sampleUV = tsl.get("vec2").call({}, {.625, .5});
+
+    for (const bool isUnsigned : {false, true}) {
+        const auto& expected = isUnsigned ? unsignedValues : signedValues;
+        const auto arrayCtor = nativeGlobalBinding(isUnsigned ? "Uint32Array" : "Int32Array");
+        const auto scalarCtor = tsl.get(isUnsigned ? "uint" : "int");
+        Args components;
+        for (const auto value : expected) components.push_back(scalarCtor.call({}, {value}));
+        const auto texelValue = tsl.get(isUnsigned ? "uvec4" : "ivec4").call({}, components);
+
+        for (const auto& format : formats) {
+            auto texture = nativeStorageTextureConstructor().construct({2, 1});
+            texture.set("format", format.format);
+            texture.set("type", isUnsigned ? UnsignedIntType : IntType);
+            texture.set("generateMipmaps", false);
+            const auto write = tsl.get("Fn").call({}, {JSValue::function(
+                +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+                    const auto store = nativeStorageTextureNodeBinding("textureStore").call({}, captures);
+                    call(store, "toWriteOnly");
+                    return {};
+                }, {texture, storeTexel, texelValue})});
+            renderer.compute(call(write.call(), "compute", {1}));
+
+            const auto attribute = nativeStorageBufferAttributeConstructor().construct({2, format.channels, arrayCtor});
+            const auto elementType = isUnsigned ? format.unsignedType : format.signedType;
+            const auto result = nativeStorageBufferNodeBinding("storage").call({}, {attribute, elementType, 2});
+            const auto read = tsl.get("Fn").call({}, {JSValue::function(
+                +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+                    const auto image = nativeStorageTextureNodeBinding("storageTexture").call({}, {captures[0]});
+                    call(image, "toReadOnly");
+                    call(call(captures[1], "element", {0}), "assign", {call(image, "load", {captures[2]})});
+                    return {};
+                }, {texture, result, loadTexel})});
+            renderer.compute(call(read.call(), "compute", {1}));
+            const auto sample = tsl.get("Fn").call({}, {JSValue::function(
+                +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+                    const auto sample = nativeTextureNodeBinding("texture").call({}, {captures[0], captures[2]});
+                    call(call(captures[1], "element", {1}), "assign", {sample});
+                    return {};
+                }, {texture, result, sampleUV})});
+            renderer.compute(call(sample.call(), "compute", {1}));
+
+            const auto values = arrayCtor.construct({await(renderer.getArrayBufferAsync(attribute))});
+            require(values.get("length").strictEquals(2 * format.channels), "Integer texture readback has the wrong length");
+            for (int i = 0; i < 2 * format.channels; ++i) {
+                const auto value = expected[i % format.channels];
+                const auto actual = values.get(JSValue(i));
+                if (!actual.strictEquals(value)) {
+                    throw std::runtime_error(std::string(elementType) +
+                        (i < format.channels ? " storage load" : " texture sample") + " channel " +
+                        std::to_string(i % format.channels) + " expected " + std::to_string(value) + ", got " + actual.toString());
+                }
+            }
+        }
+    }
+
+    auto mismatched = nativeStorageTextureConstructor().construct({1, 1});
+    mismatched.set("format", RedIntegerFormat);
+    mismatched.set("type", IntType);
+    mismatched.set("internalFormat", "r32uint");
+    const auto attribute = nativeStorageBufferAttributeConstructor().construct({1, 1, nativeGlobalBinding("Int32Array")});
+    const auto result = nativeStorageBufferNodeBinding("storage").call({}, {attribute, "int", 1});
+    const auto sample = tsl.get("Fn").call({}, {JSValue::function(
+        +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+            const auto sample = nativeTextureNodeBinding("texture").call({}, {captures[0], captures[2]});
+            call(call(captures[1], "element", {0}), "assign", {sample});
+            return {};
+        }, {mismatched, result, sampleUV})});
+    bool rejected = false;
+    try {
+        renderer.compute(call(sample.call(), "compute", {1}));
+    } catch (const std::invalid_argument& error) {
+        rejected = std::string_view(error.what()).find("sampled component type") != std::string_view::npos;
+    }
+    require(rejected, "An unsigned storage texture was accepted as a signed sampled image");
+}
+
 void runSrgbTextureNode(WebGPURenderer& renderer, const JSValue& camera) {
     const auto bytes = nativeGlobalBinding("Uint8Array").construct({4});
     setTexel(bytes, 0, {128, 64, 192});
@@ -584,6 +678,7 @@ void run(bool validation) {
     runComputeTextureMipmaps(renderer, camera);
     runExplicitStorageMipLevels(renderer, camera);
     runStorageTextureFormats(renderer, camera);
+    runIntegerStorageTextureFormats(renderer);
     runSrgbTextureNode(renderer, camera);
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }

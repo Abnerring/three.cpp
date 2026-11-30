@@ -1,3 +1,10 @@
+# 2026-12-01 Vulkan 32 位整数存储纹理
+
+二维 StorageTexture 支持 R、RG、RGBA 的有符号和无符号 32 位格式，兼容固定版的普通格式常量与 IntegerFormat 常量。普通整数采样使用 textureLoad，保留分量的有符号性和整数精度。图像格式与采样分量类型不符时拒绝提交。
+
+Windows Vulkan 验证覆盖 6 种格式的写入、存储读取和普通采样，包括负值、边界值和超过 2²⁴ 的整数。固定版差分覆盖 12 种格式与类型组合。下一批接入三维和数组存储纹理的 Vulkan 分配与绑定。
+
+
 # 2026-12-01 Vulkan 浮点和有符号归一化存储纹理
 
 二维 StorageTexture 增加 rgba8snorm、rgba16float、rgba32float、rg32float 和 r32float。WGSL 按纹理的 format 与 type 声明格式，图像分配尊重 internalFormat，Vulkan 提交核对实际图像和反射格式是否一致。float32 节点采样使用 textureLoad，rg32float 需要 shaderStorageImageExtendedFormats。

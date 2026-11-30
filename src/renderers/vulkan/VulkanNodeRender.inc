@@ -376,9 +376,16 @@ TextureRef nodeStorageTextureImage(const JSValue& texture, NodeDataTexture& entr
         entry.image = createTextureResource(config, {}, {}, true, false, true);
         entry.version = version;
     }
-    if (sampled && entry.image->storageMipmapsDirty && texture.get("mipmapsAutoUpdate").strictEquals(true) &&
-        (texture.get("generateMipmaps").strictEquals(true) || texture.get("mipmaps").get("length").toBoolean()))
-        generateNodeStorageMipmaps(*entry.image);
+    if (sampled) {
+        const auto type = texture.get("type");
+        const auto imageType = entry.image->config.type;
+        if (type.strictEquals(IntType) != (imageType == IntType) ||
+            type.strictEquals(UnsignedIntType) != (imageType == UnsignedIntType))
+            throw std::invalid_argument("Storage texture image format does not match the sampled component type");
+        if (entry.image->storageMipmapsDirty && texture.get("mipmapsAutoUpdate").strictEquals(true) &&
+            (texture.get("generateMipmaps").strictEquals(true) || texture.get("mipmaps").get("length").toBoolean()))
+            generateNodeStorageMipmaps(*entry.image);
+    }
     return entry.image;
 }
 

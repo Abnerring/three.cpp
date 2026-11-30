@@ -43,7 +43,9 @@ bool isStorage(std::string_view type) {
     return type == "storageBuffer" || type == "indirectStorageBuffer";
 }
 
-bool usesTextureLoad(const JSValue& texture) {
+bool usesTextureLoad(const JSValue& builder, const JSValue& texture) {
+    if (!call(builder, "getComponentTypeFromTexture", {texture}).strictEquals("float"))
+        return true;
     // The backend does not expose WebGPU's optional float32-filterable feature.
     if (texture.get("isStorageTexture").strictEquals(true) && texture.get("type").strictEquals(FloatType))
         return true;
@@ -231,14 +233,14 @@ std::string getBindings(const JSValue& builder, std::initializer_list<const char
                 mipLevel = static_cast<std::uint32_t>(level);
             }
             std::optional<std::uint32_t> sampler;
-            if (!storageImage && !usesTextureLoad(texture)) {
+            if (!storageImage && !usesTextureLoad(builder, texture)) {
                 sampler = group.nextBinding++;
                 declarations += bindingDeclaration(groupIndex, *sampler) + " var " + name + "_sampler : sampler;\n";
             }
             const auto image = group.nextBinding++;
             const auto type = storageImage ?
                 "texture_storage_2d<" + std::string(storageFormat) + ", " + storageTextureAccess(node, stage) + ">" :
-                "texture_2d<f32>";
+                "texture_2d<" + typeName(call(builder, "getComponentTypeFromTexture", {texture}).toString()) + ">";
             declarations += bindingDeclaration(groupIndex, image) + " var " + name + " : " + type + ";\n";
             textureBindings->push_back({groupIndex, image, sampler, node, mipLevel});
         } else if (isStorage(inputType)) {
@@ -378,7 +380,7 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
         if (depth.toBoolean()) throw std::invalid_argument("WGSLNodeBuilder: texture arrays are not supported yet");
         const auto level = method == "generateTextureLevel" ? arg(args, 3).toString() : "0";
         const bool fragment = builder.get("shaderStage").strictEquals("fragment");
-        const bool load = usesTextureLoad(a);
+        const bool load = usesTextureLoad(builder, a);
         if ((method == "generateTextureBias" || method == "generateTextureGrad") && (!fragment || load))
             throw std::invalid_argument("WGSLNodeBuilder: texture bias and gradient require filterable fragment textures");
         if (load) return nearestTextureSample(a, property, coord, level, offset);
