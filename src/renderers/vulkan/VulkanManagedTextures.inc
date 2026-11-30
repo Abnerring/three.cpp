@@ -365,7 +365,19 @@ void initializeManagedTextureCommands(){
     limits.maxTextureSize=int(std::min(properties.limits.maxImageDimension2D,std::uint32_t(INT32_MAX)));
     limits.maxCubeMapSize=int(std::min(properties.limits.maxImageDimensionCube,std::uint32_t(INT32_MAX)));
     limits.max3DTextureSize=int(std::min(properties.limits.maxImageDimension3D,std::uint32_t(INT32_MAX)));
-    limits.maxArrayLayers=int(std::min(properties.limits.maxImageArrayLayers,std::uint32_t(INT32_MAX)));limits.maxSamples=1;
+    limits.maxArrayLayers=int(std::min(properties.limits.maxImageArrayLayers,std::uint32_t(INT32_MAX)));
+    // WebGLTextures requests the same sample count independently for each
+    // attachment. Keep their supported counts aligned before rounding up.
+    constexpr auto depth24=0x81a6u,rgba8=0x8058u,rgba16f=0x881au;
+    auto commonSamples=managedRenderbufferSamples(depth24);
+    const auto rgbaSamples=managedRenderbufferSamples(rgba8);
+    const bool floatColor=managedFloatColorSupported();
+    const auto floatSamples=floatColor?managedRenderbufferSamples(rgba16f):std::vector<int>{};
+    std::erase_if(commonSamples,[&](int count){
+        return std::ranges::find(rgbaSamples,count)==rgbaSamples.end()||
+            (floatColor&&std::ranges::find(floatSamples,count)==floatSamples.end());
+    });
+    limits.maxSamples=commonSamples.empty()?0:commonSamples.front();
     limits.maxRenderbufferSize=int(std::min(properties.limits.maxFramebufferWidth,properties.limits.maxFramebufferHeight));
     limits.maxColorAttachments=int(properties.limits.maxColorAttachments);limits.maxDrawBuffers=int(properties.limits.maxFragmentOutputAttachments);
     const std::weak_ptr<Lifecycle> weak=lifecycle;
@@ -378,7 +390,16 @@ void initializeManagedTextureCommands(){
     },[weak]()->std::shared_ptr<VulkanTextureCommands::RenderbufferStorage>{
         const auto token=weak.lock();if(!token||!token->owner)throw JSTypeError("Native Vulkan renderbuffer owner has been retired");
         return std::make_shared<ManagedRenderbufferStorage>(token);
-    },limits);
+    },limits,[weak](const VulkanTextureCommands::Blit& command){
+        const auto token=weak.lock();
+        if(!token||!token->owner)throw JSTypeError("Native Vulkan framebuffer owner has been retired");
+        return token->owner->blitManagedFramebuffer(command);
+    },[weak,floatColor,commonSamples=std::move(commonSamples)](std::uint32_t format){
+        const auto token=weak.lock();
+        if(!token||!token->owner)throw JSTypeError("Native Vulkan renderbuffer owner has been retired");
+        if(format==depth24||format==rgba8||(floatColor&&format==rgba16f))return commonSamples;
+        return token->owner->managedRenderbufferSamples(format);
+    });
 }
 TextureRef managedSampledTexture(std::uint32_t unit,std::uint32_t target){
     if(!managedTextureCommands)throw std::logic_error("Native Vulkan texture commands have not been initialized");

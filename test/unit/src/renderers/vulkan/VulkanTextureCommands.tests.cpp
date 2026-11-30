@@ -336,6 +336,151 @@ TEST_CASE("Native renderbuffers allocate actual storage and expose original hand
     call(f.gl,"deleteRenderbuffer",{other});REQUIRE(f.commands.boundRenderbuffer().isNull());REQUIRE(call(f.gl,"isRenderbuffer",{other}).strictEquals(false));
     REQUIRE_THROWS_AS(f.commands.renderbufferStorage(other),JSTypeError);REQUIRE(call(f.gl,"getError").strictEquals(0));
 }
+TEST_CASE("Framebuffer blits pass independent read and draw routes to the device","[vulkan-texture-commands]"){
+    VulkanTextureCommands::Blit last;
+    std::vector<std::uint32_t> drawBuffers;
+    int blits=0;
+    std::uint32_t deviceError=0;
+    VulkanTextureCommands commands(
+        []{return std::make_shared<Memory>();},
+        []{return std::make_shared<FramebufferMemory>();},
+        []{return std::make_shared<RenderbufferMemory>();},
+        {},[&](const VulkanTextureCommands::Blit& operation){
+            ++blits;
+            last=operation;
+            drawBuffers.assign(operation.drawBuffers.begin(),operation.drawBuffers.end());
+            last.drawBuffers={};
+            return deviceError;
+        });
+    const auto gl=commands.object();
+    const auto source=call(gl,"createFramebuffer"),destination=call(gl,"createFramebuffer");
+    const auto color=call(gl,"createRenderbuffer");
+    call(gl,"bindRenderbuffer",{0x8d41,color});
+    call(gl,"renderbufferStorage",{0x8d41,0x8058,8,8});
+    call(gl,"bindFramebuffer",{0x8ca8,source});
+    call(gl,"framebufferRenderbuffer",{0x8ca8,0x8ce1,0x8d41,color});
+    call(gl,"readBuffer",{0x8ce1});
+
+    const auto texture=call(gl,"createTexture");
+    call(gl,"bindTexture",{0x0de1,texture});
+    call(gl,"texStorage2D",{0x0de1,1,0x8058,8,8});
+    call(gl,"bindFramebuffer",{0x8ca9,destination});
+    call(gl,"framebufferTexture2D",{0x8ca9,0x8ce2,0x0de1,texture,0});
+    call(gl,"drawBuffers",{list({0,0,0x8ce2})});
+    REQUIRE(call(gl,"getError").strictEquals(0));
+
+    const Args copy={1,2,5,6,6,5,2,1,0x4000,0x2600};
+    call(gl,"blitFramebuffer",copy);
+    REQUIRE(blits==1);
+    REQUIRE(last.source==std::array<int,4>{1,2,5,6});
+    REQUIRE(last.destination==std::array<int,4>{6,5,2,1});
+    REQUIRE(last.mask==0x4000);
+    REQUIRE(last.filter==0x2600);
+    REQUIRE(last.read==commands.framebufferStorage(source));
+    REQUIRE(last.draw==commands.framebufferStorage(destination));
+    REQUIRE(last.readBuffer==0x8ce1);
+    REQUIRE(drawBuffers==std::vector<std::uint32_t>{0,0,0x8ce2});
+    const auto sourceStorage=std::dynamic_pointer_cast<FramebufferMemory>(last.read);
+    REQUIRE(sourceStorage->renderbuffers.at(last.readBuffer)==commands.renderbufferStorage(color));
+    REQUIRE(call(gl,"getError").strictEquals(0));
+
+    // Set the draw route first, then swap only the read binding during WebIDL conversion.
+    call(gl,"bindFramebuffer",{0x8ca9,source});
+    call(gl,"drawBuffers",{list({0,0x8ce1})});
+    REQUIRE(call(gl,"getParameter",{0x8caa}).sameValue(source));
+    auto filter=JSValue::object();
+    filter.set("valueOf",JSValue::function(+[](const JSValue&,const Args&,const Args& capture)->JSValue{
+        call(capture[0],"bindFramebuffer",{0x8ca8,capture[1]});
+        call(capture[0],"readBuffer",{0x8ce2});
+        return 0x2600;
+    },{gl,destination}));
+    auto swap=copy;
+    swap.back()=filter;
+    call(gl,"blitFramebuffer",swap);
+    REQUIRE(blits==2);
+    REQUIRE(last.read==commands.framebufferStorage(destination));
+    REQUIRE(last.draw==commands.framebufferStorage(source));
+    REQUIRE(last.readBuffer==0x8ce2);
+    REQUIRE(drawBuffers==std::vector<std::uint32_t>{0,0x8ce1});
+    REQUIRE(call(gl,"getParameter",{0x8ca6}).sameValue(source));
+    REQUIRE(call(gl,"getParameter",{0x8caa}).sameValue(destination));
+
+    call(gl,"bindFramebuffer",{0x8ca9,nullptr});
+    deviceError=0x0502;
+    call(gl,"blitFramebuffer",copy);
+    REQUIRE(blits==3);
+    REQUIRE(last.read==commands.framebufferStorage(destination));
+    REQUIRE_FALSE(last.draw);
+    REQUIRE(drawBuffers==std::vector<std::uint32_t>{0x0405});
+    REQUIRE(call(gl,"getError").strictEquals(0x0502));
+
+    // Validation errors must never dispatch a device operation.
+    for(const auto& [args,error]:std::initializer_list<std::pair<Args,int>>{
+        {{0,0,8,8,0,0,8,8,0x4000,0x1234},0x0500},
+        {{0,0,8,8,0,0,8,8,1,0x2600},0x0501},
+        {{0,0,8,8,0,0,8,8,0x0100,0x2601},0x0502},
+        {{std::numeric_limits<int>::min(),0,0,8,0,0,8,8,0x4000,0x2600},0x0501}
+    }){
+        call(gl,"blitFramebuffer",args);
+        REQUIRE(call(gl,"getError").strictEquals(error));
+    }
+    call(gl,"bindFramebuffer",{0x8ca8,call(gl,"createFramebuffer")});
+    call(gl,"blitFramebuffer",copy);
+    REQUIRE(call(gl,"getError").strictEquals(0x0506));
+    REQUIRE(blits==3);
+    REQUIRE(call(gl,"getError").strictEquals(0));
+    commands.shutdown();
+}
+TEST_CASE("Multisample renderbuffers use per-format sample counts and retain committed allocation on errors","[vulkan-texture-commands]"){
+    VulkanTextureCommands::Limits limits;
+    limits.maxSamples=8;
+    VulkanTextureCommands commands(
+        []{return std::make_shared<Memory>();},{},
+        []{return std::make_shared<RenderbufferMemory>();},
+        limits,{},[](std::uint32_t format){
+            if(format==0x8058)return std::vector<int>{2,16,8,0,4,2};
+            if(format==0x81a6)return std::vector<int>{2,4};
+            return std::vector<int>{};
+        });
+    const auto gl=commands.object();
+    REQUIRE(gl.get("MAX_SAMPLES").strictEquals(0x8d57));
+    REQUIRE(call(gl,"getParameter",{0x8d57}).strictEquals(8));
+    const auto query=[&](int format){
+        const auto array=call(gl,"getInternalformatParameter",{0x8d41,format,0x80a9});
+        REQUIRE(array.get("constructor").get("name").strictEquals("Int32Array"));
+        std::vector<int> values;
+        for(int i=0;i<array.get("length").toNumber();++i)
+            values.push_back(static_cast<int>(array.get(std::to_string(i)).toNumber()));
+        return values;
+    };
+    const auto colorCounts=query(0x8058),depthCounts=query(0x81a6);
+    REQUIRE(colorCounts==std::vector<int>{8,4,2});
+    REQUIRE(depthCounts==std::vector<int>{4,2});
+    REQUIRE(query(0x8d7c).empty());
+    REQUIRE(call(gl,"getInternalformatParameter",{0x8d41,0x8058,0x8d57}).isNull());
+    REQUIRE(call(gl,"getError").strictEquals(0x0500));
+
+    const auto renderbuffer=call(gl,"createRenderbuffer");
+    call(gl,"bindRenderbuffer",{0x8d41,renderbuffer});
+    const auto storage=std::dynamic_pointer_cast<RenderbufferMemory>(commands.renderbufferStorage(renderbuffer));
+    const auto parameter=[&](int name){return call(gl,"getRenderbufferParameter",{0x8d41,name});};
+    call(gl,"renderbufferStorageMultisample",{0x8d41,3,0x8058,7,5});
+    REQUIRE(storage->allocations.size()==1);
+    REQUIRE(storage->allocations.back().samples==4);
+    REQUIRE(parameter(0x8cab).strictEquals(4));
+
+    call(gl,"renderbufferStorageMultisample",{0x8d41,5,0x81a6,16,16});
+    REQUIRE(call(gl,"getError").strictEquals(0x0501));
+    storage->failAllocation=true;
+    REQUIRE_THROWS_AS(call(gl,"renderbufferStorageMultisample",{0x8d41,8,0x8058,9,9}),JSRangeError);
+    REQUIRE(storage->allocations.size()==1);
+    REQUIRE(parameter(0x8d44).strictEquals(0x8058));
+    REQUIRE(parameter(0x8d42).strictEquals(7));
+    REQUIRE(parameter(0x8d43).strictEquals(5));
+    REQUIRE(parameter(0x8cab).strictEquals(4));
+    REQUIRE(call(gl,"getError").strictEquals(0));
+    commands.shutdown();
+}
 TEST_CASE("Framebuffer renderbuffer attachments retain detached generations and share depth stencil identity","[vulkan-texture-commands]"){
     Fixture f;auto r=call(f.gl,"createRenderbuffer"),frame=call(f.gl,"createFramebuffer");
     call(f.gl,"bindRenderbuffer",{0x8d41,r});call(f.gl,"renderbufferStorage",{0x8d41,0x88f0,4,4});const auto weak=f.renderbuffers.back();

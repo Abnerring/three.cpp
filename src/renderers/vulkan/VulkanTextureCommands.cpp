@@ -26,9 +26,12 @@ constexpr const char* renderbufferTag="VulkanTextureCommands.Renderbuffer";
 constexpr std::uint32_t texture2D=0x0de1,textureCube=0x8513,texture3D=0x806f,textureArray=0x8c1a;
 constexpr std::uint32_t firstFace=0x8515,lastFace=0x851a,texture0=0x84c0;
 constexpr std::uint32_t invalidEnum=0x0500,invalidValue=0x0501,invalidOperation=0x0502,outOfMemory=0x0505;
+constexpr std::uint32_t invalidFramebufferOperation=0x0506,framebufferComplete=0x8cd5;
 constexpr std::uint32_t framebuffer=0x8d40,drawFramebuffer=0x8ca9,readFramebuffer=0x8ca8;
 constexpr std::uint32_t renderbufferTarget=0x8d41,colorAttachment0=0x8ce0,depthAttachment=0x8d00,stencilAttachment=0x8d20,depthStencilAttachment=0x821a;
 constexpr std::uint32_t backBuffer=0x0405;
+constexpr std::uint32_t colorBufferBit=0x4000,depthBufferBit=0x0100,stencilBufferBit=0x0400;
+constexpr std::uint32_t nearest=0x2600,linear=0x2601,samplesParameter=0x80a9;
 struct State;
 struct Level { int width=0,height=0,depth=1;std::uint32_t internalFormat=0; };
 struct Texture {
@@ -80,6 +83,8 @@ struct State {
     VulkanTextureCommands::Factory factory;
     VulkanTextureCommands::FramebufferFactory framebufferFactory;
     VulkanTextureCommands::RenderbufferFactory renderbufferFactory;
+    VulkanTextureCommands::BlitFramebuffer blitFramebuffer;
+    VulkanTextureCommands::RenderbufferSamples renderbufferSamples;
     VulkanTextureCommands::Limits limits;
     // Descriptor limits can exceed a million units. Only bound units belong in
     // the ownership graph; querying or unbinding an empty unit allocates none.
@@ -96,10 +101,13 @@ struct State {
     int packAlignment=4;
     std::uint32_t activeUnit=0;
     std::uint64_t nextGeneration=1;
-    std::array<bool,6> errors{};
+    std::array<bool,invalidFramebufferOperation-invalidEnum+1> errors{};
     bool closed=false;
-    State(VulkanTextureCommands::Factory f,VulkanTextureCommands::FramebufferFactory fb,VulkanTextureCommands::RenderbufferFactory rb,VulkanTextureCommands::Limits l)
-        :factory(std::move(f)),framebufferFactory(std::move(fb)),renderbufferFactory(std::move(rb)),limits(l){}
+    State(VulkanTextureCommands::Factory f,VulkanTextureCommands::FramebufferFactory fb,
+          VulkanTextureCommands::RenderbufferFactory rb,VulkanTextureCommands::Limits l,
+          VulkanTextureCommands::BlitFramebuffer blit,VulkanTextureCommands::RenderbufferSamples samples)
+        :factory(std::move(f)),framebufferFactory(std::move(fb)),renderbufferFactory(std::move(rb)),
+         blitFramebuffer(std::move(blit)),renderbufferSamples(std::move(samples)),limits(l){}
     void requireOpen()const {if(closed)throw JSTypeError("Vulkan texture commands are shut down");}
     void error(std::uint32_t value){errors[value-invalidEnum]=true;}
     std::uint32_t getError(){for(std::size_t i=0;i<errors.size();++i)if(errors[i]){errors[i]=false;return invalidEnum+std::uint32_t(i);}return 0;}
@@ -109,6 +117,7 @@ struct State {
         for(const auto& weak:textures)if(auto t=weak.lock()){t->deleted=true;t->storage.reset();}
         for(const auto& weak:renderbuffers)if(auto r=weak.lock()){r->deleted=true;r->storage.reset();}
         bindings.clear();draw={};read={};renderbuffer={};textures.clear();framebuffers.clear();renderbuffers.clear();factory={};framebufferFactory={};renderbufferFactory={};
+        blitFramebuffer={};renderbufferSamples={};
     }
     ~State(){close();}
 };
@@ -431,6 +440,32 @@ JSValue attachTexture(const std::shared_ptr<State>& c,const Args& a,bool layered
     }
     ++f->revision;return {};
 }
+std::vector<int> sampleCounts(State& c,std::uint32_t format){
+    const auto query=c.renderbufferSamples;
+    if(!query)return {};
+    auto counts=query(format);
+    c.requireOpen();
+    std::erase_if(counts,[&](int samples){return samples<=0||samples>c.limits.maxSamples;});
+    std::sort(counts.begin(),counts.end(),std::greater<>{});
+    counts.erase(std::unique(counts.begin(),counts.end()),counts.end());
+    return counts;
+}
+JSValue internalformatParameter(const std::shared_ptr<State>& c,const Args& a){
+    requireArgs(a,3);
+    const auto target=unsignedInteger(a[0]);
+    const auto format=unsignedInteger(a[1]);
+    const auto pname=unsignedInteger(a[2]);
+    c->requireOpen();
+    const auto bits=renderbufferFormat(format);
+    if(target!=renderbufferTarget||pname!=samplesParameter||!bits||format==0x84f9){
+        c->error(invalidEnum);
+        return nullptr;
+    }
+    const auto counts=bits->integer?std::vector<int>{}:sampleCounts(*c,format);
+    Int32Array result(counts.size());
+    result.set(counts);
+    return NativeArray_detail::wrap(result);
+}
 JSValue allocateRenderbuffer(const std::shared_ptr<State>& c,const Args& a,bool multisample){
     requireArgs(a,multisample?5:4);const auto target=unsignedInteger(a[0]);
     const int samples=multisample?integer(a[1]):0;const auto format=unsignedInteger(a[multisample?2:1]);
@@ -439,10 +474,17 @@ JSValue allocateRenderbuffer(const std::shared_ptr<State>& c,const Args& a,bool 
     const auto bits=renderbufferFormat(format);if(!bits){c->error(invalidEnum);return {};}
     if(width<0||height<0||width>c->limits.maxRenderbufferSize||height>c->limits.maxRenderbufferSize||samples<0||samples>c->limits.maxSamples){c->error(invalidValue);return {};}
     if(samples>0&&(bits->integer||format==0x84f9)){c->error(invalidOperation);return {};}
-    const auto r=c->renderbuffer.renderbuffer;if(!r||r->deleted||!r->storage){c->error(invalidOperation);return {};}
     const auto actualFormat=format==0x84f9?0x88f0u:format;
-    try{r->storage->allocate(actualFormat,width,height,samples);}catch(const std::bad_alloc&){c->requireOpen();c->error(outOfMemory);return {};}
-    c->requireOpen();r->internalFormat=actualFormat;r->width=width;r->height=height;r->samples=samples;r->allocated=true;return {};
+    auto actualSamples=samples;
+    if(samples>0&&c->renderbufferSamples){
+        const auto counts=sampleCounts(*c,actualFormat);
+        const auto supported=std::lower_bound(counts.rbegin(),counts.rend(),samples);
+        if(supported==counts.rend()){c->error(invalidValue);return {};}
+        actualSamples=*supported;
+    }
+    const auto r=c->renderbuffer.renderbuffer;if(!r||r->deleted||!r->storage){c->error(invalidOperation);return {};}
+    try{r->storage->allocate(actualFormat,width,height,actualSamples);}catch(const std::bad_alloc&){c->requireOpen();c->error(outOfMemory);return {};}
+    c->requireOpen();r->internalFormat=actualFormat;r->width=width;r->height=height;r->samples=actualSamples;r->allocated=true;return {};
 }
 JSValue renderbufferParameter(const std::shared_ptr<State>& c,const Args& a){
     requireArgs(a,2);const auto target=unsignedInteger(a[0]),pname=unsignedInteger(a[1]);c->requireOpen();
@@ -491,6 +533,56 @@ JSValue readBuffer(const std::shared_ptr<State>& c,const Args& a){
     }else{
         if(value==backBuffer){c->error(invalidOperation);return {};}
         framebufferRevisionAvailable(*f);f->readBuffer=value;++f->revision;
+    }
+    return {};
+}
+JSValue blit(const std::shared_ptr<State>& c,const Args& a){
+    requireArgs(a,10);
+    VulkanTextureCommands::Blit operation;
+    for(std::size_t i=0;i<4;++i)operation.source[i]=integer(a[i]);
+    for(std::size_t i=0;i<4;++i)operation.destination[i]=integer(a[i+4]);
+    operation.mask=unsignedInteger(a[8]);
+    operation.filter=unsignedInteger(a[9]);
+    c->requireOpen();
+    if(operation.filter!=nearest&&operation.filter!=linear){c->error(invalidEnum);return {};}
+    if(operation.mask&~(colorBufferBit|depthBufferBit|stencilBufferBit)){c->error(invalidValue);return {};}
+    for(const auto* rectangle:{&operation.source,&operation.destination}){
+        for(std::size_t axis=0;axis<2;++axis){
+            const auto extent=std::int64_t((*rectangle)[axis+2])-(*rectangle)[axis];
+            if(std::abs(extent)>std::numeric_limits<int>::max()){c->error(invalidValue);return {};}
+        }
+    }
+    if(operation.filter==linear&&(operation.mask&(depthBufferBit|stencilBufferBit))){
+        c->error(invalidOperation);
+        return {};
+    }
+    const auto read=c->read.framebuffer;
+    const auto draw=c->draw.framebuffer;
+    operation.read=read?read->storage:nullptr;
+    operation.draw=draw?draw->storage:nullptr;
+    operation.readBuffer=read?read->readBuffer:c->defaultReadBuffer;
+    const auto drawBuffers=draw?draw->drawBuffers:c->defaultDrawBuffers;
+    operation.drawBuffers=drawBuffers;
+    if((read&&(!operation.read||operation.read->status(readFramebuffer)!=framebufferComplete))||
+       (draw&&(!operation.draw||operation.draw->status(drawFramebuffer)!=framebufferComplete))){
+        c->requireOpen();
+        c->error(invalidFramebufferOperation);
+        return {};
+    }
+    c->requireOpen();
+    if(!operation.mask)return {};
+    const auto copy=c->blitFramebuffer;
+    if(!copy)throw JSTypeError("Vulkan framebuffer blit is not installed");
+    try{
+        const auto error=copy(operation);
+        c->requireOpen();
+        if(error){
+            if(error<invalidEnum||error>invalidFramebufferOperation)throw std::logic_error("Invalid Vulkan framebuffer blit error");
+            c->error(error);
+        }
+    }catch(const std::bad_alloc&){
+        c->requireOpen();
+        c->error(outOfMemory);
     }
     return {};
 }
@@ -546,9 +638,11 @@ JSValue command(const JSValue&,const Args& a,const Args& captures){
     if(name=="pixelStorei")return pixelStore(*c,a);
     if(name=="renderbufferStorage"||name=="renderbufferStorageMultisample")return allocateRenderbuffer(c,a,name=="renderbufferStorageMultisample");
     if(name=="getRenderbufferParameter")return renderbufferParameter(c,a);
+    if(name=="getInternalformatParameter")return internalformatParameter(c,a);
     if(name=="framebufferRenderbuffer")return attachRenderbuffer(c,a);
     if(name=="drawBuffers")return drawBuffers(c,a);
     if(name=="readBuffer")return readBuffer(c,a);
+    if(name=="blitFramebuffer")return blit(c,a);
     if(name=="getFramebufferAttachmentParameter")return attachmentParameter(c,a);
     if(name=="getParameter"){requireArgs(a,1);const auto pname=unsignedInteger(a[0]);c->requireOpen();return getParameter(*c,pname);}
     if(name=="texStorage2D"||name=="texStorage3D")return storageCommand(c,a,name=="texStorage3D");
@@ -637,10 +731,14 @@ VulkanTextureCommands::VulkanTextureCommands(Factory factory,FramebufferFactory 
     :VulkanTextureCommands(std::move(factory),std::move(framebuffers),Limits{}){}
 VulkanTextureCommands::VulkanTextureCommands(Factory factory,FramebufferFactory framebuffers,Limits limits)
     :VulkanTextureCommands(std::move(factory),std::move(framebuffers),{},limits){}
-VulkanTextureCommands::VulkanTextureCommands(Factory factory,FramebufferFactory framebuffers,RenderbufferFactory renderbuffers,Limits limits):object_(JSValue::object()){
+VulkanTextureCommands::VulkanTextureCommands(Factory factory,FramebufferFactory framebuffers,RenderbufferFactory renderbuffers,Limits limits)
+    :VulkanTextureCommands(std::move(factory),std::move(framebuffers),std::move(renderbuffers),limits,{}){}
+VulkanTextureCommands::VulkanTextureCommands(Factory factory,FramebufferFactory framebuffers,RenderbufferFactory renderbuffers,Limits limits,
+                                             BlitFramebuffer blitFramebuffer,RenderbufferSamples renderbufferSamples):object_(JSValue::object()){
     if(!factory)throw std::invalid_argument("Vulkan texture storage factory is required");
     if(limits.maxTextureUnits<=0||limits.maxTextureSize<=0||limits.maxCubeMapSize<=0||limits.max3DTextureSize<=0||limits.maxArrayLayers<=0||limits.maxSamples<0||limits.maxRenderbufferSize<=0||limits.maxColorAttachments<=0||limits.maxColorAttachments>32||limits.maxDrawBuffers<=0||limits.maxDrawBuffers>limits.maxColorAttachments)throw std::invalid_argument("Invalid Vulkan texture limits");
-    auto c=std::make_shared<State>(std::move(factory),std::move(framebuffers),std::move(renderbuffers),limits);state_=JSValue::hostObject(c,c.get(),stateTag);
+    auto c=std::make_shared<State>(std::move(factory),std::move(framebuffers),std::move(renderbuffers),limits,
+                                   std::move(blitFramebuffer),std::move(renderbufferSamples));state_=JSValue::hostObject(c,c.get(),stateTag);
     state_.setInternalSlot("textureBindings",JSValue::object(nullptr));state_.setInternalSlot("drawFramebuffer",nullptr);state_.setInternalSlot("readFramebuffer",nullptr);
     state_.setInternalSlot("renderbuffer",nullptr);
     static const auto hooks=[]{auto h=std::make_shared<JSHostObjectHooks>();h->nativeOwnership=+[](const JSValue& v){
@@ -655,6 +753,7 @@ VulkanTextureCommands::VulkanTextureCommands(Factory factory,FramebufferFactory 
         {"texParameteri",3},{"texParameterf",3},{"generateMipmap",1},
         {"createFramebuffer",0},{"bindFramebuffer",2},{"deleteFramebuffer",1},{"isFramebuffer",1},{"framebufferTexture2D",5},{"framebufferTextureLayer",5},{"checkFramebufferStatus",1},
         {"createRenderbuffer",0},{"bindRenderbuffer",2},{"deleteRenderbuffer",1},{"isRenderbuffer",1},{"renderbufferStorage",4},{"renderbufferStorageMultisample",5},{"framebufferRenderbuffer",4},{"getRenderbufferParameter",2},{"getFramebufferAttachmentParameter",3},
+        {"getInternalformatParameter",3},
         {"compressedTexImage2D",7},{"compressedTexImage3D",8},{"compressedTexSubImage2D",8},{"compressedTexSubImage3D",10},
         {"copyTexSubImage2D",8},{"copyTexSubImage3D",9},{"copyTexImage2D",8},{"blitFramebuffer",10},{"invalidateFramebuffer",2},{"drawBuffers",1},{"readBuffer",1},{"readPixels",7}})
         property(object_,name,JSValue::function(command,{state_,name},name,arity));
@@ -829,6 +928,7 @@ void defineEnums(JSValue object){
         {"RENDERBUFFER_DEPTH_SIZE",0x8D54},
         {"RENDERBUFFER_STENCIL_SIZE",0x8D55},
         {"RENDERBUFFER_SAMPLES",0x8CAB},
+        {"SAMPLES",samplesParameter},
         {"REPEAT",0x2901},
         {"RG",0x8227},
         {"RG16F",0x822F},

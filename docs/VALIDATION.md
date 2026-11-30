@@ -1,3 +1,10 @@
+# 2026-12-01 传统 Vulkan 多重采样与透射
+
+- Windows CMake 构建通过。七组 GPU CTest 通过，覆盖单面和双面透射、两次解析间的纹理采样、四倍颜色解析、默认帧缓冲像素读回，以及光照、渲染目标、深度纹理、VSM、环境背景和 PMREM 回归。
+- Vulkan 命令层 29 项测试、454 条断言通过，覆盖采样数查询和取整、READ/DRAW 绑定、错误与失败后的存储保留。固定上游审计及 5 项审计测试通过，模块计数不变。
+- 完整核心 CTest 已启动。GPU 测试未启用 Vulkan 验证层。深度和模板解析、MRT 及通用读回仍待实现。
+- 证据保存在 D:/Temp/surui/threecpp-transmission-{targets-build,ctest,command-final}.log。
+
 # 2026-12-01 传统环境贴图和 PMREM
 
 - 全景背景 Vulkan 读回 5 次通过。覆盖两个相机方向、源版本变更后的缓存复用和源销毁后的重建。

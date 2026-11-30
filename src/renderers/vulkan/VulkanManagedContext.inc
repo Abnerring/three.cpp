@@ -78,7 +78,18 @@ JSValue managedGLParameter(std::uint32_t name) {
         case 0x8a2f:return double(limits.maxDescriptorSetUniformBuffers);
         case 0x8a30:return double(limits.maxUniformBufferRange);
         case 0x8a34:return double(limits.minUniformBufferOffsetAlignment);
-        case 0x80a9:case 0x80a8:return 0; // The actual screen framebuffer is single-sampled.
+        case 0x80a9:case 0x80a8:{ // SAMPLES, SAMPLE_BUFFERS
+            const auto handle=managedTextureCommands->boundFramebuffer(0x8ca9);
+            if(handle.isNull())return 0;
+            const auto framebuffer=std::dynamic_pointer_cast<ManagedFramebufferStorage>(managedTextureCommands->framebufferStorage(handle));
+            if(!framebuffer)return 0;
+            for(const auto& [point,attachment]:framebuffer->attachments){
+                if(!attachment.renderbuffer||!attachment.renderbuffer->image)continue;
+                const auto samples=attachment.renderbuffer->image->glSamples;
+                if(samples>0)return name==0x80a9?samples:1;
+            }
+            return 0;
+        }
         case 0x0d57:return managedFramebufferStencilBits();
         case 0x0d56:return managedFramebufferDepthBits();
         case 0x0b72:return managedGLFixed.depthWrite;

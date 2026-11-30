@@ -1,3 +1,9 @@
+# 2026-12-01 传统 Vulkan 物理材质透射
+
+固定上游 `11738a9d55e502fb484cefffcea3a66dc44e9fe9`。Vulkan 使用实际格式能力分配颜色和深度样本，并把采样数纳入渲染通道与管线。原版透射流程独立绑定 READ 和 DRAW，将多采样颜色解析到可采样纹理。双面材质在第一次解析后绘制背面，并再次解析和生成 mip。单采样颜色 blit 可写入默认帧缓冲，屏幕读回随操作更新。
+
+验证见 VALIDATION.md。下一步接通普通 WebGLRenderTarget 默认请求的深度解析，再继续模板、多颜色附件、读回和后处理。
+
 # 2026-12-01 传统 Vulkan 全景背景和 PMREM
 
 固定上游 `11738a9d55e502fb484cefffcea3a66dc44e9fe9`。全景背景在 `56d8479c` 接通原版 WebGLEnvironments 和 WebGLCubeRenderTarget，五次 GPU 像素读回覆盖方向、缓存及销毁重建。

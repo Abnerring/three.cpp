@@ -80,6 +80,7 @@
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <exception>
 #include <stdexcept>
@@ -174,7 +175,7 @@ void check(VkResult result, const char* operation) {
                                         X(vkCmdDrawIndexed) X(vkCmdCopyImageToBuffer)              \
                                             X(vkCreateFence) X(vkDestroyFence) X(vkResetFences)    \
                                                 X(vkQueueSubmit) X(vkWaitForFences) \
-    X(vkCreateSampler) X(vkDestroySampler) X(vkCmdCopyBufferToImage) X(vkCmdBlitImage) \
+    X(vkCreateSampler) X(vkDestroySampler) X(vkCmdCopyBufferToImage) X(vkCmdBlitImage) X(vkCmdResolveImage) \
     X(vkCmdCopyImage) X(vkCmdClearColorImage) X(vkCmdClearDepthStencilImage) \
     X(vkCreateDescriptorSetLayout) X(vkDestroyDescriptorSetLayout) \
     X(vkCreateDescriptorPool) X(vkDestroyDescriptorPool) X(vkResetDescriptorPool) \
@@ -357,7 +358,7 @@ struct VulkanRenderer::Impl {
     VkPhysicalDeviceMemoryProperties memoryProperties{};
     VkFormat depthFormat = VK_FORMAT_UNDEFINED;
     VkRenderPass renderPass = VK_NULL_HANDLE;
-    std::unordered_map<std::uint64_t, VkRenderPass> targetRenderPasses;
+    std::map<std::array<std::uint32_t, 3>, VkRenderPass> targetRenderPasses;
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
     std::unique_ptr<VulkanShaderModules> shaderModules;
     std::unique_ptr<VulkanPipelineLayout> reflectedLayout;
@@ -419,6 +420,7 @@ struct VulkanRenderer::Impl {
         VkSampler sampler = VK_NULL_HANDLE;
         Image color, depth;
         VkFormat colorFormat = VK_FORMAT_R8G8B8A8_UNORM;
+        VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
         VkFramebuffer framebuffer = VK_NULL_HANDLE;
         VkImageView faceView = VK_NULL_HANDLE;
         VkFramebuffer faceFramebuffer = VK_NULL_HANDLE;
@@ -471,11 +473,12 @@ struct VulkanRenderer::Impl {
                               std::uint32_t targetHeight, std::uint32_t layers) const {
         colorPixelBytes(format);
         requireColorFeatures(format, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
-            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT);
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT);
         VkImageFormatProperties limits{};
         const auto result = api.vkGetPhysicalDeviceImageFormatProperties(physicalDevice,
             format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL,
-            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
             layers == 6 ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0, &limits);
         if (result == VK_ERROR_FORMAT_NOT_SUPPORTED)
             throw std::logic_error("Vulkan device does not support that render target image configuration");
@@ -2437,7 +2440,8 @@ struct VulkanRenderer::Impl {
     // renderer's current one; zero means "use the active size", as every call site does.
     void createImage(Image& result, VkFormat format, VkImageUsageFlags usage,
                      VkImageAspectFlags aspect, std::uint32_t layers = 1,
-                     std::uint32_t imageWidth = 0, std::uint32_t imageHeight = 0) {
+                     std::uint32_t imageWidth = 0, std::uint32_t imageHeight = 0,
+                     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT) {
         if (imageWidth == 0) imageWidth = width;
         if (imageHeight == 0) imageHeight = height;
         VkImageCreateInfo create{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
@@ -2446,7 +2450,7 @@ struct VulkanRenderer::Impl {
         create.extent = {imageWidth, imageHeight, 1};
         create.mipLevels = 1;
         create.arrayLayers = layers;
-        create.samples = VK_SAMPLE_COUNT_1_BIT;
+        create.samples = samples;
         create.tiling = VK_IMAGE_TILING_OPTIMAL;
         create.usage = usage;
         create.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -2549,7 +2553,7 @@ struct VulkanRenderer::Impl {
         try {
         createImage(target->color, colorFormat,
                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                        VK_IMAGE_USAGE_SAMPLED_BIT,
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                     VK_IMAGE_ASPECT_COLOR_BIT, targetLayerCount, targetWidth, targetHeight);
         createImage(target->depth, depthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
                     VK_IMAGE_ASPECT_DEPTH_BIT, 1, targetWidth, targetHeight);
@@ -2619,12 +2623,14 @@ struct VulkanRenderer::Impl {
         return active->nativeRenderPass ? active->nativeRenderPass : renderPassFor(active->colorFormat);
     }
     VkRenderPass renderPassFor(VkFormat colorFormat) { return renderPassFor(colorFormat, depthFormat); }
-    VkRenderPass renderPassFor(VkFormat colorFormat, VkFormat attachmentDepth) {
-        const auto passKey = std::uint64_t(colorFormat) | (std::uint64_t(attachmentDepth) << 32);
+    VkRenderPass renderPassFor(VkFormat colorFormat, VkFormat attachmentDepth,
+                               VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT) {
+        const std::array<std::uint32_t, 3> passKey{std::uint32_t(colorFormat), std::uint32_t(attachmentDepth),
+                                                   std::uint32_t(samples)};
         if (const auto found = targetRenderPasses.find(passKey); found != targetRenderPasses.end()) return found->second;
         VkAttachmentDescription attachments[2]{};
         attachments[0].format = colorFormat;
-        attachments[0].samples = VK_SAMPLE_COUNT_1_BIT;
+        attachments[0].samples = samples;
         attachments[0].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
         attachments[0].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         attachments[0].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;

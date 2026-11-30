@@ -1,5 +1,6 @@
 #pragma once
 #include "core/JSValue.h"
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -61,9 +62,23 @@ class VulkanTextureCommands {
     using Factory=std::function<std::shared_ptr<Storage>()>;
     using FramebufferFactory=std::function<std::shared_ptr<FramebufferStorage>()>;
     using RenderbufferFactory=std::function<std::shared_ptr<RenderbufferStorage>()>;
+    struct Blit {
+        std::array<int,4> source{},destination{}; // x0, y0, x1, y1
+        std::uint32_t mask=0,filter=0;
+        // Null storage selects the default framebuffer.
+        std::shared_ptr<FramebufferStorage> read,draw;
+        std::uint32_t readBuffer=0;
+        std::span<const std::uint32_t> drawBuffers;
+    };
+    // Return NO_ERROR on success, or a GL error for an invalid GPU operation.
+    using BlitFramebuffer=std::function<std::uint32_t(const Blit&)>;
+    // Return the supported multisample counts for this GL renderbuffer format.
+    using RenderbufferSamples=std::function<std::vector<int>(std::uint32_t internalFormat)>;
     explicit VulkanTextureCommands(Factory factory,FramebufferFactory framebuffers={});
     VulkanTextureCommands(Factory factory,FramebufferFactory framebuffers,Limits limits);
     VulkanTextureCommands(Factory factory,FramebufferFactory framebuffers,RenderbufferFactory renderbuffers,Limits limits);
+    VulkanTextureCommands(Factory factory,FramebufferFactory framebuffers,RenderbufferFactory renderbuffers,Limits limits,
+                          BlitFramebuffer blitFramebuffer,RenderbufferSamples renderbufferSamples={});
     JSValue object() const;
     // Sampling snapshots resolve the actual handle selected by native bindTexture,
     // independently of texture UUID/id, source objects, or uploaded pixel copies.
