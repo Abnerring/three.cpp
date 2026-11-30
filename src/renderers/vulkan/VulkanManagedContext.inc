@@ -305,15 +305,21 @@ JSValue managedNativeGL(const std::string& name,const std::vector<JSValue>& args
         const auto colorMask=managedGLFixed.nativeColorMask;
         if((mask&0x4000)&&colorMask&&colorMask!=15)throw std::logic_error("Vulkan clear with a partial color mask is not implemented");
         std::optional<std::uint32_t> stencilClear;
+        std::uint32_t partialStencilMask=0;
         if(mask&0x0400){
             const auto bits=managedFramebufferStencilBits();
             const auto availableMask=std::uint32_t((std::uint64_t{1}<<bits)-1);
             const auto writeMask=managedGLFixed.nativeStencilFront.writeMask&availableMask;
-            if(writeMask&&writeMask!=availableMask)
-                throw std::logic_error("Vulkan clear with a partial stencil write mask is not implemented");
-            if(writeMask)stencilClear=std::uint32_t(managedGLClearStencil)&availableMask;
+            if(writeMask) {
+                stencilClear=std::uint32_t(managedGLClearStencil)&availableMask;
+                if(writeMask!=availableMask)partialStencilMask=writeMask;
+            }
         }
         if(!ensureManagedRecording())return {};
+        if(partialStencilMask) {
+            clearManagedStencilMasked(*stencilClear,partialStencilMask);
+            stencilClear.reset();
+        }
         clearAttachments((mask&0x4000)&&colorMask&&managedFramebufferColorOutput,(mask&0x0100)&&managedGLFixed.depthWrite,
             activeClearColor,activeClearAlpha,false,true,managedGLClearDepth,stencilClear);
         if(managedRenderDepth==0){endFrame();clearManagedProgramFrame();}

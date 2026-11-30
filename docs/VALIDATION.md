@@ -1,3 +1,9 @@
+# 2026-12-01 Vulkan 打包深度模板纹理和模板掩码清除
+
+- Windows CMake 构建通过。四倍 MSAA 打包纹理解析、D24S8 分区上传与模板比较、D32FS8 分配与深度采样、部分模板写掩码清除均有 GPU 像素验证。完整深度纹理组通过，覆盖 423 条断言及 65 次渲染。
+- 其他八组 CTest 通过，包括命令层错误与存储保留、透射、阴影、环境和渲染目标。固定上游审计维持 1,251 个模块，0 个 AST 解析错误。Windows GPU 测试未启用 Vulkan 验证层。
+- 日志位于 D:/Temp/surui/threecpp-packed-depth-{build-final,textures-final,regression}.log。regression 日志中的旧测试失败已由 textures-final 日志中的重跑覆盖。
+
 # 2026-12-01 传统 Vulkan 多采样深度和模板解析
 
 - Windows CMake 构建通过。新增 GPU 测试覆盖四倍 MSAA 目标的深度纹理采样、单采样模板清除和比较，以及打包深度和模板 renderbuffer 的四倍解析后模板比较。八组已有回归通过。此次 GPU 测试未启用 Vulkan 验证层。

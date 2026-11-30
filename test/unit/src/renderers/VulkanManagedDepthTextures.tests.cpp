@@ -154,6 +154,90 @@ void nativeDepthUploadAndOrdinarySampling(bool validation){
     layer.verify();
 }
 
+void packedDepthStencilUpload(bool validation){
+    std::cout<<"packedDepthStencilUpload"<<std::endl;
+    VulkanRenderer renderer({64,64,validation});
+    Validation layer(renderer,validation);
+    linear(renderer);
+    auto facade=renderer.object();
+    const auto gl=call(facade,"getContext"),view=camera();
+    constexpr unsigned texture2D=0x0de1,framebuffer=0x8d40,depthStencilAttachment=0x821a;
+    constexpr unsigned depthStencil=0x84f9,packedUint=0x84fa,packedFloat=0x8dad,depth32fStencil8=0x8cad;
+    const auto makeDepth=[](unsigned type){
+        return nativeDepthTextureConstructor().construct({
+            2,1,type,UVMapping,ClampToEdgeWrapping,ClampToEdgeWrapping,NearestFilter,NearestFilter,1,DepthStencilFormat
+        });
+    };
+    const auto makeTarget=[](JSValue depth){
+        return nativeWebGLRenderTargetConstructor().construct({2,1,fields({
+            {"depthTexture",depth},{"stencilBuffer",true},{"magFilter",NearestFilter},{"minFilter",NearestFilter}
+        })});
+    };
+    const auto packedHandle=[&](unsigned depthBits){
+        require(call(gl,"checkFramebufferStatus",{framebuffer}).strictEquals(0x8cd5),"packed depth texture framebuffer is complete");
+        require(call(gl,"getParameter",{gl.get("DEPTH_BITS")}).strictEquals(depthBits)&&
+            call(gl,"getParameter",{gl.get("STENCIL_BITS")}).strictEquals(8),"packed framebuffer exposes the requested depth and stencil precision");
+        require(call(gl,"getFramebufferAttachmentParameter",{framebuffer,depthStencilAttachment,0x8cd0}).strictEquals(0x1702),
+            "DEPTH_STENCIL_ATTACHMENT identifies a GL texture");
+        return call(gl,"getFramebufferAttachmentParameter",{framebuffer,depthStencilAttachment,0x8cd1});
+    };
+
+    const auto depth=makeDepth(UnsignedInt248Type),destination=makeTarget(depth);
+    clearDepth(facade,gl,destination,.9);
+    const auto handle=packedHandle(24),version=depth.get("version");
+    bind(facade);
+    call(gl,"activeTexture",{0x84c0});
+    call(gl,"bindTexture",{texture2D,handle});
+    // The second upload must preserve both aspects of the texel written by the first.
+    call(gl,"texSubImage2D",{texture2D,0,0,0,1,1,depthStencil,packedUint,NativeArray_detail::wrap(Uint32Array{0x40000035u})});
+    call(gl,"texSubImage2D",{texture2D,0,1,0,1,1,depthStencil,packedUint,NativeArray_detail::wrap(Uint32Array{0xc00000cau})});
+    noError(gl,"two public D24S8 subimage uploads succeed");
+
+    bind(facade,destination);
+    require(packedHandle(24).sameValue(handle)&&depth.get("version").sameValue(version),
+        "native subimage uploads preserve the attachment handle and source version");
+    facade.set("autoClearDepth",false);
+    facade.set("autoClearStencil",false);
+    const auto filter=[](unsigned color,unsigned reference){
+        return mesh(nativeMeshBasicMaterialConstructor().construct({fields({
+            {"color",color},{"depthTest",false},{"depthWrite",false},{"stencilWrite",true},
+            {"stencilFunc",EqualStencilFunc},{"stencilRef",reference},{"stencilFuncMask",0xff},{"stencilWriteMask",0}
+        })}));
+    };
+    render(renderer,scene({filter(0xff0000,0x35),filter(0x00ff00,0xca)}),view);
+    facade.set("autoClearDepth",true);
+    facade.set("autoClearStencil",true);
+    const auto probe=raw(
+        "precision highp float;uniform highp sampler2D depthMap;uniform sampler2D colorMap;in vec2 vUv;out vec4 result;"
+        "void main(){result=vec4(texture(depthMap,vUv).r,texture(colorMap,vUv).rg,1.);}",
+        fields({{"depthMap",uniform(depth)},{"colorMap",uniform(destination.get("texture"))}}));
+    sample(renderer,probe,view);
+    expect(renderer,{64,255,0},"first D24S8 subimage retains depth .25 and stencil 0x35",16);
+    expect(renderer,{191,0,255},"second D24S8 subimage stores depth .75 and stencil 0xca",48);
+    noError(gl,"D24S8 sampling and stencil comparisons leave no GL error");
+
+    const auto floatDepth=makeDepth(FloatType),floatTarget=makeTarget(floatDepth);
+    clearDepth(facade,gl,floatTarget,.625);
+    require(packedHandle(32).isObject(),"canonical float depth texture allocates a D32FS8 attachment without source pixels");
+    sample(renderer,ordinary(floatDepth),view);
+    expect(renderer,{159,159,159},"sampler2D reads the depth aspect of a cleared D32FS8 attachment");
+    noError(gl,"D32FS8 attachment allocation, clear and sampling leave no GL error");
+
+    // Use a mutable GL texture to isolate the upload restriction from immutable target storage.
+    const auto rawTexture=call(gl,"createTexture"),pixels=NativeArray_detail::wrap(Uint32Array{0x3f200000u,0x35u});
+    call(gl,"activeTexture",{0x84c0});
+    call(gl,"bindTexture",{texture2D,rawTexture});
+    call(gl,"texImage2D",{texture2D,0,depth32fStencil8,1,1,0,depthStencil,packedFloat,pixels});
+    require(call(gl,"getError").strictEquals(0x0502),"D32FS8 texImage2D rejects a non-null client array");
+    call(gl,"texImage2D",{texture2D,0,depth32fStencil8,1,1,0,depthStencil,packedFloat,nullptr});
+    noError(gl,"D32FS8 texImage2D accepts allocation with null data");
+    call(gl,"texSubImage2D",{texture2D,0,0,0,1,1,depthStencil,packedFloat,pixels});
+    require(call(gl,"getError").strictEquals(0x0500),"D32FS8 texSubImage2D rejects the packed float type");
+    call(gl,"deleteTexture",{rawTexture});
+    noError(gl,"packed depth testing leaves no pending GL error");
+    layer.verify();
+}
+
 void comparisonFunctionsAndSamplerLifetime(bool validation){
     std::cout<<"comparisonFunctionsAndSamplerLifetime"<<std::endl;VulkanRenderer renderer({64,64,validation});Validation layer(renderer,validation);linear(renderer);
     auto facade=renderer.object(),gl=call(facade,"getContext"),view=camera(),depth=depthTexture(32,32),destination=target(depth);
@@ -190,6 +274,56 @@ void meshWritesDepthWithoutColor(bool validation){
     bind(facade,noDepth);render(renderer,scene({near,far}),view);require(call(gl,"getParameter",{0x0d56}).strictEquals(0),"depthBuffer false exposes zero depth bits");
     sample(renderer,paint(0xffffff,noDepth.get("texture")),view);expect(renderer,{0,255,0},"depthBuffer false lets the farther later mesh overwrite color");
     noError(gl,"mesh depth writes and depthBuffer=false color rendering finish without GL errors");layer.verify();
+}
+
+void maskedStencilClear(bool validation) {
+    VulkanRenderer renderer({64,64,validation});
+    Validation layer(renderer,validation);
+    linear(renderer);
+    auto facade=renderer.object(),gl=call(facade,"getContext"),view=camera();
+    const auto destination=nativeWebGLRenderTargetConstructor().construct(
+        {32,32,fields({{"stencilBuffer",true}})});
+    bind(facade,destination);
+    require(call(gl,"getParameter",{0x0d57}).strictEquals(8),"target exposes eight stencil bits");
+
+    call(facade,"setClearColor",{0x0000ff,1});
+    call(gl,"clearDepth",{.25});
+    call(facade.get("state").get("buffers").get("stencil"),"setClear",{0xa5});
+    call(facade,"clear",{true,true,true});
+    call(gl,"enable",{0x0c11});
+    call(gl,"scissor",{0,0,16,32});
+    call(gl,"viewport",{0,0,1,1});
+    call(gl,"stencilMaskSeparate",{0x0404,0x0f});
+    call(gl,"stencilMaskSeparate",{0x0405,0xf0});
+    call(gl,"clearStencil",{0x3c});
+    call(gl,"clear",{0x0400});
+    require(call(gl,"getParameter",{0x0b98}).strictEquals(0x0f) &&
+            call(gl,"getParameter",{0x8ca5}).strictEquals(0xf0),
+        "masked clear keeps the native front and back masks");
+    call(gl,"disable",{0x0c11});
+    call(gl,"viewport",{0,0,32,32});
+
+    const auto material=[](unsigned color,int reference,bool depthTest) {
+        return nativeMeshBasicMaterialConstructor().construct({fields({
+            {"color", color}, {"depthTest", depthTest}, {"depthWrite", false},
+            {"stencilWrite", true}, {"stencilWriteMask", 0}, {"stencilFunc", EqualStencilFunc},
+            {"stencilRef", reference}, {"stencilFuncMask", 0xff}
+        })});
+    };
+    auto clearMatch=mesh(material(0x00ff00,0xac,false));
+    auto originalMatch=mesh(material(0xff0000,0xa5,false));
+    auto depthProbe=mesh(material(0xffffff,0xac,true));
+    originalMatch.set("renderOrder",1);
+    depthProbe.set("renderOrder",2);
+    facade.set("autoClear",false);
+    render(renderer,scene({clearMatch,originalMatch,depthProbe}),view);
+    facade.set("autoClear",true);
+    call(gl,"clearDepth",{1});
+    sample(renderer,paint(0xffffff,destination.get("texture")),view);
+    expect(renderer,{255,0,0},"pixels outside the scissor retain their original stencil bits",48);
+    expect(renderer,{0,255,0},"masked clear changes only the low stencil bits across the scissor, and preserves the depth clear",16);
+    noError(gl,"masked stencil clear and subsequent draw produce no GL errors");
+    layer.verify();
 }
 
 void invalidSamplerModesAndFeedback(bool validation){
@@ -342,8 +476,8 @@ int main(int argc,char** argv){
         const auto run=[&](const char* name,auto function){if(only.empty()||only==name)function(validation);};
         run("clear",canonicalClearAndCompare);run("upload",nativeDepthUploadAndOrdinarySampling);run("compare",comparisonFunctionsAndSamplerLifetime);run("mesh",meshWritesDepthWithoutColor);run("invalid",invalidSamplerModesAndFeedback);
         run("directional",[](bool enabled){sourcePCFShadow(enabled,false);});run("spot",[](bool enabled){sourcePCFShadow(enabled,true);});
-        run("cube",cubeDepthFacesAndSampling);run("point",sourcePointPCFShadow);
-        require(only.empty()||only=="clear"||only=="upload"||only=="compare"||only=="mesh"||only=="invalid"||only=="directional"||only=="spot"||only=="cube"||only=="point","--only selects an existing depth test scenario");
+        run("cube",cubeDepthFacesAndSampling);run("point",sourcePointPCFShadow);run("stencil-mask",maskedStencilClear);run("packed-upload",packedDepthStencilUpload);
+        require(only.empty()||only=="clear"||only=="upload"||only=="compare"||only=="mesh"||only=="invalid"||only=="directional"||only=="spot"||only=="cube"||only=="point"||only=="stencil-mask"||only=="packed-upload","--only selects an existing depth test scenario");
         std::cout<<"managed depth textures assertions="<<assertions<<" renders="<<renders<<" validation_requested="<<validationRequested<<" validation_enabled="<<validationEnabled<<" validation_messages="<<validationMessages<<'\n';return 0;
     }catch(const std::exception& error){std::cerr<<"Managed depth textures failed: "<<error.what()<<'\n';return 1;}
 }

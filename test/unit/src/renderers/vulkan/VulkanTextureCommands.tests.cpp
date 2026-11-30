@@ -253,6 +253,39 @@ TEST_CASE("Vulkan generated mutable mip levels permit later subimage uploads wit
     call(f.gl,"generateMipmap",{0x806f});call(f.gl,"texSubImage3D",{0x806f,1,0,0,0,1,1,1,0x1908,0x1401,NativeArray_detail::wrap(Uint8Array(4))});
     REQUIRE(call(f.gl,"getError").strictEquals(0));REQUIRE(f.memory(volume)->uploads.back().command.level==1);
 }
+TEST_CASE("Packed depth stencil validates storage and upload before mutating the texture","[vulkan-texture-commands]"){
+    Fixture f;
+    const auto tex = f.create();
+    const auto storage = f.memory(tex);
+    const auto packedFloat = f.gl.get("FLOAT_32_UNSIGNED_INT_24_8_REV");
+    const auto packedUint = f.gl.get("UNSIGNED_INT_24_8");
+    const auto depthStencil = f.gl.get("DEPTH_STENCIL");
+    const auto data = NativeArray_detail::wrap(Uint32Array{0x40000031u, 0xc00000c4u});
+    REQUIRE(packedFloat.strictEquals(0x8dad));
+
+    call(f.gl, "texImage2D", {0x0de1, 0, 0x8cad, 1, 1, 0, depthStencil, packedFloat, data});
+    REQUIRE(call(f.gl, "getError").strictEquals(0x0502));
+    REQUIRE(storage->allocations.empty());
+    REQUIRE(f.commands.revision(tex) == 0);
+
+    call(f.gl, "texImage2D", {0x0de1, 0, 0x8cad, 1, 1, 0, depthStencil, packedFloat, nullptr});
+    REQUIRE(call(f.gl, "getError").strictEquals(0));
+    REQUIRE(storage->uploads.size() == 1);
+    REQUIRE(storage->uploads.back().command.nullData);
+    const auto revision = f.commands.revision(tex);
+    call(f.gl, "texSubImage2D", {0x0de1, 0, 0, 0, 1, 1, depthStencil, packedFloat, data});
+    REQUIRE(call(f.gl, "getError").strictEquals(0x0500));
+    call(f.gl, "texSubImage2D", {0x0de1, 0, 0, 0, 1, 1, depthStencil, packedUint, data});
+    REQUIRE(call(f.gl, "getError").strictEquals(0x0502));
+    REQUIRE(f.commands.revision(tex) == revision);
+    REQUIRE(storage->uploads.size() == 1);
+
+    call(f.gl, "texImage2D", {0x0de1, 0, 0x88f0, 2, 1, 0, depthStencil, packedUint, data});
+    REQUIRE(call(f.gl, "getError").strictEquals(0));
+    REQUIRE(storage->allocations.back().internalFormat == 0x88f0);
+    REQUIRE(storage->uploads.back().bytes.size() == 8);
+}
+
 TEST_CASE("Vulkan framebuffer attachments retain deleted texture storage until detach and report device status","[vulkan-texture-commands]"){
     Fixture f;auto t=f.allocate(),frame=call(f.gl,"createFramebuffer");const auto weak=f.created.back();
     call(f.gl,"bindFramebuffer",{0x8d40,frame});call(f.gl,"framebufferTexture2D",{0x8d40,0x8ce0,0x0de1,t,0});

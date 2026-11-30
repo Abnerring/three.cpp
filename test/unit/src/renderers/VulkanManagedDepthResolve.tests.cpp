@@ -58,6 +58,43 @@ void expectPixel(const std::vector<std::uint8_t>& pixels, int x, std::array<int,
     }
 }
 
+void renderDepthAndColor(VulkanRenderer& renderer, const JSValue& depth, const JSValue& color, const JSValue& camera) {
+    const auto sampler = nativeRawShaderMaterialConstructor().construct({fields({
+        {"glslVersion", GLSL3},
+        {"uniforms", fields({
+            {"depthMap", fields({{"value", depth}})},
+            {"colorMap", fields({{"value", color}})}
+        })},
+        {"vertexShader", R"glsl(
+precision highp float;
+in vec3 position;
+in vec2 uv;
+out vec2 vUv;
+void main() {
+    vUv = uv;
+    gl_Position = vec4(position, 1.0);
+}
+)glsl"},
+        {"fragmentShader", R"glsl(
+precision highp float;
+uniform highp sampler2D depthMap;
+uniform highp sampler2D colorMap;
+in vec2 vUv;
+out vec4 color;
+void main() {
+    float depthValue = texture(depthMap, vUv).r;
+    vec2 stripe = texture(colorMap, vUv).rg;
+    color = vec4(depthValue, stripe, 1.0);
+}
+)glsl"}
+    })});
+    const auto sampleScene = nativeSceneConstructor().construct();
+    auto quad = nativeMeshConstructor().construct({nativePlaneGeometryConstructor().construct({2, 2}), sampler});
+    quad.set("frustumCulled", false);
+    call(sampleScene, "add", {quad});
+    renderer.render(sampleScene, camera);
+}
+
 void depthResolve(bool validation) {
     VulkanRenderer renderer({screenSize, screenSize, validation});
     renderer.srgbOutput = false;
@@ -119,41 +156,7 @@ void depthResolve(bool validation) {
     require(call(gl, "getParameter", {drawBinding}).isNull() && call(gl, "getParameter", {readBinding}).isNull(),
         "Switching to the screen restores both native framebuffer bindings");
 
-    const auto sampler = nativeRawShaderMaterialConstructor().construct({fields({
-        {"glslVersion", GLSL3},
-        {"uniforms", fields({
-            {"depthMap", fields({{"value", depth}})},
-            {"colorMap", fields({{"value", target.get("texture")}})}
-        })},
-        {"vertexShader", R"glsl(
-precision highp float;
-in vec3 position;
-in vec2 uv;
-out vec2 vUv;
-void main() {
-    vUv = uv;
-    gl_Position = vec4(position, 1.0);
-}
-)glsl"},
-        {"fragmentShader", R"glsl(
-precision highp float;
-uniform highp sampler2D depthMap;
-uniform highp sampler2D colorMap;
-in vec2 vUv;
-out vec4 color;
-void main() {
-    float depthValue = texture(depthMap, vUv).r;
-    vec2 stripe = texture(colorMap, vUv).rg;
-    color = vec4(depthValue, stripe, 1.0);
-}
-)glsl"}
-    })});
-    const auto sampleScene = nativeSceneConstructor().construct();
-    auto quad = nativeMeshConstructor().construct({nativePlaneGeometryConstructor().construct({2, 2}), sampler});
-    quad.set("frustumCulled", false);
-    call(sampleScene, "add", {quad});
-    renderer.render(sampleScene, camera);
-
+    renderDepthAndColor(renderer, depth, target.get("texture"), camera);
     const auto pixels = renderer.readPixels();
     require(pixels.size() == screenSize * screenSize * 4, "The resolved texture sampler returned a complete GPU image");
     expectPixel(pixels, 16, {64, 255, 0, 255});
@@ -168,16 +171,26 @@ void main() {
     require(messages.empty(), "Multisample depth resolve emitted Vulkan validation messages");
 }
 
-void stencilMaskAndCompare(bool validation, bool multisampled) {
+enum class StencilTarget { Renderbuffer, MultisampleRenderbuffer, MultisampleTexture };
+
+void stencilMaskAndCompare(bool validation, StencilTarget attachment) {
     VulkanRenderer renderer({screenSize, screenSize, validation});
     renderer.srgbOutput = false;
     auto facade = renderer.object();
     facade.set("outputColorSpace", LinearSRGBColorSpace);
     auto gl = call(facade, "getContext");
+    const bool multisampled = attachment != StencilTarget::Renderbuffer;
+    const bool packedTexture = attachment == StencilTarget::MultisampleTexture;
     // Match the screen viewport when binding the resolved framebuffer through GL.
     const int size = multisampled ? screenSize : targetSize;
-    const auto target = nativeWebGLRenderTargetConstructor().construct({size, size,
-        fields({{"stencilBuffer", true}, {"samples", multisampled ? sampleCount : 0}})});
+    auto options = fields({{"stencilBuffer", true}, {"samples", multisampled ? sampleCount : 0}});
+    if (packedTexture) {
+        options.set("depthTexture", nativeDepthTextureConstructor().construct({
+            size, size, UnsignedInt248Type, UVMapping, ClampToEdgeWrapping, ClampToEdgeWrapping,
+            NearestFilter, NearestFilter, 1, DepthStencilFormat
+        }));
+    }
+    const auto target = nativeWebGLRenderTargetConstructor().construct({size, size, options});
     const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
     camera.get("position").set("z", 3);
 
@@ -189,13 +202,14 @@ void stencilMaskAndCompare(bool validation, bool multisampled) {
     call(facade.get("state").get("buffers").get("stencil"), "setClear", {0xa0});
 
     // REPLACE changes only the low nibble, so the left half becomes 0xa5.
+    // The packed texture case also writes .25 depth on the left and leaves 1.0 on the right.
     const auto writer = nativeMeshBasicMaterialConstructor().construct({fields({
-        {"colorWrite", false}, {"depthWrite", false}, {"depthTest", false}, {"stencilWrite", true},
+        {"colorWrite", false}, {"depthWrite", packedTexture}, {"depthTest", packedTexture}, {"stencilWrite", true},
         {"stencilFunc", AlwaysStencilFunc}, {"stencilRef", 0x05}, {"stencilWriteMask", 0x0f},
         {"stencilZPass", ReplaceStencilOp}
     })});
     const auto mask = nativeMeshConstructor().construct({nativePlaneGeometryConstructor().construct({1, 2}), writer});
-    mask.get("position").set("x", -.5);
+    call(mask.get("position"), "set", {-.5, 0, .425});
 
     const auto panel = nativePlaneGeometryConstructor().construct({2, 2});
     const auto filter = [&](unsigned color, unsigned reference, unsigned compareMask, int order) {
@@ -210,7 +224,8 @@ void stencilMaskAndCompare(bool validation, bool multisampled) {
     };
     const auto scene = nativeSceneConstructor().construct();
     // The left draw checks all eight stencil bits. The right draw compares only the low nibble of 0xb0.
-    call(scene, "add", {filter(0xff0000, 0xa5, 0xff, 1), filter(0x0000ff, 0xb0, 0x0f, 2)});
+    const unsigned rightColor = packedTexture ? 0x00ff00 : 0x0000ff;
+    call(scene, "add", {filter(0xff0000, 0xa5, 0xff, 1), filter(rightColor, 0xb0, 0x0f, 2)});
     if (multisampled) {
         require(call(gl, "getParameter", {gl.get("SAMPLES")}).strictEquals(sampleCount),
             "The stencil writer is bound to an actual four-sample framebuffer");
@@ -238,7 +253,8 @@ void stencilMaskAndCompare(bool validation, bool multisampled) {
         const auto destination = resolve.get("destination");
         require(source.isObject() && destination.isObject() && !source.sameValue(destination) &&
             resolve.get("mask").strictEquals(colorDepthMask | stencilBit) && resolve.get("filter").strictEquals(nearest) &&
-            resolve.get("sourceType").strictEquals(renderbuffer) && resolve.get("destinationType").strictEquals(renderbuffer),
+            resolve.get("sourceType").strictEquals(renderbuffer) &&
+            resolve.get("destinationType").strictEquals(packedTexture ? texture : renderbuffer),
             "The original renderer resolves color, depth and stencil between distinct packed framebuffers");
         const auto resolveError = call(gl, "getError");
         require(resolveError.strictEquals(0), "Multisample stencil resolve left GL error " + resolveError.toString());
@@ -248,22 +264,28 @@ void stencilMaskAndCompare(bool validation, bool multisampled) {
         require(call(gl, "getParameter", {gl.get("SAMPLES")}).strictEquals(0),
             "The stencil comparisons draw into the single-sample resolve destination");
         facade.set("autoClearStencil", false);
+        if (packedTexture) facade.set("autoClearDepth", false);
         renderer.render(scene, camera);
         call(gl, "bindFramebuffer", {framebuffer, nullptr});
+        if (packedTexture) facade.set("autoClearDepth", true);
     } else {
         call(scene, "add", {mask});
         renderer.render(scene, camera);
         call(facade, "setRenderTarget", {nullptr});
     }
-    const auto presentation = nativeSceneConstructor().construct();
-    const auto sampled = nativeMeshBasicMaterialConstructor().construct({fields({{"map", target.get("texture")}})});
-    call(presentation, "add", {nativeMeshConstructor().construct({panel, sampled})});
-    renderer.render(presentation, camera);
+    if (packedTexture) {
+        renderDepthAndColor(renderer, target.get("depthTexture"), target.get("texture"), camera);
+    } else {
+        const auto presentation = nativeSceneConstructor().construct();
+        const auto sampled = nativeMeshBasicMaterialConstructor().construct({fields({{"map", target.get("texture")}})});
+        call(presentation, "add", {nativeMeshConstructor().construct({panel, sampled})});
+        renderer.render(presentation, camera);
+    }
 
     const auto pixels = renderer.readPixels();
     require(pixels.size() == screenSize * screenSize * 4, "Stencil rendering returned a complete GPU image");
-    expectPixel(pixels, 16, {255, 0, 0, 255});
-    expectPixel(pixels, 48, {0, 0, 255, 255});
+    expectPixel(pixels, 16, packedTexture ? std::array{64, 255, 0, 255} : std::array{255, 0, 0, 255});
+    expectPixel(pixels, 48, packedTexture ? std::array{255, 0, 255, 255} : std::array{0, 0, 255, 255});
     call(target, "dispose");
     const auto error = call(gl, "getError");
     require(error.strictEquals(0), "Packed stencil rendering left GL error " + error.toString());
@@ -283,19 +305,24 @@ int main(int argc, char** argv) {
             else if (argument.starts_with("--only=")) only = argument.substr(7);
             else throw std::invalid_argument("Unknown depth/stencil test option " + argument);
         }
-        require(only.empty() || only == "depth" || only == "stencil" || only == "stencil-resolve",
+        require(only.empty() || only == "depth" || only == "stencil" || only == "stencil-resolve" ||
+            only == "packed-texture",
             "Unknown depth/stencil scenario");
         if (only.empty() || only == "depth") {
             depthResolve(validation);
             std::cout << "Verified multisample color and depth resolve using three GPU pixel samples\n";
         }
         if (only.empty() || only == "stencil") {
-            stencilMaskAndCompare(validation, false);
+            stencilMaskAndCompare(validation, StencilTarget::Renderbuffer);
             std::cout << "Verified packed stencil clear, replacement mask and comparison using two GPU pixel samples\n";
         }
         if (only.empty() || only == "stencil-resolve") {
-            stencilMaskAndCompare(validation, true);
+            stencilMaskAndCompare(validation, StencilTarget::MultisampleRenderbuffer);
             std::cout << "Verified multisample stencil resolve using two GPU pixel samples\n";
+        }
+        if (only.empty() || only == "packed-texture") {
+            stencilMaskAndCompare(validation, StencilTarget::MultisampleTexture);
+            std::cout << "Verified multisample packed depth texture resolve and stencil comparisons using two GPU pixel samples\n";
         }
         return 0;
     } catch (const std::exception& error) {

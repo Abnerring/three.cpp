@@ -33,6 +33,14 @@ struct ManagedProgramPrepared {
 };
 std::vector<std::shared_ptr<ManagedProgramGpu>> managedProgramGpus;
 std::vector<std::shared_ptr<ManagedProgramPrepared>> managedProgramPrepared;
+struct ManagedStencilClearGpu {
+    std::unique_ptr<VulkanShaderModules> modules;
+    std::unique_ptr<VulkanPipelineLayout> layout;
+    std::unordered_map<VkRenderPass, VkPipeline> pipelines;
+    PFN_vkCmdSetStencilWriteMask setWriteMask = nullptr;
+    PFN_vkCmdSetStencilReference setReference = nullptr;
+};
+std::unique_ptr<ManagedStencilClearGpu> managedStencilClearGpu;
 
 void clearManagedProgramFrame() {
     // Only after every submission using these descriptors/resources has finished.
@@ -43,6 +51,99 @@ void resetManagedProgramDraw() {
     // Impl must wait for the device, then call this before destroying the device.
     managedProgramPrepared.clear();
     managedProgramGpus.clear();
+    if (managedStencilClearGpu) {
+        for (const auto& [renderPass, pipeline] : managedStencilClearGpu->pipelines)
+            api.vkDestroyPipeline(device, pipeline, nullptr);
+        managedStencilClearGpu.reset();
+    }
+}
+ManagedStencilClearGpu& stencilClearResources() {
+    if (managedStencilClearGpu) return *managedStencilClearGpu;
+    const auto vertWords = readShader("stencil_clear.vert.spv");
+    const auto fragWords = readShader("stencil_clear.frag.spv");
+    auto gpu = std::make_unique<ManagedStencilClearGpu>();
+    gpu->setWriteMask = reinterpret_cast<PFN_vkCmdSetStencilWriteMask>(
+        api.vkGetDeviceProcAddr(device, "vkCmdSetStencilWriteMask"));
+    gpu->setReference = reinterpret_cast<PFN_vkCmdSetStencilReference>(
+        api.vkGetDeviceProcAddr(device, "vkCmdSetStencilReference"));
+    if (!gpu->setWriteMask || !gpu->setReference)
+        throw std::logic_error("Vulkan stencil clear dynamic state is unavailable");
+    const VulkanShaderModules::Stage stages[]{{vertWords, "main"}, {fragWords, "main"}};
+    gpu->modules = std::make_unique<VulkanShaderModules>(device,
+        VulkanShaderModules::Dispatch{api.vkCreateShaderModule, api.vkDestroyShaderModule}, stages);
+    VkPhysicalDeviceProperties properties{};
+    api.vkGetPhysicalDeviceProperties(physicalDevice, &properties);
+    gpu->layout = std::make_unique<VulkanPipelineLayout>(device,
+        VulkanPipelineLayout::Dispatch{api.vkCreateDescriptorSetLayout, api.vkDestroyDescriptorSetLayout,
+            api.vkCreatePipelineLayout, api.vkDestroyPipelineLayout},
+        gpu->modules->interfaces(), properties.limits, VulkanPipelineLayout::DescriptorCounts{}, 1);
+    managedStencilClearGpu = std::move(gpu);
+    return *managedStencilClearGpu;
+}
+VkPipeline stencilClearPipeline(ManagedStencilClearGpu& gpu) {
+    const auto renderPass = activeRenderPass();
+    if (const auto found = gpu.pipelines.find(renderPass); found != gpu.pipelines.end()) return found->second;
+    const auto stages = gpu.modules->pipelineStages();
+    VkPipelineVertexInputStateCreateInfo vertex{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    viewport.viewportCount = viewport.scissorCount = 1;
+    VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    raster.polygonMode = VK_POLYGON_MODE_FILL;
+    raster.cullMode = VK_CULL_MODE_NONE;
+    raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    raster.lineWidth = 1;
+    VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    multisample.rasterizationSamples = active->samples;
+    VkPipelineDepthStencilStateCreateInfo depthStencil{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    depthStencil.stencilTestEnable = VK_TRUE;
+    depthStencil.front = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS, ~0u, 0, 0};
+    depthStencil.back = depthStencil.front;
+    VkPipelineColorBlendAttachmentState blend{};
+    VkPipelineColorBlendStateCreateInfo color{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    color.attachmentCount = 1;
+    color.pAttachments = &blend;
+    constexpr VkDynamicState states[]{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+        VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE};
+    VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dynamic.dynamicStateCount = std::size(states);
+    dynamic.pDynamicStates = states;
+    VkGraphicsPipelineCreateInfo create{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    create.stageCount = std::uint32_t(stages.size());
+    create.pStages = stages.data();
+    create.pVertexInputState = &vertex;
+    create.pInputAssemblyState = &assembly;
+    create.pViewportState = &viewport;
+    create.pRasterizationState = &raster;
+    create.pMultisampleState = &multisample;
+    create.pDepthStencilState = &depthStencil;
+    create.pColorBlendState = &color;
+    create.pDynamicState = &dynamic;
+    create.layout = gpu.layout->handle();
+    create.renderPass = renderPass;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    check(api.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &create, nullptr, &pipeline),
+        "vkCreateGraphicsPipelines(masked stencil clear)");
+    try { gpu.pipelines.emplace(renderPass, pipeline); }
+    catch (...) { api.vkDestroyPipeline(device, pipeline, nullptr); throw; }
+    return pipeline;
+}
+void clearManagedStencilMasked(std::uint32_t stencil, std::uint32_t writeMask) {
+    const auto rectangle = scissorRectangle();
+    if (!rectangle.extent.width || !rectangle.extent.height) return;
+    auto& gpu = stencilClearResources();
+    const auto pipeline = stencilClearPipeline(gpu);
+    // Like an attachment clear, this uses the scissor and ignores the GL viewport.
+    const VkViewport viewport{float(rectangle.offset.x), float(rectangle.offset.y),
+        float(rectangle.extent.width), float(rectangle.extent.height), 0, 1};
+    api.vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    api.vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
+    api.vkCmdSetScissor(commandBuffer, 0, 1, &rectangle);
+    gpu.setWriteMask(commandBuffer, VK_STENCIL_FACE_FRONT_AND_BACK, writeMask);
+    gpu.setReference(commandBuffer, VK_STENCIL_FACE_FRONT_AND_BACK, stencil);
+    api.vkCmdDraw(commandBuffer, 3, 1, 0, 0);
+    applyViewportAndScissor();
 }
 ManagedProgramDrawSnapshot captureManagedProgramDraw(const PipelineState& state, int side,
         bool frontFaceCW, bool reversed, std::uint32_t firstInstance = 0) {

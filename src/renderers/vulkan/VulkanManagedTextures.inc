@@ -19,6 +19,7 @@ struct ManagedTextureSampler {
 };
 struct ManagedTexturePatch {
     std::uint32_t level=0,layer=0,x=0,y=0,z=0,width=0,height=0,depth=1,layerCount=1;
+    VkImageAspectFlags aspect=0;
     std::vector<std::byte> pixels;
 };
 static std::uint32_t managedTextureTarget(std::uint32_t target){return target>=0x8515&&target<=0x851a?0x8513:target;}
@@ -29,10 +30,8 @@ static VkSamplerAddressMode managedTextureWrap(double value){
     throw std::invalid_argument("Unsupported native GL texture wrapping token");
 }
 static VkImageAspectFlags managedTextureAspect(VkFormat format){
-    switch(format){
-    case VK_FORMAT_D16_UNORM:case VK_FORMAT_X8_D24_UNORM_PACK32:case VK_FORMAT_D32_SFLOAT:return VK_IMAGE_ASPECT_DEPTH_BIT;
-    default:return VK_IMAGE_ASPECT_COLOR_BIT;
-    }
+    const auto depthStencil=depthStencilAspects(format);
+    return depthStencil?depthStencil:VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT);
 }
 static VkCompareOp managedTextureCompare(double value){
     switch(std::uint32_t(value)){
@@ -49,6 +48,8 @@ static TextureConfig managedTextureFormat(std::uint32_t format){
         case 0x81a5:c.components=1;c.componentBytes=2;c.format=VK_FORMAT_D16_UNORM;c.type=UnsignedShortType;break;
         case 0x81a6:c.components=1;c.componentBytes=4;c.format=VK_FORMAT_X8_D24_UNORM_PACK32;c.type=UnsignedIntType;break;
         case 0x8cac:c.components=1;c.componentBytes=4;c.format=VK_FORMAT_D32_SFLOAT;c.type=FloatType;break;
+        case 0x84f9:case 0x88f0:c.components=1;c.componentBytes=4;c.format=VK_FORMAT_D24_UNORM_S8_UINT;c.type=UnsignedInt248Type;break;
+        case 0x8cad:c.components=1;c.componentBytes=8;c.format=VK_FORMAT_D32_SFLOAT_S8_UINT;c.type=FloatType;break;
         case 0x1903:case 0x8229:c.components=1;c.componentBytes=1;c.format=VK_FORMAT_R8_UNORM;c.type=UnsignedByteType;break;
         case 0x8227:case 0x822b:c.components=2;c.componentBytes=1;c.format=VK_FORMAT_R8G8_UNORM;c.type=UnsignedByteType;break;
         case 0x1907:case 0x8051:c.components=3;c.componentBytes=1;c.format=VK_FORMAT_R8G8B8_UNORM;c.type=UnsignedByteType;break;
@@ -95,6 +96,7 @@ TextureRef createManagedTextureResource(const TextureConfig& config,const Manage
     validateManagedTexture(config,shape,generate,settings.compare);
     const auto aspect=managedTextureAspect(config.format);
     const bool depth=aspect&VK_IMAGE_ASPECT_DEPTH_BIT;
+    const auto sampledAspect=depth?VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT):aspect;
     // Source uploads may follow draws into the same image. Finish those writes
     // before copying their committed contents into a replacement generation.
     if(recording)endFrame();
@@ -131,7 +133,7 @@ TextureRef createManagedTextureResource(const TextureConfig& config,const Manage
     const auto baseLevel=std::min(settings.baseLevel,config.levels-1);
     const auto lastLevel=config.mipFilter?std::max(baseLevel,std::min(settings.maxLevel,config.levels-1)):baseLevel;
     VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};view.image=image.image;view.viewType=shape.view();view.format=config.format;
-    view.subresourceRange={aspect,baseLevel,lastLevel-baseLevel+1,0,shape.layers()};
+    view.subresourceRange={sampledAspect,baseLevel,lastLevel-baseLevel+1,0,shape.layers()};
     check(api.vkCreateImageView(device,&view,nullptr,&image.view),"vkCreateImageView(managed texture)");
     VkSamplerCreateInfo sampler{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};sampler.magFilter=config.mag;sampler.minFilter=config.min;sampler.mipmapMode=config.mipmapMode;
     sampler.addressModeU=config.wrapS;sampler.addressModeV=config.wrapT;sampler.addressModeW=settings.wrapR;
@@ -148,7 +150,8 @@ TextureRef createManagedTextureResource(const TextureConfig& config,const Manage
     const std::size_t alignment=pixelBytes%4==0?pixelBytes:pixelBytes*4;
     for(const auto& patch:patches){
         bytes.resize((bytes.size()+alignment-1)/alignment*alignment);
-        VkBufferImageCopy copy{};copy.bufferOffset=bytes.size();copy.imageSubresource={aspect,patch.level,patch.layer,patch.layerCount};
+        const auto copyAspect=patch.aspect?patch.aspect:aspect;
+        VkBufferImageCopy copy{};copy.bufferOffset=bytes.size();copy.imageSubresource={copyAspect,patch.level,patch.layer,patch.layerCount};
         copy.imageOffset={int(patch.x),int(patch.y),int(patch.z)};copy.imageExtent={patch.width,patch.height,patch.depth};copies.push_back(copy);
         bytes.insert(bytes.end(),patch.pixels.begin(),patch.pixels.end());
     }
@@ -176,7 +179,15 @@ TextureRef createManagedTextureResource(const TextureConfig& config,const Manage
         barrier(previous->image.image,0,previous->config.levels,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_ACCESS_SHADER_READ_BIT,VK_ACCESS_TRANSFER_READ_BIT,VK_PIPELINE_STAGE_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);
         std::vector<VkImageCopy> regions;
-        for(std::uint32_t level=0;level<std::min(config.levels,previous->config.levels);++level){VkImageCopy copy{};copy.srcSubresource=copy.dstSubresource={aspect,level,0,shape.layers()};copy.extent={std::max(1u,config.width>>level),std::max(1u,config.height>>level),shape.mipDepth(level)};regions.push_back(copy);}
+        for(std::uint32_t level=0;level<std::min(config.levels,previous->config.levels);++level){
+            for(const auto plane:{VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_ASPECT_DEPTH_BIT,VK_IMAGE_ASPECT_STENCIL_BIT}){
+                if(!(aspect&plane))continue;
+                VkImageCopy copy{};
+                copy.srcSubresource=copy.dstSubresource={VkImageAspectFlags(plane),level,0,shape.layers()};
+                copy.extent={std::max(1u,config.width>>level),std::max(1u,config.height>>level),shape.mipDepth(level)};
+                regions.push_back(copy);
+            }
+        }
         api.vkCmdCopyImage(textureCommandBuffer,previous->image.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,image.image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,std::uint32_t(regions.size()),regions.data());
         barrier(previous->image.image,0,previous->config.levels,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK_ACCESS_TRANSFER_READ_BIT,VK_ACCESS_SHADER_READ_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
@@ -256,14 +267,25 @@ struct ManagedTextureStorage final:VulkanTextureCommands::Storage {
         auto& renderer=owner();if(!resource)throw std::logic_error("Native Vulkan texture upload has no allocated storage");
         if(u.compressed)throw std::invalid_argument("Compressed native Vulkan texture upload is not implemented");
         const auto target=managedTextureTarget(u.target);if(target!=shape.target)throw std::invalid_argument("Native Vulkan texture upload target does not match storage");
-        const auto components=u.type==0x8c3b&&u.format==0x1907?1u:u.format==0x1902?1u:u.format==0x1903?1u:u.format==0x8227?2u:u.format==0x1907?3u:u.format==0x1908?4u:0u;
-        const auto type=u.type==0x8c3b?UnsignedInt101111Type:u.type==0x1403?UnsignedShortType:u.type==0x1405?UnsignedIntType:u.type==0x1401?UnsignedByteType:u.type==0x140b?HalfFloatType:u.type==0x1406?FloatType:-1;
-        const bool depth=managedTextureAspect(config.format)&VK_IMAGE_ASPECT_DEPTH_BIT;
+        const auto aspect=managedTextureAspect(config.format);
+        const bool depth=aspect&VK_IMAGE_ASPECT_DEPTH_BIT;
+        const bool stencil=aspect&VK_IMAGE_ASPECT_STENCIL_BIT;
+        const bool packed24=config.format==VK_FORMAT_D24_UNORM_S8_UINT;
+        const auto components=u.type==0x8c3b&&u.format==0x1907?1u:u.format==0x1902||u.format==0x84f9?1u:u.format==0x1903?1u:u.format==0x8227?2u:u.format==0x1907?3u:u.format==0x1908?4u:0u;
+        const auto type=u.type==0x8c3b?UnsignedInt101111Type:u.type==0x84fa?UnsignedInt248Type:u.type==0x1403?UnsignedShortType:u.type==0x1405?UnsignedIntType:u.type==0x1401?UnsignedByteType:u.type==0x140b?HalfFloatType:u.type==0x1406?FloatType:-1;
         const bool uintToDepth16=config.format==VK_FORMAT_D16_UNORM&&type==UnsignedIntType;
         // ES 3 Table 3.2 permits both USHORT and UINT for DEPTH_COMPONENT16;
         // DEPTH_COMPONENT24 takes UINT and DEPTH_COMPONENT32F takes FLOAT.
-        if(depth?(u.format!=0x1902||(type!=config.type&&!uintToDepth16)):
-            (u.format==0x1902||components!=config.components||type!=config.type))
+        bool validFormat;
+        if(stencil){
+            const auto packedType=packed24?0x84fau:0x8dadu;
+            validFormat=u.format==0x84f9&&u.type==packedType&&(packed24||u.nullData);
+        }else if(depth){
+            validFormat=u.format==0x1902&&(type==config.type||uintToDepth16);
+        }else{
+            validFormat=u.format!=0x1902&&u.format!=0x84f9&&components==config.components&&type==config.type;
+        }
+        if(!validFormat)
             throw std::invalid_argument("Native Vulkan texture upload format/type conversion is not implemented");
         if(u.nullData||!u.width||!u.height||!u.depth)return;
         const std::size_t pixelBytes=std::size_t(config.components)*config.componentBytes;
@@ -282,13 +304,33 @@ struct ManagedTextureStorage final:VulkanTextureCommands::Storage {
         ManagedTexturePatch patch;patch.level=std::uint32_t(u.level);patch.x=std::uint32_t(u.x);patch.y=std::uint32_t(u.y);patch.width=std::uint32_t(u.width);patch.height=std::uint32_t(u.height);
         patch.layer=shape.target==0x8513?u.target-0x8515:shape.target==0x8c1a?std::uint32_t(u.z):0u;
         patch.z=shape.target==0x806f?std::uint32_t(u.z):0u;patch.depth=shape.target==0x806f?std::uint32_t(u.depth):1u;patch.layerCount=shape.target==0x8c1a?std::uint32_t(u.depth):1u;
+        ManagedTexturePatch stencilPatch;
+        if(packed24){
+            patch.aspect=VK_IMAGE_ASPECT_DEPTH_BIT;
+            stencilPatch=patch;
+            stencilPatch.aspect=VK_IMAGE_ASPECT_STENCIL_BIT;
+            stencilPatch.pixels.resize(std::size_t(u.width)*std::size_t(u.height)*std::size_t(u.depth));
+        }
         patch.pixels.resize(rowBytes*std::size_t(u.height)*std::size_t(u.depth));
         for(int z=0;z<u.depth;++z)for(int row=0;row<u.height;++row){const auto sourceRowIndex=p.flipY?u.height-row-1:row;
             const auto offset=first+std::size_t(z)*sourceImage+std::size_t(sourceRowIndex)*sourceRow;
             if(offset>u.pixels.size()||sourceRowBytes>u.pixels.size()-offset)throw std::invalid_argument("Native Vulkan texture upload exceeds the actual pixel view");
-            auto* destination=patch.pixels.data()+(std::size_t(z)*std::size_t(u.height)+std::size_t(row))*rowBytes;
+            const auto destinationRow=std::size_t(z)*std::size_t(u.height)+std::size_t(row);
+            auto* destination=patch.pixels.data()+destinationRow*rowBytes;
             const auto* source=u.pixels.data()+offset;
-            if(uintToDepth16)for(int x=0;x<u.width;++x){
+            if(packed24){
+                auto* stencilPixels=stencilPatch.pixels.data()+destinationRow*std::size_t(u.width);
+                for(int x=0;x<u.width;++x){
+                    // GL packs the depth into the high 24 bits. Vulkan copies
+                    // it as X8_D24, with the depth stored in the low 24 bits.
+                    const auto pixelOffset=std::size_t(x)*sizeof(std::uint32_t);
+                    std::uint32_t packed;
+                    std::memcpy(&packed,source+pixelOffset,sizeof(packed));
+                    const std::uint32_t depth24=packed>>8;
+                    std::memcpy(destination+pixelOffset,&depth24,sizeof(depth24));
+                    stencilPixels[x]=std::byte(packed&0xffu);
+                }
+            }else if(uintToDepth16)for(int x=0;x<u.width;++x){
                 std::uint32_t value;std::memcpy(&value,source+std::size_t(x)*4,4);
                 const auto packed=std::uint16_t((std::uint64_t(value)*65535u+2147483647u)/4294967295u);
                 std::memcpy(destination+std::size_t(x)*2,&packed,2);
@@ -313,7 +355,10 @@ struct ManagedTextureStorage final:VulkanTextureCommands::Storage {
             else if(type==FloatType){float pixel[4];std::memcpy(pixel,patch.pixels.data()+offset,sizeof(pixel));for(unsigned c=0;c<3;++c)pixel[c]*=pixel[3];std::memcpy(patch.pixels.data()+offset,pixel,sizeof(pixel));}
             else{std::uint16_t pixel[4];std::memcpy(pixel,patch.pixels.data()+offset,sizeof(pixel));for(unsigned c=0;c<3;++c)pixel[c]=textureHalfFloat(float(fromHalfFloat(pixel[c]))*float(fromHalfFloat(pixel[3])));std::memcpy(patch.pixels.data()+offset,pixel,sizeof(pixel));}
         }
-        resource=renderer.createManagedTextureResource(config,shape,sampler,resource,{patch});++renderer.info.textureUploads;
+        std::vector<ManagedTexturePatch> patches;
+        patches.push_back(std::move(patch));
+        if(packed24)patches.push_back(std::move(stencilPatch));
+        resource=renderer.createManagedTextureResource(config,shape,sampler,resource,patches);++renderer.info.textureUploads;
     }
     void parameter(std::uint32_t name,double value)override{
         auto& renderer=owner();auto next=*this;

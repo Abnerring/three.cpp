@@ -754,7 +754,7 @@ if(THREECPP_BUILD_VULKAN)
     endif()
     set(THREECPP_SHADER_OUTPUTS)
     # Every built-in program is compiled the same way; PMREM needs its own pair.
-    foreach(program basic pmrem_equirect pmrem_blur)
+    foreach(program basic pmrem_equirect pmrem_blur stencil_clear)
     # The basic program is sourced from meshbasic.glsl but keeps its historical spv name.
     if(program STREQUAL "basic")
         set(program_source meshbasic)
@@ -763,7 +763,11 @@ if(THREECPP_BUILD_VULKAN)
     endif()
     foreach(stage vert frag)
         set(shader "${program}.${stage}")
-        set(shader_source "${CMAKE_CURRENT_SOURCE_DIR}/src/renderers/shaders/ShaderLib/${program_source}.${stage}.glsl")
+        if(program STREQUAL "stencil_clear")
+            set(shader_source "${CMAKE_CURRENT_SOURCE_DIR}/src/renderers/vulkan/shaders/${shader}.glsl")
+        else()
+            set(shader_source "${CMAKE_CURRENT_SOURCE_DIR}/src/renderers/shaders/ShaderLib/${program_source}.${stage}.glsl")
+        endif()
         set(output "${CMAKE_CURRENT_BINARY_DIR}/shaders/${shader}.spv")
         add_custom_command(OUTPUT "${output}"
             COMMAND "${CMAKE_COMMAND}" -E make_directory "${CMAKE_CURRENT_BINARY_DIR}/shaders"

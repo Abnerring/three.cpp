@@ -328,15 +328,30 @@ JSValue imageCommand(const std::shared_ptr<State>& c,const Args& a,bool is3D,boo
     if(!validDimensions(*c,target,level,width,height,depth))return {};
     if(x<0||y<0||z<0){c->error(invalidValue);return {};}
     if(!sub&&t->immutable){c->error(invalidOperation);return {};}
+    if(type==0x8dad){
+        // WebGL has no ArrayBufferView for FLOAT_32_UNSIGNED_INT_24_8_REV.
+        if(sub){c->error(invalidEnum);return {};}
+        if(!nullData){c->error(invalidOperation);return {};}
+    }
     if(sub){const auto it=t->levels.find({target,level});if(it==t->levels.end()){c->error(invalidOperation);return {};}
         const auto& l=it->second;if(x>l.width||width>l.width-x||y>l.height||height>l.height-y||z>l.depth||depth>l.depth-z){c->error(invalidValue);return {};}
-        if(nullData){c->error(invalidValue);return {};}}
+        if(nullData){c->error(invalidValue);return {};}
+        internalFormat=l.internalFormat;
+    }
     const auto pixelBytes=pixelSize(format,type);if(!pixelBytes){c->error(invalidEnum);return {};}
+    const bool packed24=internalFormat==0x84f9||internalFormat==0x88f0;
+    const bool packed32=internalFormat==0x8cad;
+    if(packed24||packed32||format==0x84f9){
+        if(format!=0x84f9||(!packed24&&!packed32)||type!=(packed24?0x84fau:0x8dadu)){
+            c->error(invalidOperation);
+            return {};
+        }
+    }
     std::vector<std::byte> bytes;
     const auto unpack=c->unpack;
     if(source){
         const auto requiredType=type==0x140b||type==0x8033||type==0x8034||type==0x8363?0x1403u:
-            type==0x8368||type==0x8c3b||type==0x8c3e||type==0x84fa||type==0x8dad?0x1405u:type;
+            type==0x8368||type==0x8c3b||type==0x8c3e||type==0x84fa?0x1405u:type;
         if(source->type!=requiredType){c->error(invalidOperation);return {};}
         std::size_t first;if(!mulSize(std::size_t(sourceOffset),source->elementSize,first)||first>source->bytes){c->error(invalidOperation);return {};}
         const auto required=requiredBytes(unpack,width,height,depth,*pixelBytes);if(!required||*required>source->bytes-first){c->error(invalidOperation);return {};}
@@ -838,6 +853,7 @@ void defineEnums(JSValue object){
         {"DST_COLOR",0x0306},
         {"EQUAL",0x0202},
         {"FLOAT",0x1406},
+        {"FLOAT_32_UNSIGNED_INT_24_8_REV",0x8DAD},
         {"FRAMEBUFFER",0x8D40},
         {"FRAMEBUFFER_BINDING",0x8CA6},
         {"FRAMEBUFFER_COMPLETE",0x8CD5},
