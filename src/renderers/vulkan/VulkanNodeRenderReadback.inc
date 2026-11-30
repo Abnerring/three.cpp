@@ -41,8 +41,8 @@ JSValue readNodeRenderTargetPixelsAsync(const JSValue& target, std::uint32_t x, 
         });
         if (entry == nodeRenderTargets.end())
             throw std::invalid_argument("RenderTarget has no allocated Vulkan color attachments");
-        if (faceIndex || entry->mip)
-            throw JSRangeError("Vulkan render target readback requires a 2D base level attachment");
+        if (faceIndex)
+            throw JSRangeError("Vulkan 2D render target readback requires face index zero");
         if (textureIndex >= entry->images.size())
             throw JSRangeError("RenderTarget readback attachment index is out of range");
         const auto stored = entry->textures[textureIndex].lock();
@@ -51,10 +51,12 @@ JSValue readNodeRenderTargetPixelsAsync(const JSValue& target, std::uint32_t x, 
 
         VulkanTextureCommands::ReadPixels read;
         read.readBuffer = 0x8ce0 + textureIndex; // COLOR_ATTACHMENT0
+        // readRenderTargetPixelsAsync always copies from mip level zero.
         read.read = managedTextureCommands->framebufferStorage(entry->framebuffer);
         if (!read.read) throw std::invalid_argument("RenderTarget framebuffer is unavailable");
         const auto color = managedReadColor(read.read, read.readBuffer);
         if (!color.image) throw std::invalid_argument("RenderTarget color attachment is unavailable");
+        if (color.mip != 0) throw std::logic_error("Vulkan render target base framebuffer must use mip level zero");
         // Node rendering maps the viewport directly to top-left Vulkan image coordinates.
         if (x > color.width || y > color.height || readWidth > color.width - x || readHeight > color.height - y)
             throw JSRangeError("RenderTarget readback rectangle is out of range");

@@ -3672,6 +3672,10 @@ void VulkanNodeRender::setRenderTarget(VulkanRenderer& renderer, const JSValue& 
     renderer.impl->setNodeRenderTarget(target, face, mip);
 }
 
+void VulkanNodeRender::finish(VulkanRenderer& renderer, const JSValue& target) {
+    renderer.impl->finishNodeRenderTarget(target);
+}
+
 void VulkanNodeRender::clear(VulkanRenderer& renderer, bool color, bool depth, bool stencil, const JSValue& mrt) {
     if (renderer.impl->nodeRenderFramebuffer.isNull() && !stencil) {
         renderer.clear(color, depth);

@@ -1,3 +1,8 @@
+# 2026-12-01 现代 Vulkan 二维渲染目标 mip
+
+- 根据固定版 three.js 的 generateMipmaps 和 mipmaps 数组分配颜色图像，通过每级独立的帧缓冲和内部深度附件绘制。异步读回固定使用 mip 0。
+- Windows GPU 验证手动 mip 绘制与采样、自动生成、深度及视口。Khronos 同步验证和移植审计通过。其他目标类型与显式 DepthTexture 待验收。
+
 # 2026-12-01 现代 Vulkan MRT 混合常量
 
 - 固定版 WebGPUBackend 在 render pass 开始时将常量重置为零，由 CustomBlending 材质更新。Renderer 每次 render 独立保存该状态，Vulkan 重录各 draw 时以动态状态应用。

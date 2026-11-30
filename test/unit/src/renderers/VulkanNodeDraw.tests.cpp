@@ -969,6 +969,56 @@ void runMultipleRenderTargetBlendConstants(WebGPURenderer& renderer, const JSVal
     renderer.setMRT(nullptr).setRenderTarget(nullptr);
 }
 
+void runRenderTargetMipLevel(WebGPURenderer& renderer, const JSValue& camera) {
+    auto options = JSValue::object();
+    options.set("minFilter", NearestMipmapNearestFilter);
+    options.set("magFilter", NearestFilter);
+    options.set("generateMipmaps", true);
+    options.set("mipmapsAutoUpdate", false);
+    const auto target = nativeRenderTargetConstructor().construct({16, 12, options});
+    const auto texture = target.get("texture");
+    const auto geometry = nativePlaneGeometryConstructor().construct({2, 2});
+    const auto vec4 = nativeTSLBase().get("vec4");
+
+    const auto baseScene = nativeSceneConstructor().construct();
+    call(baseScene, "add", {quad(geometry, vec4.call({}, {1, 0, 0, 1}), .1, 0, 0)});
+    renderer.setRenderTarget(target);
+    renderer.render(baseScene, camera);
+
+    const auto mipScene = nativeSceneConstructor().construct();
+    const auto nearQuad = quad(geometry, vec4.call({}, {0, 1, 0, 1}), .1, .5, 0);
+    const auto farQuad = quad(geometry, vec4.call({}, {0, 0, 1, 1}), .1, -.5, 1);
+    call(mipScene, "add", {nearQuad, farQuad});
+    // At mip 1, the viewport keeps its origin and shrinks to 6 x 4.
+    call(target.get("viewport"), "set", {2, 1, 12, 8});
+    renderer.setRenderTarget(target, 0, 1);
+    renderer.render(mipScene, camera);
+
+    const auto bytes = await(renderer.readRenderTargetPixelsAsync(target, 4, 3, 1, 1));
+    require(bytes.get("length").strictEquals(4) && bytes.get("0").strictEquals(255) &&
+            bytes.get("1").strictEquals(0) && bytes.get("2").strictEquals(0) && bytes.get("3").strictEquals(255),
+            "Reading the target while mip 1 is active did not return the preserved mip 0");
+
+    renderer.setRenderTarget(nullptr);
+    auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+    material.set("fragmentNode", nativeTextureNodeBinding("textureLevel").call({}, {texture, JSValue(), 1}));
+    renderer.render(textureScene(material), camera);
+    const auto pixels = renderer.vulkanBackend().readPixels();
+    expectPixel(pixels, 45, 24, green, "Mip 1 viewport and depth buffer");
+    expectPixel(pixels, 9, 24, black, "Mip 1 viewport retained its x origin");
+    expectPixel(pixels, 45, 2, black, "Mip 1 viewport used the scaled height");
+
+    // WebGPU regenerates the chain from mip 0 even after rendering to mip 1.
+    auto targetTexture = texture;
+    targetTexture.set("mipmapsAutoUpdate", true);
+    renderer.setRenderTarget(target, 0, 1);
+    renderer.render(mipScene, camera);
+    renderer.setRenderTarget(nullptr);
+    renderer.render(textureScene(material), camera);
+    expectPixel(renderer.vulkanBackend().readPixels(), 45, 24, red, "Automatic regeneration replaced the written mip");
+    expectPixel(renderer.vulkanBackend().readPixels(), 9, 2, red, "Regeneration filled the whole mip from level zero");
+}
+
 void runSrgbTextureNode(WebGPURenderer& renderer, const JSValue& camera) {
     const auto bytes = nativeGlobalBinding("Uint8Array").construct({4});
     setTexel(bytes, 0, {128, 64, 192});
@@ -1028,6 +1078,7 @@ void run(bool validation) {
     runMultipleRenderTargets(renderer, camera);
     runMultipleRenderTargetBlending(renderer, camera);
     runMultipleRenderTargetBlendConstants(renderer, camera);
+    runRenderTargetMipLevel(renderer, camera);
     runSrgbTextureNode(renderer, camera);
     runGraphicsStorageTextures(renderer, camera);
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);

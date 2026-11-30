@@ -1,3 +1,8 @@
+# 2026-12-01 现代 Vulkan 二维渲染目标 mip
+
+- Windows GPU 像素验证单采样非零 mip 绘制、视口缩放、深度遮挡和 TSL 采样。异步像素读回固定使用 mip 0。
+- 关闭自动生成时保留指定 mip 的绘制结果。开启时从 mip 0 重新生成下级 mip。6 项定向 CTest、Khronos Vulkan 同步验证和 1,251 项移植审计通过。
+
 # 2026-12-01 现代 Vulkan MRT 混合常量
 
 - Windows GPU 像素验证附件使用同一渲染通道内之前绘制设置的 RGB 和 Alpha 混合常量。覆盖零顶点绘制更新常量以及下一次 render 重置。

@@ -448,6 +448,7 @@ struct Renderer::State {
                 drawObject(renderer, sceneRef, camera, item, lights, target, pass);
             });
         }
+        VulkanNodeRender::finish(*backend, target.target);
         frame.renderId = restore.renderId;
         call(sceneRef, "onAfterRender", {renderer, scene, camera, target.target});
         call(inspector, "finishRender", {timestamp});

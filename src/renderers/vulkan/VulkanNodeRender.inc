@@ -98,17 +98,26 @@ std::vector<std::shared_ptr<NodeDataTexture>> nodeDataTextures;
 std::map<VkFormat, TextureRef> nodeDefaultImages;
 
 struct NodeRenderTarget {
+    struct MipFramebuffer {
+        JSValue framebuffer, depth;
+    };
     JSWeakValue owner, disposeListener;
     JSValue framebuffer, multisampleFramebuffer, depth;
     std::vector<JSValue> images, multisampleAttachments;
     std::vector<JSWeakValue> textures;
-    std::vector<std::uint32_t> formats;
+    std::vector<std::uint32_t> formats, mipLevels;
+    std::map<std::uint32_t, MipFramebuffer> mipFramebuffers;
     std::uint32_t width = 0, height = 0, depthFormat = 0, samples = 1;
     bool resolveColor = true;
-    static constexpr std::uint32_t mip = 0;
 
     JSValue drawFramebuffer() const {
         return samples > 1 ? multisampleFramebuffer : framebuffer;
+    }
+
+    bool ownsDrawFramebuffer(const JSValue& value) const {
+        return drawFramebuffer().strictEquals(value) || std::ranges::any_of(mipFramebuffers, [&](const auto& item) {
+            return item.second.framebuffer.strictEquals(value);
+        });
     }
 };
 std::vector<NodeRenderTarget> nodeRenderTargets;
@@ -120,7 +129,13 @@ static JSValue nodeFramebufferCall(const JSValue& gl, const char* name, const st
     return gl.get(name).call(gl, args);
 }
 
+void releaseNodeMipFramebuffer(const JSValue& gl, const NodeRenderTarget::MipFramebuffer& level) {
+    if (!level.framebuffer.isUndefined()) nodeFramebufferCall(gl, "deleteFramebuffer", {level.framebuffer});
+    if (!level.depth.isUndefined()) nodeFramebufferCall(gl, "deleteRenderbuffer", {level.depth});
+}
+
 void releaseNodeRenderTarget(const JSValue& gl, const NodeRenderTarget& entry) {
+    for (const auto& item : entry.mipFramebuffers) releaseNodeMipFramebuffer(gl, item.second);
     nodeFramebufferCall(gl, "deleteFramebuffer", {entry.framebuffer});
     if (!entry.multisampleFramebuffer.isUndefined())
         nodeFramebufferCall(gl, "deleteFramebuffer", {entry.multisampleFramebuffer});
@@ -262,26 +277,35 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
     const auto maxOutputs = nodeFramebufferCall(gl, "getParameter", {0x8824}).toNumber();
     if (!targetWidth || !targetHeight || count > maxColors || count > maxOutputs || !count)
         throw std::invalid_argument("Invalid Vulkan node render target dimensions or attachment count");
-    if (mip)
-        throw std::invalid_argument("Vulkan node render targets currently support only mip level zero");
+    if (mip && samples > 1)
+        throw std::invalid_argument("Multisampled Vulkan node render targets require mip level zero");
     const auto depthFormat = target.get("stencilBuffer").toBoolean() ? 0x88f0u :
         target.get("depthBuffer").toBoolean() ? 0x8cacu : 0u;
     std::vector<JSValue> textures;
-    std::vector<std::uint32_t> formats;
+    std::vector<std::uint32_t> formats, mipLevels;
     textures.reserve(count);
     formats.reserve(count);
+    mipLevels.reserve(count);
+    const auto maxLevels = std::uint32_t(std::bit_width(std::max(targetWidth, targetHeight)));
     for (std::uint32_t i = 0; i < count; ++i) {
         auto texture = attachments.get(JSValue(i));
         if (!texture.isObject() || !texture.get("isRenderTargetTexture").strictEquals(true) ||
             std::ranges::any_of(textures, [&](const auto& other) { return texture.strictEquals(other); }))
             throw std::invalid_argument("Vulkan node render target attachments must be distinct render target textures");
         formats.push_back(nodeColorAttachmentFormat(texture));
+        const auto explicitLevels = nodeInputInteger(texture.get("mipmaps").get("length"), "render target mip count");
+        const auto levels = explicitLevels ? explicitLevels :
+            texture.get("generateMipmaps").strictEquals(true) ? maxLevels : 1u;
+        if (levels > maxLevels || mip >= levels)
+            throw std::out_of_range("Vulkan node render target mip level exceeds the allocated texture chain");
+        mipLevels.push_back(levels);
         textures.push_back(std::move(texture));
     }
     const auto targetRect = [&](const char* name) {
         const auto value = target.get(name);
-        return Vector4(value.get("x").toNumber(), value.get("y").toNumber(),
-                       value.get("z").toNumber(), value.get("w").toNumber());
+        return Vector4(std::floor(value.get("x").toNumber()), std::floor(value.get("y").toNumber()),
+                       std::floor(std::ldexp(value.get("z").toNumber(), -int(mip))),
+                       std::floor(std::ldexp(value.get("w").toNumber(), -int(mip))));
     };
     const auto targetViewport = targetRect("viewport"), targetScissor = targetRect("scissor");
     const auto targetScissorTest = target.get("scissorTest").toBoolean();
@@ -293,7 +317,7 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
     const auto oldRead = managedTextureCommands->boundFramebuffer(0x8ca8);
     const bool cached = current != nodeRenderTargets.end() && current->width == targetWidth &&
         current->height == targetHeight && current->depthFormat == depthFormat &&
-        current->samples == samples && current->formats == formats &&
+        current->samples == samples && current->formats == formats && current->mipLevels == mipLevels &&
         std::ranges::equal(current->textures, textures, [](const auto& weak, const auto& value) {
             const auto previous = weak.lock();
             return previous && previous->strictEquals(value);
@@ -304,18 +328,50 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
         next.samples = samples;
         if (samples > 1) next.multisampleFramebuffer = nodeFramebufferCall(gl, "createFramebuffer");
     }
-    const JSValue selected = cached ? current->drawFramebuffer() : next.drawFramebuffer();
+    auto& entry = cached ? *current : next;
+    JSValue selected = entry.drawFramebuffer();
+    NodeRenderTarget::MipFramebuffer newLevel;
+    const auto attachColors = [&](std::uint32_t level) {
+        auto outputs = JSValue::array();
+        for (std::uint32_t i = 0; i < count; ++i) {
+            nodeFramebufferCall(gl, "framebufferTexture2D", {framebuffer, color0 + i, tex2D, entry.images[i], level});
+            outputs.get("push").call(outputs, {color0 + i});
+        }
+        nodeFramebufferCall(gl, "drawBuffers", {outputs});
+        return outputs;
+    };
+    const auto attachDepth = [&](JSValue& depthBuffer, std::uint32_t level) {
+        if (!depthFormat) return;
+        const auto oldRenderbuffer = managedTextureCommands->boundRenderbuffer();
+        depthBuffer = nodeFramebufferCall(gl, "createRenderbuffer");
+        try {
+            nodeFramebufferCall(gl, "bindRenderbuffer", {renderbuffer, depthBuffer});
+            if (samples > 1) {
+                nodeFramebufferCall(gl, "renderbufferStorageMultisample",
+                    {renderbuffer, samples, depthFormat, targetWidth, targetHeight});
+            } else {
+                nodeFramebufferCall(gl, "renderbufferStorage", {renderbuffer, depthFormat,
+                    std::max(1u, targetWidth >> level), std::max(1u, targetHeight >> level)});
+            }
+            nodeFramebufferCall(gl, "framebufferRenderbuffer", {framebuffer,
+                depthFormat == 0x88f0 ? 0x821a : 0x8d00, renderbuffer, depthBuffer});
+        } catch (...) {
+            nodeFramebufferCall(gl, "bindRenderbuffer", {renderbuffer, oldRenderbuffer});
+            throw;
+        }
+        nodeFramebufferCall(gl, "bindRenderbuffer", {renderbuffer, oldRenderbuffer});
+    };
     auto previousView = currentViewport, previousScissor = currentScissor;
     const auto previousScissorTest = currentScissorTest;
     try {
-        nodeFramebufferCall(gl, "bindFramebuffer", {framebuffer, cached ? selected : next.framebuffer});
         if (!cached) {
+            nodeFramebufferCall(gl, "bindFramebuffer", {framebuffer, next.framebuffer});
             next.owner = JSWeakValue(target);
             next.width = targetWidth;
             next.height = targetHeight;
             next.formats = formats;
+            next.mipLevels = mipLevels;
             next.depthFormat = depthFormat;
-            auto outputs = JSValue::array();
             const auto oldTexture = managedTextureCommands->boundTexture(0, tex2D);
             const auto oldUnit = nodeFramebufferCall(gl, "getParameter", {0x84e0});
             nodeFramebufferCall(gl, "activeTexture", {0x84c0});
@@ -327,12 +383,11 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
                     next.textures.emplace_back(textures[i]);
                     nodeFramebufferCall(gl, "bindTexture", {tex2D, image});
                     nodeFramebufferCall(gl, "texParameteri", {tex2D, 0x2800, 0x2600});
-                    nodeFramebufferCall(gl, "texParameteri", {tex2D, 0x2801, 0x2600});
-                    nodeFramebufferCall(gl, "texStorage2D", {tex2D, 1, formats[i], targetWidth, targetHeight});
-                    nodeFramebufferCall(gl, "framebufferTexture2D", {framebuffer, color0 + i, tex2D, image, 0});
-                    outputs.get("push").call(outputs, {color0 + i});
+                    // The managed texture image view must expose the full mip chain.
+                    nodeFramebufferCall(gl, "texParameteri", {tex2D, 0x2801, 0x2700});
+                    nodeFramebufferCall(gl, "texStorage2D", {tex2D, mipLevels[i], formats[i], targetWidth, targetHeight});
                 }
-                nodeFramebufferCall(gl, "drawBuffers", {outputs});
+                const auto outputs = attachColors(0);
                 if (samples > 1) {
                     nodeFramebufferCall(gl, "bindFramebuffer", {framebuffer, selected});
                     for (std::uint32_t i = 0; i < count; ++i) {
@@ -346,17 +401,7 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
                     }
                     nodeFramebufferCall(gl, "drawBuffers", {outputs});
                 }
-                if (depthFormat) {
-                    next.depth = nodeFramebufferCall(gl, "createRenderbuffer");
-                    nodeFramebufferCall(gl, "bindRenderbuffer", {renderbuffer, next.depth});
-                    if (samples > 1)
-                        nodeFramebufferCall(gl, "renderbufferStorageMultisample",
-                            {renderbuffer, samples, depthFormat, targetWidth, targetHeight});
-                    else
-                        nodeFramebufferCall(gl, "renderbufferStorage", {renderbuffer, depthFormat, targetWidth, targetHeight});
-                    nodeFramebufferCall(gl, "framebufferRenderbuffer", {framebuffer,
-                        depthFormat == 0x88f0 ? 0x821a : 0x8d00, renderbuffer, next.depth});
-                }
+                attachDepth(next.depth, 0);
             } catch (...) {
                 nodeFramebufferCall(gl, "bindTexture", {tex2D, oldTexture});
                 nodeFramebufferCall(gl, "activeTexture", {oldUnit});
@@ -367,13 +412,27 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
             nodeFramebufferCall(gl, "activeTexture", {oldUnit});
             nodeFramebufferCall(gl, "bindRenderbuffer", {renderbuffer, oldRenderbuffer});
         }
+        if (mip) {
+            if (const auto found = entry.mipFramebuffers.find(mip); found != entry.mipFramebuffers.end()) {
+                selected = found->second.framebuffer;
+            } else {
+                newLevel.framebuffer = nodeFramebufferCall(gl, "createFramebuffer");
+                selected = newLevel.framebuffer;
+                nodeFramebufferCall(gl, "bindFramebuffer", {framebuffer, selected});
+                attachColors(mip);
+                attachDepth(newLevel.depth, mip);
+            }
+        }
+        nodeFramebufferCall(gl, "bindFramebuffer", {framebuffer, selected});
         if (!selectManagedFramebuffer()) throw std::invalid_argument("Incomplete Vulkan node render target");
     } catch (...) {
         nodeFramebufferCall(gl, "bindFramebuffer", {0x8ca9, oldDraw});
         nodeFramebufferCall(gl, "bindFramebuffer", {0x8ca8, oldRead});
+        releaseNodeMipFramebuffer(gl, newLevel);
         if (!cached) releaseNodeRenderTarget(gl, next);
         throw;
     }
+    if (!newLevel.framebuffer.isUndefined()) entry.mipFramebuffers.emplace(mip, std::move(newLevel));
     if (!cached) {
         if (current == nodeRenderTargets.end()) {
             const auto token = JSValue::hostObject(lifecycle, lifecycle.get(), "VulkanRenderer.Lifecycle");
@@ -386,7 +445,7 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
                     return owner && owner->strictEquals(source);
                 });
                 if (found == renderer.nodeRenderTargets.end()) return {};
-                if (renderer.nodeRenderFramebuffer.strictEquals(found->drawFramebuffer()))
+                if (found->ownsDrawFramebuffer(renderer.nodeRenderFramebuffer))
                     renderer.setNodeRenderTarget(nullptr, 0, 0);
                 const auto retired = std::move(*found);
                 renderer.nodeRenderTargets.erase(found);
@@ -447,7 +506,7 @@ void clearNodeRenderTarget(bool color, bool depth, bool stencil, const JSValue& 
     if (color && !nodeRenderFramebuffer.isNull()) {
         const auto framebuffer = nodeRenderFramebuffer;
         const auto current = std::ranges::find_if(nodeRenderTargets, [&](const auto& entry) {
-            return entry.drawFramebuffer().strictEquals(framebuffer);
+            return entry.ownsDrawFramebuffer(framebuffer);
         });
         if (current != nodeRenderTargets.end()) {
             const auto textures = current->textures;
@@ -647,19 +706,26 @@ VkImageViewType nodeImageViewType(const VulkanShaderInterface::Descriptor& descr
     throw std::invalid_argument("Vulkan node textures require non-depth, single-sample 2D, 2D array, or 3D images");
 }
 
-void generateNodeStorageMipmaps(TextureResource& texture) {
-    if (texture.config.viewType == VK_IMAGE_VIEW_TYPE_3D)
-        throw std::invalid_argument("Automatic mipmap generation is unsupported for Storage3DTexture");
-    validateManagedTexture(texture.config, nodeStorageTextureShape(texture.config), true, false, VK_IMAGE_USAGE_STORAGE_BIT);
-    const auto layers = texture.config.arrayLayers;
+void generateNodeMipmaps(TextureResource& texture, const ManagedTextureShape& shape, VkImageUsageFlags usage) {
+    if (texture.config.levels <= 1) return;
+    validateManagedTexture(texture.config, shape, true, false, usage);
+    const auto layers = shape.layers();
     const auto commands = textureCommandBuffer;
-    check(api.vkResetCommandBuffer(commands, 0), "vkResetCommandBuffer(storage texture mipmaps)");
+    check(api.vkResetCommandBuffer(commands, 0), "vkResetCommandBuffer(node texture mipmaps)");
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
-    check(api.vkBeginCommandBuffer(commands, &begin), "vkBeginCommandBuffer(storage texture mipmaps)");
+    check(api.vkBeginCommandBuffer(commands, &begin), "vkBeginCommandBuffer(node texture mipmaps)");
     const auto layout = texture.layout;
-    const auto shaderStages = nodeTextureShaderStages();
-    const auto shaderAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    // Prior framebuffer draws, resolves, and asynchronous copies can all
+    // access the same subresource before this regeneration runs.
+    VkPipelineStageFlags imageStages = nodeTextureShaderStages() | transfer;
+    VkAccessFlags imageAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    if (usage & VK_IMAGE_USAGE_STORAGE_BIT) imageAccess |= VK_ACCESS_SHADER_WRITE_BIT;
+    if (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) {
+        imageStages |= VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        imageAccess |= VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    }
     const auto transition = [&](std::uint32_t level, VkImageLayout oldLayout, VkImageLayout newLayout,
                                 VkAccessFlags srcAccess, VkAccessFlags dstAccess,
                                 VkPipelineStageFlags srcStage, VkPipelineStageFlags dstStage) {
@@ -677,10 +743,9 @@ void generateNodeStorageMipmaps(TextureResource& texture) {
     auto height = texture.config.height;
     constexpr auto source = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
     constexpr auto destination = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-    constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
-    transition(0, layout, source, shaderAccess, VK_ACCESS_TRANSFER_READ_BIT, shaderStages, transfer);
+    transition(0, layout, source, imageAccess, VK_ACCESS_TRANSFER_READ_BIT, imageStages, transfer);
     for (std::uint32_t level = 1; level < texture.config.levels; ++level) {
-        transition(level, layout, destination, shaderAccess, VK_ACCESS_TRANSFER_WRITE_BIT, shaderStages, transfer);
+        transition(level, layout, destination, imageAccess, VK_ACCESS_TRANSFER_WRITE_BIT, imageStages, transfer);
         const auto nextWidth = std::max(1u, width / 2);
         const auto nextHeight = std::max(1u, height / 2);
         VkImageBlit blit{};
@@ -690,24 +755,59 @@ void generateNodeStorageMipmaps(TextureResource& texture) {
         blit.dstOffsets[1] = {int(nextWidth), int(nextHeight), 1};
         api.vkCmdBlitImage(commands, texture.image.image, source, texture.image.image, destination, 1, &blit, VK_FILTER_LINEAR);
         transition(level - 1, source, layout, VK_ACCESS_TRANSFER_READ_BIT | (level > 1 ? VK_ACCESS_TRANSFER_WRITE_BIT : 0),
-            shaderAccess, transfer, shaderStages);
+            imageAccess, transfer, imageStages);
         if (level + 1 < texture.config.levels) {
             transition(level, destination, source, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                 transfer, transfer);
         } else {
-            transition(level, destination, layout, VK_ACCESS_TRANSFER_WRITE_BIT, shaderAccess, transfer, shaderStages);
+            transition(level, destination, layout, VK_ACCESS_TRANSFER_WRITE_BIT, imageAccess, transfer, imageStages);
         }
         width = nextWidth;
         height = nextHeight;
     }
-    check(api.vkEndCommandBuffer(commands), "vkEndCommandBuffer(storage texture mipmaps)");
-    check(api.vkResetFences(device, 1, &textureFence), "vkResetFences(storage texture mipmaps)");
+    check(api.vkEndCommandBuffer(commands), "vkEndCommandBuffer(node texture mipmaps)");
+    check(api.vkResetFences(device, 1, &textureFence), "vkResetFences(node texture mipmaps)");
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     submit.commandBufferCount = 1;
     submit.pCommandBuffers = &commands;
-    check(api.vkQueueSubmit(queue, 1, &submit, textureFence), "vkQueueSubmit(storage texture mipmaps)");
-    check(api.vkWaitForFences(device, 1, &textureFence, VK_TRUE, UINT64_MAX), "vkWaitForFences(storage texture mipmaps)");
+    check(api.vkQueueSubmit(queue, 1, &submit, textureFence), "vkQueueSubmit(node texture mipmaps)");
+    check(api.vkWaitForFences(device, 1, &textureFence, VK_TRUE, UINT64_MAX), "vkWaitForFences(node texture mipmaps)");
+}
+
+void generateNodeStorageMipmaps(TextureResource& texture) {
+    if (texture.config.viewType == VK_IMAGE_VIEW_TYPE_3D)
+        throw std::invalid_argument("Automatic mipmap generation is unsupported for Storage3DTexture");
+    generateNodeMipmaps(texture, nodeStorageTextureShape(texture.config), VK_IMAGE_USAGE_STORAGE_BIT);
     texture.storageMipmapsDirty = false;
+}
+
+void finishNodeRenderTarget(const JSValue& target) {
+    if (!target.isObject()) return;
+    const auto entry = std::ranges::find_if(nodeRenderTargets, [&](const auto& candidate) {
+        const auto owner = candidate.owner.lock();
+        return owner && owner->strictEquals(target);
+    });
+    if (entry == nodeRenderTargets.end()) return;
+
+    struct Attachment {
+        JSValue texture;
+        TextureRef image;
+        ManagedTextureShape shape;
+    };
+    std::vector<Attachment> attachments;
+    for (std::size_t i = 0; i < entry->images.size(); ++i) {
+        const auto texture = entry->textures[i].lock();
+        if (!texture) continue;
+        const auto storage = std::dynamic_pointer_cast<ManagedTextureStorage>(
+            managedTextureCommands->storage(entry->images[i]));
+        if (storage && storage->resource && storage->resource->config.levels > 1)
+            attachments.push_back({*texture, storage->resource, storage->shape});
+    }
+    for (const auto& attachment : attachments) {
+        if (attachment.texture.get("generateMipmaps").strictEquals(true) &&
+            attachment.texture.get("mipmapsAutoUpdate").strictEquals(true))
+            generateNodeMipmaps(*attachment.image, attachment.shape, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+    }
 }
 
 TextureRef nodeStorageTextureImage(const JSValue& texture, NodeDataTexture& entry, bool sampled) {
