@@ -34,5 +34,11 @@ struct VulkanNodeRender {
         bool frontFaceCW = false;
     };
 
+    static void setRenderTarget(VulkanRenderer& renderer, const JSValue& target,
+                                std::uint32_t face = 0, std::uint32_t mip = 0);
+    static void clear(VulkanRenderer& renderer, bool color, bool depth, bool stencil, const JSValue& mrt = {});
+    static JSValue readRenderTargetPixelsAsync(VulkanRenderer& renderer, const JSValue& target,
+                                              std::uint32_t x, std::uint32_t y, std::uint32_t width,
+                                              std::uint32_t height, std::uint32_t index, std::uint32_t face);
     static void draw(VulkanRenderer& renderer, const Draw& command);
 };

@@ -35,6 +35,8 @@
 #include "renderers/vulkan/VulkanTextureCommands.h"
 #include "core/NativeArray.h"
 #include "core/JSGlobal.h"
+#include "core/JSJobs.h"
+#include "core/JSPromise.h"
 #include "core/InterleavedBufferAttribute.h"
 #include "core/RenderTarget.h"
 #include "core/WebGLCubeRenderTarget.h"
@@ -3464,11 +3466,20 @@ struct VulkanRenderer::Impl {
         api.vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
         api.vkCmdSetScissor(commandBuffer, 0, 1, &rectangle);
     }
+    void beginGraphicsStorageAccess() {
+        VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        api.vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1,
+            &barrier, 0, nullptr, 0, nullptr);
+    }
+
     void beginFrame(bool clearColorAttachment, bool clearDepthAttachment, const Color& color,
                     HIGH_PRECISION alpha, bool srgb, GpuTarget* sampledCube = nullptr, bool storageAccess = false) {
         ensureBoundTarget();
         if (active->managedAttachment) {
-            beginManagedFramebufferFrame(clearColorAttachment, clearDepthAttachment, color, alpha, srgb);
+            beginManagedFramebufferFrame(clearColorAttachment, clearDepthAttachment, color, alpha, srgb, storageAccess);
             return;
         }
         sampledTargets.clear();
@@ -3479,14 +3490,7 @@ struct VulkanRenderer::Impl {
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         check(api.vkBeginCommandBuffer(commandBuffer, &begin), "vkBeginCommandBuffer");
-        if (storageAccess) {
-            VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-            barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-            barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-            api.vkCmdPipelineBarrier(commandBuffer, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-                VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 1,
-                &barrier, 0, nullptr, 0, nullptr);
-        }
+        if (storageAccess) beginGraphicsStorageAccess();
         if (sampledCube)
             for (std::uint32_t layer = 0; layer < sampledCube->layers; ++layer)
                 imageBarrier(sampledCube->color.image, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -3529,7 +3533,8 @@ struct VulkanRenderer::Impl {
     void clearAttachments(bool clearColorAttachment, bool clearDepthAttachment, const Color& color,
                           HIGH_PRECISION alpha, bool srgb, bool useScissor = true,
                           std::optional<float> nativeDepthClear = {},
-                          std::optional<std::uint32_t> nativeStencilClear = {}) {
+                          std::optional<std::uint32_t> nativeStencilClear = {},
+                          std::span<const std::array<HIGH_PRECISION, 4>> attachmentColors = {}) {
         std::vector<VkClearAttachment> attachments;
         if (clearColorAttachment) {
             const auto appendColor = [&](std::uint32_t slot, VkFormat format) {
@@ -3539,10 +3544,12 @@ struct VulkanRenderer::Impl {
                 VkClearAttachment attachment{};
                 attachment.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
                 attachment.colorAttachment = slot;
-                attachment.clearValue.color.float32[0] = encode ? linearToSRGB(color.r) : static_cast<float>(color.r);
-                attachment.clearValue.color.float32[1] = encode ? linearToSRGB(color.g) : static_cast<float>(color.g);
-                attachment.clearValue.color.float32[2] = encode ? linearToSRGB(color.b) : static_cast<float>(color.b);
-                attachment.clearValue.color.float32[3] = static_cast<float>(alpha);
+                const auto rgba = slot < attachmentColors.size() ? attachmentColors[slot] :
+                    std::array<HIGH_PRECISION, 4>{color.r, color.g, color.b, alpha};
+                for (std::size_t component = 0; component < 3; ++component)
+                    attachment.clearValue.color.float32[component] = encode ?
+                        linearToSRGB(rgba[component]) : static_cast<float>(rgba[component]);
+                attachment.clearValue.color.float32[3] = static_cast<float>(rgba[3]);
                 attachments.push_back(attachment);
             };
             if (active->managedAttachment)
@@ -3652,10 +3659,29 @@ struct VulkanRenderer::Impl {
 #include "renderers/vulkan/VulkanWindowPresentation.inc"
 #include "renderers/vulkan/VulkanCompute.inc"
 #include "renderers/vulkan/VulkanNodeRender.inc"
+#include "renderers/vulkan/VulkanNodeRenderReadback.inc"
 };
 
 void VulkanNodeRender::draw(VulkanRenderer& renderer, const Draw& command) {
     renderer.impl->drawNodeGraphics(command);
+}
+
+void VulkanNodeRender::setRenderTarget(VulkanRenderer& renderer, const JSValue& target, std::uint32_t face, std::uint32_t mip) {
+    renderer.impl->setNodeRenderTarget(target, face, mip);
+}
+
+void VulkanNodeRender::clear(VulkanRenderer& renderer, bool color, bool depth, bool stencil, const JSValue& mrt) {
+    if (renderer.impl->nodeRenderFramebuffer.isNull() && !stencil) {
+        renderer.clear(color, depth);
+        return;
+    }
+    renderer.impl->clearNodeRenderTarget(color, depth, stencil, mrt);
+}
+
+JSValue VulkanNodeRender::readRenderTargetPixelsAsync(VulkanRenderer& renderer, const JSValue& target,
+                                                     std::uint32_t x, std::uint32_t y, std::uint32_t width,
+                                                     std::uint32_t height, std::uint32_t index, std::uint32_t face) {
+    return renderer.impl->readNodeRenderTargetPixelsAsync(target, x, y, width, height, index, face);
 }
 
 void VulkanCompute::dispatch(VulkanRenderer& renderer, std::span<const std::uint32_t> spirv,

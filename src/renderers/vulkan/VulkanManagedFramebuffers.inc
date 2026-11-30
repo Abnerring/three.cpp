@@ -419,12 +419,13 @@ static bool previousVolumeAttachmentSharesMip(std::span<const ManagedColorAttach
     });
 }
 
-void beginManagedFramebufferFrame(bool clearColor,bool clearDepth,const Color& color,HIGH_PRECISION alpha,bool srgb){
+void beginManagedFramebufferFrame(bool clearColor,bool clearDepth,const Color& color,HIGH_PRECISION alpha,bool srgb,bool storageAccess=false){
     activeDescriptorPool=0;
     for(auto pool:descriptorPools)check(api.vkResetDescriptorPool(device,pool,0),"vkResetDescriptorPool");
     check(api.vkResetCommandBuffer(commandBuffer,0),"vkResetCommandBuffer(native framebuffer)");
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};begin.flags=VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     check(api.vkBeginCommandBuffer(commandBuffer,&begin),"vkBeginCommandBuffer(native framebuffer)");
+    if(storageAccess)beginGraphicsStorageAccess();
     std::vector<VkClearAttachment> initialColors;
     for(std::uint32_t slot=0;slot<active->managedColors.size();++slot){
         const auto& attachment=active->managedColors[slot];

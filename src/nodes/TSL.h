@@ -9,4 +9,6 @@
 #include "nodes/tsl/TSLFunctionRuntime.h"
 #include "nodes/tsl/TSLShaderNodes.h"
 
+#include "nodes/core/MRTNode.h"
+#include "nodes/core/OutputStructNode.h"
 #include "nodes/materialx/MaterialXNodes.h"

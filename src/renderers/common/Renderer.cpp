@@ -152,6 +152,12 @@ std::size_t byteIndex(double value) {
         throw JSRangeError("Invalid compute readback byte range");
     return static_cast<std::size_t>(value);
 }
+
+std::uint32_t framebufferIndex(const JSValue& value) {
+    const auto index = byteIndex(value.toNumber());
+    if (index > UINT32_MAX) throw JSRangeError("Invalid render target face or mip level");
+    return static_cast<std::uint32_t>(index);
+}
 }
 
 struct Renderer::State {
@@ -167,6 +173,13 @@ struct Renderer::State {
     std::vector<JSValue> renderLists;
     std::size_t renderDepth = 0;
     JSValue fallbackScene;
+
+    struct RenderTargetSelection {
+        JSValue target;
+        std::uint32_t face, mip;
+
+        void bind(VulkanRenderer& backend) const { VulkanNodeRender::setRenderTarget(backend, target, face, mip); }
+    };
 
     State(VulkanRendererParameters parameters, VulkanRenderer* backend) : parameters(parameters), backend(backend) {}
 
@@ -239,7 +252,7 @@ struct Renderer::State {
     }
 
     void drawObject(const JSValue& renderer, const JSValue& scene, const JSValue& camera,
-                    const JSValue& item, const JSValue& lights) {
+                    const JSValue& item, const JSValue& lights, const RenderTargetSelection& target) {
 #ifdef THREECPP_HAS_NATIVE_TINT
         const auto object = item.get("object");
         const auto geometry = item.get("geometry");
@@ -313,6 +326,7 @@ struct Renderer::State {
             command.start = static_cast<std::uint32_t>(byteIndex(start));
             command.count = static_cast<std::uint32_t>(byteIndex(end - start));
             command.frontFaceCW = call(object.get("matrixWorld"), "determinant").toNumber() < 0;
+            target.bind(*backend);
             VulkanNodeRender::draw(*backend, command);
             const auto stats = renderer.get("info").get("render");
             increment(stats, "drawCalls");
@@ -327,6 +341,7 @@ struct Renderer::State {
         (void)camera;
         (void)item;
         (void)lights;
+        (void)target;
         throw std::logic_error("TSL drawing requires the native Tint compiler");
 #endif
     }
@@ -365,8 +380,9 @@ struct Renderer::State {
 
         const auto timestamp = "r:" + stats.get("frameCalls").toString() + ":f" + info.get("frame").toString();
         const auto inspector = renderer.get("inspector");
-        const auto target = call(renderer, "getRenderTarget");
-        call(inspector, "beginRender", {timestamp, scene, camera, target});
+        const RenderTargetSelection target{call(renderer, "getRenderTarget"),
+            framebufferIndex(renderer.get("_activeCubeFace")), framebufferIndex(renderer.get("_activeMipmapLevel"))};
+        call(inspector, "beginRender", {timestamp, scene, camera, target.target});
         if (scene.get("matrixWorldAutoUpdate").strictEquals(true)) call(scene, "updateMatrixWorld");
         const auto coordinates = renderer.get("coordinateSystem");
         if (!camera.get("coordinateSystem").strictEquals(coordinates)) {
@@ -378,7 +394,7 @@ struct Renderer::State {
 
         if (fallbackScene.isUndefined()) fallbackScene = nativeSceneConstructor().construct();
         const auto sceneRef = scene.get("isScene").strictEquals(true) ? scene : fallbackScene;
-        call(sceneRef, "onBeforeRender", {renderer, scene, camera, target});
+        call(sceneRef, "onBeforeRender", {renderer, scene, camera, target.target});
         const auto projection = nativeMatrix4Constructor().construct();
         call(projection, "multiplyMatrices", {camera.get("projectionMatrix"), camera.get("matrixWorldInverse")});
         const auto frustum = nativeFrustumConstructor().construct();
@@ -393,13 +409,16 @@ struct Renderer::State {
 
         const auto background = sceneRef.get("background");
         const bool backgroundColor = background.isObject() && background.get("isColor").strictEquals(true);
+        target.bind(*backend);
         if (renderer.get("autoClear").strictEquals(true) || backgroundColor) {
             const auto previous = backend->getClearColor();
             const auto previousAlpha = backend->getClearAlpha();
             if (backgroundColor) backend->setClearColor(Color(background.get("r").toNumber(), background.get("g").toNumber(),
                                                              background.get("b").toNumber()), 1);
             try {
-                backend->clear(renderer.get("autoClearColor").toBoolean(), renderer.get("autoClearDepth").toBoolean());
+                VulkanNodeRender::clear(*backend, renderer.get("autoClearColor").toBoolean(),
+                    renderer.get("autoClearDepth").toBoolean(), renderer.get("autoClearStencil").toBoolean(),
+                    call(renderer, "getMRT"));
             } catch (...) {
                 if (backgroundColor) backend->setClearColor(previous, previousAlpha);
                 throw;
@@ -409,10 +428,10 @@ struct Renderer::State {
         const auto lights = list.get("lightsNode");
         for (const auto* bucket : {"opaque", "transparent"}) {
             if (!renderer.get(bucket).strictEquals(true)) continue;
-            forEach(list.get(bucket), [&](const JSValue& item) { drawObject(renderer, sceneRef, camera, item, lights); });
+            forEach(list.get(bucket), [&](const JSValue& item) { drawObject(renderer, sceneRef, camera, item, lights, target); });
         }
         frame.renderId = restore.renderId;
-        call(sceneRef, "onAfterRender", {renderer, scene, camera, target});
+        call(sceneRef, "onAfterRender", {renderer, scene, camera, target.target});
         call(inspector, "finishRender", {timestamp});
         return {};
     }
@@ -665,13 +684,18 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     object_.set("_initialized", false);
     object_.set("_isDeviceLost", false);
     object_.set("_nodes", nullptr);
+    object_.set("_samples", 0);
+    object_.set("_renderTarget", nullptr);
+    object_.set("_mrt", nullptr);
+    object_.set("_activeCubeFace", 0);
+    object_.set("_activeMipmapLevel", 0);
     object_.set("coordinateSystem", WebGPUCoordinateSystem);
-    for (const auto* name : {"depth", "autoClear", "autoClearColor", "autoClearDepth", "sortObjects", "opaque", "transparent"})
+    for (const auto* name : {"depth", "autoClear", "autoClearColor", "autoClearDepth", "autoClearStencil",
+                             "sortObjects", "opaque", "transparent"})
         object_.set(name, true);
     object_.set("outputColorSpace", SRGBColorSpace);
     object_.set("toneMapping", NoToneMapping);
     object_.set("toneMappingExposure", 1);
-    object_.set("currentSamples", 0);
     auto library = JSValue::object();
     library.set("fromMaterial", JSValue::function(+[](const JSValue&, const Args& args, const Args&) -> JSValue {
         const auto material = argument(args, 0);
@@ -702,7 +726,9 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     object_.set("inspector", inspector);
     const auto weak = std::make_shared<State::Token>(state_);
     const auto token = JSValue::hostObject(weak, weak.get(), State::tokenType);
-    for (const auto* name : {"init", "render", "compute", "computeAsync", "getArrayBufferAsync", "getRenderTarget", "getMRT"}) {
+    for (const auto* name : {"init", "render", "compute", "computeAsync", "getArrayBufferAsync",
+                             "setRenderTarget", "getRenderTarget", "getActiveCubeFace", "getActiveMipmapLevel",
+                             "setMRT", "getMRT", "readRenderTargetPixelsAsync"}) {
         object_.set(name, JSValue::function(+[](const JSValue& renderer, const Args& args, const Args& c) -> JSValue {
             const auto method = c[1];
             if (method.strictEquals("init")) return State::init(renderer, c[0]);
@@ -713,25 +739,47 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
                 return state->compute(renderer, argument(args, 0), argument(args, 1, nullptr));
             if (method.strictEquals("render"))
                 return state->render(renderer, argument(args, 0), argument(args, 1));
-            if (method.strictEquals("getMRT")) return nullptr;
-            if (method.strictEquals("getRenderTarget")) {
-                const auto target = state->backend ? state->backend->getRenderTarget() : nullptr;
-                if (!target) return nullptr;
-                auto result = JSValue::object();
-                result.set("depthBuffer", target->depthBuffer);
-                result.set("samples", target->samples);
-                result.set("textures", JSValue::array());
-                return result;
+            if (method.strictEquals("getRenderTarget")) return renderer.get("_renderTarget");
+            if (method.strictEquals("getActiveCubeFace")) return renderer.get("_activeCubeFace");
+            if (method.strictEquals("getActiveMipmapLevel")) return renderer.get("_activeMipmapLevel");
+            if (method.strictEquals("setRenderTarget")) {
+                auto receiver = renderer;
+                receiver.set("_renderTarget", argument(args, 0));
+                receiver.set("_activeCubeFace", argument(args, 1, JSValue(0)));
+                receiver.set("_activeMipmapLevel", argument(args, 2, JSValue(0)));
+                return {};
+            }
+            if (method.strictEquals("getMRT")) return renderer.get("_mrt");
+            if (method.strictEquals("setMRT")) {
+                auto receiver = renderer;
+                receiver.set("_mrt", argument(args, 0));
+                return renderer;
+            }
+            if (method.strictEquals("readRenderTargetPixelsAsync")) {
+                try {
+                    if (!state->backend || !renderer.get("_initialized").strictEquals(true))
+                        throw std::logic_error("Renderer has not been initialized");
+                    return VulkanNodeRender::readRenderTargetPixelsAsync(*state->backend, argument(args, 0),
+                        framebufferIndex(argument(args, 1)), framebufferIndex(argument(args, 2)),
+                        framebufferIndex(argument(args, 3)), framebufferIndex(argument(args, 4)),
+                        framebufferIndex(argument(args, 5, JSValue(0))), framebufferIndex(argument(args, 6, JSValue(0))));
+                } catch (...) {
+                    return rejectNativePromise(nativeExceptionValue(std::current_exception()));
+                }
             }
             return state->readback(renderer, c[0], args);
-        }, {token, name}, name, std::string_view(name) == "render" ? 2 : name[0] == 'c' ||
-            std::string_view(name) == "getArrayBufferAsync" ? 1 : 0));
+        }, {token, name}, name, std::string_view(name) == "readRenderTargetPixelsAsync" ? 5 :
+            std::string_view(name) == "render" ? 2 : name[0] == 'c' ||
+            std::string_view(name) == "getArrayBufferAsync" || std::string_view(name).starts_with("set") ? 1 : 0));
     }
-    for (const auto* name : {"currentColorSpace", "currentToneMapping", "isOutputTarget"}) {
+    for (const auto* name : {"currentColorSpace", "currentToneMapping", "currentSamples", "isOutputTarget"}) {
         JSPropertyDescriptor descriptor;
         descriptor.getter = JSValue::function(+[](const JSValue& renderer, const Args&, const Args& c) -> JSValue {
-            const bool output = call(renderer, "getRenderTarget").isNull();
+            const auto target = call(renderer, "getRenderTarget");
+            const bool output = target.isNull();
             if (c[0].strictEquals("isOutputTarget")) return output;
+            if (c[0].strictEquals("currentSamples"))
+                return output ? renderer.get("_samples") : target.get("samples");
             if (c[0].strictEquals("currentToneMapping"))
                 return output ? renderer.get("toneMapping") : JSValue(NoToneMapping);
             return output ? renderer.get("outputColorSpace") : JSValue(LinearSRGBColorSpace);
@@ -757,6 +805,29 @@ JSValue Renderer::computeAsync(JSValue nodes, JSValue size) {
 
 JSValue Renderer::getArrayBufferAsync(JSValue attribute, JSValue target, JSValue offset, JSValue count) {
     return object_.get("getArrayBufferAsync").call(object_, {attribute, target, offset, count});
+}
+
+void Renderer::setRenderTarget(JSValue target, std::uint32_t activeCubeFace, std::uint32_t activeMipmapLevel) {
+    call(object_, "setRenderTarget", {target, double(activeCubeFace), double(activeMipmapLevel)});
+}
+
+JSValue Renderer::getRenderTarget() const { return call(object_, "getRenderTarget"); }
+
+std::uint32_t Renderer::getActiveCubeFace() const { return framebufferIndex(call(object_, "getActiveCubeFace")); }
+std::uint32_t Renderer::getActiveMipmapLevel() const { return framebufferIndex(call(object_, "getActiveMipmapLevel")); }
+
+Renderer& Renderer::setMRT(JSValue mrt) {
+    call(object_, "setMRT", {mrt});
+    return *this;
+}
+
+JSValue Renderer::getMRT() const { return call(object_, "getMRT"); }
+
+JSValue Renderer::readRenderTargetPixelsAsync(JSValue target, std::uint32_t x, std::uint32_t y,
+                                              std::uint32_t width, std::uint32_t height,
+                                              std::uint32_t textureIndex, std::uint32_t faceIndex) {
+    return call(object_, "readRenderTargetPixelsAsync", {target, double(x), double(y), double(width), double(height),
+                double(textureIndex), double(faceIndex)});
 }
 
 VulkanRenderer& Renderer::vulkanBackend() {

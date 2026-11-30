@@ -1,6 +1,7 @@
 #include "cameras/OrthographicCamera.h"
 #include "core/JSGlobal.h"
 #include "core/JSPromise.h"
+#include "core/RenderTarget.h"
 #include "geometries/PlaneGeometry.h"
 #include "materials/nodes/MeshBasicNodeMaterial.h"
 #include "nodes/accessors/Position.h"
@@ -10,6 +11,8 @@
 #include "nodes/accessors/Texture3DNode.h"
 #include "nodes/accessors/TextureNode.h"
 #include "nodes/core/IndexNode.h"
+#include "nodes/core/MRTNode.h"
+#include "nodes/core/PropertyNode.h"
 #include "nodes/core/UniformNode.h"
 #include "nodes/display/ScreenNode.h"
 #include "nodes/tsl/TSLBase.h"
@@ -815,6 +818,54 @@ void runLayeredStorageTextures(WebGPURenderer& renderer, const JSValue& camera) 
     }
 }
 
+void runMultipleRenderTargets(WebGPURenderer& renderer, const JSValue& camera) {
+    const auto tsl = nativeTSLBase();
+    auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+    material.set("colorNode", tsl.get("vec3").call({}, {1, 0, 0}));
+    const auto scene = nativeSceneConstructor().construct();
+    const auto mesh = nativeMeshConstructor().construct({nativePlaneGeometryConstructor().construct({2, .8}), material});
+    call(mesh.get("position"), "set", {.1, .5, 0});
+    call(scene, "add", {mesh});
+    auto outputs = JSValue::object();
+    // The attachment order differs from the declaration order.
+    outputs.set("auxColor", tsl.get("vec4").call({}, {0, 1, 0, 1}));
+    outputs.set("output", nativePropertyNodeBinding("output"));
+    const auto mrt = nativeMRTNodeBinding("mrt").call({}, {outputs});
+    call(mrt, "setClearColor", {"auxColor", 0x0000ff});
+
+    for (const int samples : {0, 4}) {
+        auto options = JSValue::object();
+        options.set("count", 2);
+        options.set("samples", samples);
+        const auto target = nativeRenderTargetConstructor().construct({size, size, options});
+        const auto attachments = target.get("textures");
+        attachments.get("0").set("name", "output");
+        attachments.get("1").set("name", "auxColor");
+
+        renderer.setMRT(mrt).setRenderTarget(target);
+        require(renderer.getMRT().strictEquals(mrt) && renderer.getRenderTarget().strictEquals(target),
+                "Renderer did not retain the active MRT and render target");
+        renderer.render(scene, camera);
+        renderer.setMRT(nullptr).setRenderTarget(nullptr);
+
+        const auto expectAttachment = [&](std::uint32_t index, std::uint32_t row, RGB color) {
+            const auto bytes = await(renderer.readRenderTargetPixelsAsync(target, size / 2, row, 1, 1, index));
+            if (!bytes.get("length").strictEquals(4) || !bytes.get("0").strictEquals(color[0]) ||
+                !bytes.get("1").strictEquals(color[1]) || !bytes.get("2").strictEquals(color[2]) ||
+                !bytes.get("3").strictEquals(255)) {
+                throw std::runtime_error("Incorrect MRT attachment " + std::to_string(index) +
+                                         " with samples=" + std::to_string(samples));
+            }
+        };
+        expectAttachment(0, size / 4, red);
+        expectAttachment(1, size / 4, green);
+        expectAttachment(1, size * 3 / 4, blue);
+
+        renderer.render(scene, camera);
+        expectPixel(renderer.vulkanBackend().readPixels(), 24, 12, red, "Default framebuffer after clearing MRT state");
+    }
+}
+
 void runSrgbTextureNode(WebGPURenderer& renderer, const JSValue& camera) {
     const auto bytes = nativeGlobalBinding("Uint8Array").construct({4});
     setTexel(bytes, 0, {128, 64, 192});
@@ -871,6 +922,7 @@ void run(bool validation) {
     runStorageTextureFormats(renderer, camera);
     runIntegerStorageTextureFormats(renderer);
     runLayeredStorageTextures(renderer, camera);
+    runMultipleRenderTargets(renderer, camera);
     runSrgbTextureNode(renderer, camera);
     runGraphicsStorageTextures(renderer, camera);
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);

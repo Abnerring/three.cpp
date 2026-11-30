@@ -1,3 +1,10 @@
+# 2026-12-01 现代 Vulkan 多渲染目标
+
+原生 MRTNode 与 OutputStructNode 按固定版源码生成带位置的 WGSL 输出。WebGPURenderer 接入 setRenderTarget、setMRT 和按附件索引的 fence 异步读回。Vulkan 复用帧缓冲设施，支持二维基础 mip、逐附件颜色清除和逐附件 MSAA 颜色解析。
+
+固定版 WGSL 差分、Windows 像素测试和 Khronos 同步验证通过。后续对齐逐附件混合、其他纹理维度与 mip、深度纹理和现代输出转换。
+
+
 # 2026-12-01 Vulkan 图形着色器读取存储纹理
 
 对齐固定版 WGSLNodeBuilder 的图形阶段访问规则。顶点与片元存储绑定为只读，计算阶段使用节点声明的访问权限。Vulkan 图形描述符绑定单 mip 的 GENERAL 视图，并在绘制前同步计算写入。

@@ -1,6 +1,11 @@
 ﻿#pragma once
+#include "core/JSValue.h"
 #include <string>
 #include <vector>
+
+JSValue nativeOutputStructNodeConstructor();
+JSValue nativeOutputStructNodeModule();
+JSValue nativeOutputStructNodeBinding(const std::string& name);
 
 // Port of the rules in src/nodes/core/OutputStructNode.js at the pinned revision. The node writes
 // several values out at once, and three of its rules are worth writing down.

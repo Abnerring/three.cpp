@@ -326,18 +326,27 @@ std::string getBindings(const JSValue& builder, std::initializer_list<const char
     return declarations;
 }
 
+std::string getStageParameters(const JSValue& builder, const char* stage);
+
 std::string getStructs(const JSValue& builder, const char* stage) {
     const auto structs = builder.get("structs").get(stage);
     std::string code;
     for (std::uint32_t i = 0; i < structs.length(); ++i) {
         const auto entry = structs.get(JSValue(i));
         code += "struct " + entry.get("name").toString() + " {\n";
+        const bool isOutput = entry.get("output").strictEquals(true);
         const auto members = entry.get("members");
         for (std::uint32_t j = 0; j < members.length(); ++j) {
             const auto member = members.get(JSValue(j));
             auto type = typeName(member.get("type").toString());
             if (member.get("atomic").toBoolean()) type = "atomic<" + type + ">";
-            code += "\t" + member.get("name").toString() + " : " + type + ",\n";
+            code += '\t';
+            if (isOutput) code += "@location( " + member.get("index").toString() + " ) ";
+            code += member.get("name").toString() + " : " + type + ",\n";
+        }
+        if (isOutput) {
+            const auto builtins = getStageParameters(builder, "output");
+            if (!builtins.empty()) code += "\t" + builtins + ",\n";
         }
         code += "};\n";
     }
@@ -377,6 +386,7 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
     }
     if (method == "getVertexIndex") return getBuiltin(builder, "vertex", "vertex_index", "vertexIndex", "u32");
     if (method == "getFragCoord") return getBuiltin(builder, "fragment", "position", "fragCoord", "vec4<f32>");
+    if (method == "getFragDepth") return "output." + getBuiltin(builder, "output", "frag_depth", "depth", "f32").toString();
     if (method == "getFrontFacing") return getBuiltin(builder, "fragment", "front_facing", "frontFacing", "bool");
     if (method == "getOutputStructName") return "output";
     // WebGPU keeps the UV unchanged. The Vulkan upload handles the image's flipY flag.
@@ -547,7 +557,7 @@ JSValue createBuilder(const JSValue& object, const JSValue& renderer) {
     for (const auto* name : {"getType", "getInstanceIndex", "getInvocationLocalIndex", "isAvailable",
          "hasBuiltin", "getUniformFromNode", "getPropertyName", "generateArrayDeclaration", "getVar", "getVars",
          "generateConstStatement", "generateLetStatement", "getBitcastMethod", "getTernary", "getScopedArray",
-         "buildFunctionCode", "getMethod", "getVertexIndex", "getFragCoord", "getFrontFacing", "getOutputStructName", "isFlipY",
+         "buildFunctionCode", "getMethod", "getVertexIndex", "getFragCoord", "getFragDepth", "getFrontFacing", "getOutputStructName", "isFlipY",
          "generateTexture", "generateTextureLevel", "generateTextureBias", "generateTextureGrad",
          "generateTextureSize", "generateTextureLoad", "generateStorageTextureLoad", "generateTextureStore"}) {
         prototype.set(name, JSValue::function(dispatch, {name, base.get("prototype")}, name, 0));
@@ -561,6 +571,7 @@ JSValue createBuilder(const JSValue& object, const JSValue& renderer) {
     auto builtins = JSValue::object(nullptr);
     builtins.set("vertex", JSValue::object(nullptr));
     builtins.set("fragment", JSValue::object(nullptr));
+    builtins.set("output", JSValue::object(nullptr));
     builder.set("_builtins", builtins);
     return builder;
 }
@@ -758,20 +769,34 @@ WGSLGraphicsProgram buildWGSLGraphicsProgram(const JSValue& object, const JSValu
         "\treturn varyings;\n}\n";
 
     builder.set("shaderStage", "fragment");
-    const auto outputType = call(builder, "getOutputType");
     const auto fragmentNodes = builder.get("flowNodes").get("fragment");
     const auto fragmentRoot = fragmentNodes.get(JSValue(fragmentNodes.length() - 1));
-    const auto valueType = call(fragmentRoot, "getNodeType", {builder});
-    fragmentValue = call(builder, "format", {fragmentValue, valueType, outputType});
+    const auto rootOutput = fragmentRoot.get("outputNode");
+    const auto outputNode = rootOutput.isObject() ? rootOutput : fragmentRoot;
+    std::string fragmentType, fragmentDeclarations, fragmentReturn;
+    if (outputNode.get("isOutputStructNode").strictEquals(true)) {
+        fragmentType = typeName(call(outputNode, "getNodeType", {builder}).toString());
+        fragmentDeclarations = "var<private> output : " + fragmentType + ";\n";
+        fragmentReturn = "\treturn " + fragmentValue.toString() + ";\n";
+    } else {
+        const auto outputType = call(builder, "getOutputType");
+        const auto valueType = call(fragmentRoot, "getNodeType", {builder});
+        fragmentValue = call(builder, "format", {fragmentValue, valueType, outputType});
+        fragmentType = "OutputStruct";
+        auto members = "@location(0) color : " + typeName(outputType.toString());
+        const auto builtins = getStageParameters(builder, "output");
+        if (!builtins.empty()) appendMember(members, builtins);
+        fragmentDeclarations = "struct OutputStruct {\n\t" + members + "\n};\n"
+            "var<private> output : OutputStruct;\n";
+        fragmentReturn = "\toutput.color = " + fragmentValue.toString() + ";\n\treturn output;\n";
+    }
     builder.set("shaderStage", nullptr);
     result.fragmentSource = signature + "diagnostic( off, derivative_uniformity );\n" +
-        getStructs(builder, "fragment") + bindings +
-        "struct OutputStruct {\n\t@location(0) color : " + typeName(outputType.toString()) + "\n};\n"
-        "var<private> output : OutputStruct;\n" +
+        getStructs(builder, "fragment") + bindings + fragmentDeclarations +
         call(builder, "getVars", {"fragment", true}).toString() +
         call(builder, "getCodes", {"fragment"}).toString() +
-        "\n@fragment fn main( " + fragmentInputs + " ) -> OutputStruct {\n" +
-        fragmentFlow + "\toutput.color = " + fragmentValue.toString() + ";\n\treturn output;\n}\n";
+        "\n@fragment fn main( " + fragmentInputs + " ) -> " + fragmentType + " {\n" +
+        fragmentFlow + fragmentReturn + "}\n";
     builder.set("vertexShader", result.vertexSource);
     builder.set("fragmentShader", result.fragmentSource);
     result.updateNodes = builder.get("updateNodes");

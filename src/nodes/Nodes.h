@@ -22,6 +22,8 @@
 //
 // Because the majority of the export groups is still unported, this is an honest partial aggregator.
 #include "nodes/accessors/MaterialNode.h"
+#include "nodes/core/MRTNode.h"
+#include "nodes/core/OutputStructNode.h"
 #include "nodes/core/PropertyNode.h"
 #include "nodes/functions/PhongLightingModel.h"
 #include "nodes/lighting/BasicEnvironmentNode.h"

@@ -1,0 +1,55 @@
+import assert from 'node:assert/strict';
+import {execFileSync} from 'node:child_process';
+import path from 'node:path';
+import {pathToFileURL} from 'node:url';
+
+const upstream = path.resolve(process.argv[2]);
+const binary = path.resolve(process.argv[3]);
+const lock = (await import('../../../../upstream.json', {with: {type: 'json'}})).default;
+assert.equal(execFileSync('git', ['-C', upstream, 'rev-parse', 'HEAD'], {encoding: 'utf8'}).trim(), lock.commit);
+const load = file => import(pathToFileURL(path.join(upstream, 'src', file)));
+const {default: WGSLNodeBuilder} = await load('renderers/webgpu/nodes/WGSLNodeBuilder.js');
+const {Texture, WebGPUCoordinateSystem} = await load('Three.WebGPU.js');
+const {mrt, vec4} = await load('Three.TSL.js');
+
+const target = {textures: ['output', 'normal'].map(name => Object.assign(new Texture(), {name}))};
+const merged = mrt({normal: vec4(0, 1, 0, 1), unused: vec4(1, 1, 1, 1), output: vec4(1, 0, 0, 1)})
+    .merge(mrt({normal: vec4(0, 0, 1, 1)}));
+const material = {
+    build(builder) {
+        builder.addFlow('vertex', vec4(0, 0, 0, 1));
+        builder.addStack();
+        builder.stack.outputNode = merged;
+        builder.addFlow('fragment', builder.removeStack());
+    }
+};
+const renderer = {
+    coordinateSystem: WebGPUCoordinateSystem,
+    contextNode: {isContextNode: true, getFlowContextData: () => ({})},
+    library: {fromMaterial: material => material},
+    debug: {diagnostics: {keywords: false}},
+    getRenderTarget: () => target
+};
+const builder = new WGSLNodeBuilder({geometry: {}, material}, renderer);
+builder.build();
+
+function describeShader(source) {
+    const compact = source.replace(/\s+/g, '');
+    const fields = [...compact.matchAll(/@location\((\d+)\)(m\d+):([a-z0-9<>]+)/g)]
+        .map(([, location, name, type]) => [Number(location), name, type]);
+    const colors = [...compact.matchAll(/output\.(m\d+)=vec4<f32>\(([^;]+)\);/g)]
+        .map(([, name, color]) => [name, ...color.split(',').map(Number)]);
+    const returnType = compact.match(/@fragmentfnmain\([^)]*\)->(\w+)/)?.[1];
+    const result = compact.match(/return(output);/)?.[1];
+    return {fields, colors, returnType, result};
+}
+
+const expected = describeShader(builder.fragmentShader);
+assert.deepEqual(expected, {
+    fields: [[0, 'm0', 'vec4<f32>'], [1, 'm1', 'vec4<f32>']],
+    colors: [['m0', 1, 0, 0, 1], ['m1', 0, 0, 1, 1]],
+    returnType: 'OutputType',
+    result: 'output'
+});
+assert.deepEqual(describeShader(execFileSync(binary, {encoding: 'utf8'})), expected);
+console.log('MRTNode parity passed for location order and merged output values');

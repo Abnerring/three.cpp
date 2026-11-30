@@ -96,6 +96,46 @@ struct NodeDataTexture {
 std::vector<std::shared_ptr<NodeDataTexture>> nodeDataTextures;
 std::map<VkFormat, TextureRef> nodeDefaultImages;
 
+struct NodeRenderTarget {
+    JSWeakValue owner, disposeListener;
+    JSValue framebuffer, multisampleFramebuffer, depth;
+    std::vector<JSValue> images, multisampleAttachments;
+    std::vector<JSWeakValue> textures;
+    std::vector<std::uint32_t> formats;
+    std::uint32_t width = 0, height = 0, depthFormat = 0, samples = 1;
+    bool resolveColor = true;
+    static constexpr std::uint32_t mip = 0;
+
+    JSValue drawFramebuffer() const {
+        return samples > 1 ? multisampleFramebuffer : framebuffer;
+    }
+};
+std::vector<NodeRenderTarget> nodeRenderTargets;
+JSValue nodeRenderFramebuffer = nullptr;
+Vector4 nodeRenderSavedViewport, nodeRenderSavedScissor;
+bool nodeRenderSavedScissorTest = false;
+
+static JSValue nodeFramebufferCall(const JSValue& gl, const char* name, const std::vector<JSValue>& args = {}) {
+    return gl.get(name).call(gl, args);
+}
+
+void releaseNodeRenderTarget(const JSValue& gl, const NodeRenderTarget& entry) {
+    nodeFramebufferCall(gl, "deleteFramebuffer", {entry.framebuffer});
+    if (!entry.multisampleFramebuffer.isUndefined())
+        nodeFramebufferCall(gl, "deleteFramebuffer", {entry.multisampleFramebuffer});
+    if (!entry.depth.isUndefined()) nodeFramebufferCall(gl, "deleteRenderbuffer", {entry.depth});
+    for (const auto& attachment : entry.multisampleAttachments)
+        nodeFramebufferCall(gl, "deleteRenderbuffer", {attachment});
+    for (const auto& image : entry.images) nodeFramebufferCall(gl, "deleteTexture", {image});
+    for (const auto& weak : entry.textures) {
+        if (const auto texture = weak.lock())
+            std::erase_if(nodeDataTextures, [&](const auto& data) {
+                const auto owner = data->owner.lock();
+                return owner && owner->strictEquals(*texture);
+            });
+    }
+}
+
 auto findNodeDataTexture(const JSValue& texture) {
     std::erase_if(nodeDataTextures, [](const auto& entry) { return entry->owner.expired(); });
     return std::ranges::find_if(nodeDataTextures, [&](const auto& entry) {
@@ -146,6 +186,303 @@ void clearNodeDataTextures() {
     }
     nodeDataTextures.clear();
     nodeDefaultImages.clear();
+    for (auto& target : nodeRenderTargets) {
+        const auto owner = target.owner.lock();
+        const auto listener = target.disposeListener.lock();
+        if (owner && listener) {
+            try { owner->get("removeEventListener").call(*owner, {"dispose", *listener}); } catch (...) {}
+        }
+    }
+    nodeRenderTargets.clear();
+    nodeRenderFramebuffer = nullptr;
+}
+
+std::uint32_t nodeColorAttachmentFormat(const JSValue& texture) {
+    const auto format = texture.get("format").toNumber();
+    const auto type = texture.get("type").toNumber();
+    if (format == RGBAFormat) {
+        if (type == UnsignedByteType) return texture.get("colorSpace").strictEquals(SRGBColorSpace) ? 0x8c43 : 0x8058;
+        if (type == HalfFloatType) return 0x881a;
+        if (type == FloatType) return 0x8814;
+    } else if (format == RGFormat) {
+        if (type == UnsignedByteType) return 0x822b;
+        if (type == HalfFloatType) return 0x822f;
+        if (type == FloatType) return 0x8230;
+    } else if (format == RedFormat) {
+        if (type == UnsignedByteType) return 0x8229;
+        if (type == HalfFloatType) return 0x822d;
+        if (type == FloatType) return 0x822e;
+    }
+    throw std::invalid_argument("Unsupported Vulkan node attachment format or type");
+}
+
+void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_t mip) {
+    if (rendering || recording || computing || disposing)
+        throw std::logic_error("Cannot switch a Vulkan node target during a pass");
+    const bool defaultTarget = target.isNull() || target.isUndefined();
+    if (defaultTarget && nodeRenderFramebuffer.isNull()) return;
+    initializeManagedTextureCommands();
+    const auto gl = managedTextureCommands->object();
+    constexpr std::uint32_t framebuffer = 0x8d40, color0 = 0x8ce0, tex2D = 0x0de1, renderbuffer = 0x8d41;
+    const auto setRectangles = [&](const Vector4& view, const Vector4& scissor, bool test) {
+        currentViewport.copy(view);
+        currentScissor.copy(scissor);
+        currentScissorTest = test;
+        retainValidRectangle(currentViewport, gpuViewport);
+        retainValidRectangle(currentScissor, gpuScissor);
+    };
+    if (defaultTarget) {
+        nodeFramebufferCall(gl, "bindFramebuffer", {framebuffer, nullptr});
+        selectManagedFramebuffer();
+        nodeRenderFramebuffer = nullptr;
+        setRectangles(nodeRenderSavedViewport, nodeRenderSavedScissor, nodeRenderSavedScissorTest);
+        return;
+    }
+    if (!target.isObject() || !target.get("isRenderTarget").strictEquals(true))
+        throw std::invalid_argument("Expected a node RenderTarget");
+    if (face || target.get("depth").toNumber() != 1 || target.get("isRenderTarget3D").toBoolean() ||
+        target.get("multiview").toBoolean())
+        throw std::invalid_argument("Vulkan node render targets require two-dimensional attachments");
+    if (target.get("depthTexture").toBoolean())
+        throw std::invalid_argument("Vulkan node render target requires an internal depth buffer");
+    const auto samples = std::max(1u, nodeInputInteger(target.get("samples"), "render target sample count"));
+    if (!std::has_single_bit(samples))
+        throw std::invalid_argument("Vulkan node render target sample count must be a power of two");
+    if (samples > 1 && (!target.get("storeMultisampledColorBuffer").toBoolean() ||
+                        !target.get("storeMultisampledDepthBuffer").toBoolean() ||
+                        !target.get("storeMultisampledStencilBuffer").toBoolean()))
+        throw std::invalid_argument("Vulkan node render targets require persistent multisample attachments");
+    const auto resolveColor = target.get("resolveColorBuffer").strictEquals(true);
+    const auto targetWidth = nodeInputInteger(target.get("width"), "render target width");
+    const auto targetHeight = nodeInputInteger(target.get("height"), "render target height");
+    const auto attachments = target.get("textures");
+    const auto count = nodeInputInteger(attachments.get("length"), "render target attachment count");
+    const auto maxColors = nodeFramebufferCall(gl, "getParameter", {0x8cdf}).toNumber();
+    const auto maxOutputs = nodeFramebufferCall(gl, "getParameter", {0x8824}).toNumber();
+    if (!targetWidth || !targetHeight || count > maxColors || count > maxOutputs || !count)
+        throw std::invalid_argument("Invalid Vulkan node render target dimensions or attachment count");
+    if (mip)
+        throw std::invalid_argument("Vulkan node render targets currently support only mip level zero");
+    const auto depthFormat = target.get("stencilBuffer").toBoolean() ? 0x88f0u :
+        target.get("depthBuffer").toBoolean() ? 0x8cacu : 0u;
+    std::vector<JSValue> textures;
+    std::vector<std::uint32_t> formats;
+    textures.reserve(count);
+    formats.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i) {
+        auto texture = attachments.get(JSValue(i));
+        if (!texture.isObject() || !texture.get("isRenderTargetTexture").strictEquals(true) ||
+            std::ranges::any_of(textures, [&](const auto& other) { return texture.strictEquals(other); }))
+            throw std::invalid_argument("Vulkan node render target attachments must be distinct render target textures");
+        formats.push_back(nodeColorAttachmentFormat(texture));
+        textures.push_back(std::move(texture));
+    }
+    const auto targetRect = [&](const char* name) {
+        const auto value = target.get(name);
+        return Vector4(value.get("x").toNumber(), value.get("y").toNumber(),
+                       value.get("z").toNumber(), value.get("w").toNumber());
+    };
+    const auto targetViewport = targetRect("viewport"), targetScissor = targetRect("scissor");
+    const auto targetScissorTest = target.get("scissorTest").toBoolean();
+    auto current = std::ranges::find_if(nodeRenderTargets, [&](const auto& entry) {
+        const auto owner = entry.owner.lock();
+        return owner && owner->strictEquals(target);
+    });
+    const auto oldDraw = managedTextureCommands->boundFramebuffer(0x8ca9);
+    const auto oldRead = managedTextureCommands->boundFramebuffer(0x8ca8);
+    const bool cached = current != nodeRenderTargets.end() && current->width == targetWidth &&
+        current->height == targetHeight && current->depthFormat == depthFormat &&
+        current->samples == samples && current->formats == formats &&
+        std::ranges::equal(current->textures, textures, [](const auto& weak, const auto& value) {
+            const auto previous = weak.lock();
+            return previous && previous->strictEquals(value);
+        });
+    NodeRenderTarget next;
+    if (!cached) {
+        next.framebuffer = nodeFramebufferCall(gl, "createFramebuffer");
+        next.samples = samples;
+        if (samples > 1) next.multisampleFramebuffer = nodeFramebufferCall(gl, "createFramebuffer");
+    }
+    const JSValue selected = cached ? current->drawFramebuffer() : next.drawFramebuffer();
+    auto previousView = currentViewport, previousScissor = currentScissor;
+    const auto previousScissorTest = currentScissorTest;
+    try {
+        nodeFramebufferCall(gl, "bindFramebuffer", {framebuffer, cached ? selected : next.framebuffer});
+        if (!cached) {
+            next.owner = JSWeakValue(target);
+            next.width = targetWidth;
+            next.height = targetHeight;
+            next.formats = formats;
+            next.depthFormat = depthFormat;
+            auto outputs = JSValue::array();
+            const auto oldTexture = managedTextureCommands->boundTexture(0, tex2D);
+            const auto oldUnit = nodeFramebufferCall(gl, "getParameter", {0x84e0});
+            nodeFramebufferCall(gl, "activeTexture", {0x84c0});
+            const auto oldRenderbuffer = managedTextureCommands->boundRenderbuffer();
+            try {
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    const auto image = nodeFramebufferCall(gl, "createTexture");
+                    next.images.push_back(image);
+                    next.textures.emplace_back(textures[i]);
+                    nodeFramebufferCall(gl, "bindTexture", {tex2D, image});
+                    nodeFramebufferCall(gl, "texParameteri", {tex2D, 0x2800, 0x2600});
+                    nodeFramebufferCall(gl, "texParameteri", {tex2D, 0x2801, 0x2600});
+                    nodeFramebufferCall(gl, "texStorage2D", {tex2D, 1, formats[i], targetWidth, targetHeight});
+                    nodeFramebufferCall(gl, "framebufferTexture2D", {framebuffer, color0 + i, tex2D, image, 0});
+                    outputs.get("push").call(outputs, {color0 + i});
+                }
+                nodeFramebufferCall(gl, "drawBuffers", {outputs});
+                if (samples > 1) {
+                    nodeFramebufferCall(gl, "bindFramebuffer", {framebuffer, selected});
+                    for (std::uint32_t i = 0; i < count; ++i) {
+                        const auto attachment = nodeFramebufferCall(gl, "createRenderbuffer");
+                        next.multisampleAttachments.push_back(attachment);
+                        nodeFramebufferCall(gl, "bindRenderbuffer", {renderbuffer, attachment});
+                        nodeFramebufferCall(gl, "renderbufferStorageMultisample",
+                            {renderbuffer, samples, formats[i], targetWidth, targetHeight});
+                        nodeFramebufferCall(gl, "framebufferRenderbuffer",
+                            {framebuffer, color0 + i, renderbuffer, attachment});
+                    }
+                    nodeFramebufferCall(gl, "drawBuffers", {outputs});
+                }
+                if (depthFormat) {
+                    next.depth = nodeFramebufferCall(gl, "createRenderbuffer");
+                    nodeFramebufferCall(gl, "bindRenderbuffer", {renderbuffer, next.depth});
+                    if (samples > 1)
+                        nodeFramebufferCall(gl, "renderbufferStorageMultisample",
+                            {renderbuffer, samples, depthFormat, targetWidth, targetHeight});
+                    else
+                        nodeFramebufferCall(gl, "renderbufferStorage", {renderbuffer, depthFormat, targetWidth, targetHeight});
+                    nodeFramebufferCall(gl, "framebufferRenderbuffer", {framebuffer,
+                        depthFormat == 0x88f0 ? 0x821a : 0x8d00, renderbuffer, next.depth});
+                }
+            } catch (...) {
+                nodeFramebufferCall(gl, "bindTexture", {tex2D, oldTexture});
+                nodeFramebufferCall(gl, "activeTexture", {oldUnit});
+                nodeFramebufferCall(gl, "bindRenderbuffer", {renderbuffer, oldRenderbuffer});
+                throw;
+            }
+            nodeFramebufferCall(gl, "bindTexture", {tex2D, oldTexture});
+            nodeFramebufferCall(gl, "activeTexture", {oldUnit});
+            nodeFramebufferCall(gl, "bindRenderbuffer", {renderbuffer, oldRenderbuffer});
+        }
+        if (!selectManagedFramebuffer()) throw std::invalid_argument("Incomplete Vulkan node render target");
+    } catch (...) {
+        nodeFramebufferCall(gl, "bindFramebuffer", {0x8ca9, oldDraw});
+        nodeFramebufferCall(gl, "bindFramebuffer", {0x8ca8, oldRead});
+        if (!cached) releaseNodeRenderTarget(gl, next);
+        throw;
+    }
+    if (!cached) {
+        if (current == nodeRenderTargets.end()) {
+            const auto token = JSValue::hostObject(lifecycle, lifecycle.get(), "VulkanRenderer.Lifecycle");
+            const auto listener = JSValue::function(+[](const JSValue& source, const auto&, const auto& captures) -> JSValue {
+                const auto lifetime = std::static_pointer_cast<Lifecycle>(captures[0].hostPayload("VulkanRenderer.Lifecycle"));
+                if (!lifetime || !lifetime->owner) return {};
+                auto& renderer = *lifetime->owner;
+                const auto found = std::ranges::find_if(renderer.nodeRenderTargets, [&](const auto& entry) {
+                    const auto owner = entry.owner.lock();
+                    return owner && owner->strictEquals(source);
+                });
+                if (found == renderer.nodeRenderTargets.end()) return {};
+                if (renderer.nodeRenderFramebuffer.strictEquals(found->drawFramebuffer()))
+                    renderer.setNodeRenderTarget(nullptr, 0, 0);
+                const auto retired = std::move(*found);
+                renderer.nodeRenderTargets.erase(found);
+                renderer.releaseNodeRenderTarget(renderer.managedTextureCommands->object(), retired);
+                if (const auto callback = retired.disposeListener.lock())
+                    source.get("removeEventListener").call(source, {"dispose", *callback});
+                return {};
+            }, {token});
+            next.disposeListener = JSWeakValue(listener);
+            target.get("addEventListener").call(target, {"dispose", listener});
+            nodeRenderTargets.push_back(std::move(next));
+            current = std::prev(nodeRenderTargets.end());
+        } else {
+            next.disposeListener = current->disposeListener;
+            releaseNodeRenderTarget(gl, *current);
+            *current = std::move(next);
+        }
+        for (std::uint32_t i = 0; i < count; ++i) {
+            auto data = nodeDataTexture(textures[i]);
+            const auto storage = std::dynamic_pointer_cast<ManagedTextureStorage>(managedTextureCommands->storage(current->images[i]));
+            data->image = storage->resource;
+            data->placeholder = false;
+        }
+    }
+    current->resolveColor = resolveColor;
+    if (nodeRenderFramebuffer.isNull()) {
+        nodeRenderSavedViewport = previousView;
+        nodeRenderSavedScissor = previousScissor;
+        nodeRenderSavedScissorTest = previousScissorTest;
+    }
+    nodeRenderFramebuffer = selected;
+    setRectangles(targetViewport, targetScissor, targetScissorTest);
+}
+
+void resolveNodeRenderColor() {
+    const auto current = std::ranges::find_if(nodeRenderTargets, [&](const auto& entry) {
+        return entry.drawFramebuffer().strictEquals(nodeRenderFramebuffer);
+    });
+    if (current == nodeRenderTargets.end() || current->samples <= 1 || !current->resolveColor) return;
+
+    VulkanTextureCommands::Blit resolve;
+    resolve.read = managedTextureCommands->framebufferStorage(current->multisampleFramebuffer);
+    resolve.draw = managedTextureCommands->framebufferStorage(current->framebuffer);
+    resolve.source = resolve.destination = {0, 0, int(current->width), int(current->height)};
+    resolve.mask = 0x4000; // COLOR_BUFFER_BIT
+    resolve.filter = 0x2600; // NEAREST
+    for (std::uint32_t i = 0; i < current->images.size(); ++i) {
+        const std::array output{0x8ce0u + i};
+        resolve.readBuffer = output.front();
+        resolve.drawBuffers = output;
+        if (blitManagedFramebuffer(resolve) != 0)
+            throw std::logic_error("Vulkan node multisample color resolve failed");
+    }
+}
+
+void clearNodeRenderTarget(bool color, bool depth, bool stencil, const JSValue& mrt) {
+    std::vector<std::array<HIGH_PRECISION, 4>> attachmentColors;
+    if (color && !nodeRenderFramebuffer.isNull()) {
+        const auto framebuffer = nodeRenderFramebuffer;
+        const auto current = std::ranges::find_if(nodeRenderTargets, [&](const auto& entry) {
+            return entry.drawFramebuffer().strictEquals(framebuffer);
+        });
+        if (current != nodeRenderTargets.end()) {
+            const auto textures = current->textures;
+            attachmentColors.resize(textures.size(), {0, 0, 0, 1});
+            attachmentColors.front() = {activeClearColor.r, activeClearColor.g, activeClearColor.b, activeClearAlpha};
+            const auto getClearColor = mrt.isObject() ? mrt.get("getClearColor") : JSValue{};
+            if (getClearColor.isCallable()) {
+                for (std::size_t i = 0; i < textures.size(); ++i) {
+                    const auto texture = textures[i].lock();
+                    if (!texture) continue;
+                    const auto value = getClearColor.call(mrt, {texture->get("name")});
+                    if (value.isObject()) {
+                        attachmentColors[i] = {
+                            static_cast<HIGH_PRECISION>(value.get("r").toNumber()),
+                            static_cast<HIGH_PRECISION>(value.get("g").toNumber()),
+                            static_cast<HIGH_PRECISION>(value.get("b").toNumber()),
+                            static_cast<HIGH_PRECISION>(value.get("a").toNumber())
+                        };
+                    }
+                }
+                if (!nodeRenderFramebuffer.strictEquals(framebuffer))
+                    throw std::logic_error("Vulkan node render target changed while reading MRT clear colors");
+            }
+        }
+    }
+    try {
+        beginFrame(false, false, activeClearColor, activeClearAlpha, activeClearSRGB);
+        clearAttachments(color, depth, activeClearColor, activeClearAlpha,
+                         !active->managedAttachment && activeClearSRGB, true, {},
+                         stencil ? std::optional(0u) : std::nullopt, attachmentColors);
+        endFrame();
+        if (color) resolveNodeRenderColor();
+    } catch (...) {
+        abortFrame();
+        throw;
+    }
 }
 
 TextureConfig nodeDataTextureFormat(const JSValue& texture) {
@@ -434,7 +771,8 @@ TextureRef nodeTextureBinding(const JSValue& texture, VkDescriptorType kind, std
     auto found = std::ranges::find_if(snapshots, [&](const auto& item) { return item.texture.strictEquals(texture); });
     if (found == snapshots.end()) {
         const bool storage = isNodeStorageTexture(texture);
-        if (!storage && (!texture.isObject() || !texture.get("isDataTexture").strictEquals(true)))
+        if (!storage && (!texture.isObject() ||
+            (!texture.get("isDataTexture").strictEquals(true) && !texture.get("isRenderTargetTexture").strictEquals(true))))
             throw std::invalid_argument("Vulkan node texture binding requires a managed DataTexture or storage texture");
         snapshots.push_back({texture, nodeDataTexture(texture), {}, {}, storage});
         found = std::prev(snapshots.end());
@@ -446,8 +784,15 @@ TextureRef nodeTextureBinding(const JSValue& texture, VkDescriptorType kind, std
     }
     if (kind == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
         if (!state.sampled) {
-            state.image = state.storage ? nodeStorageTextureImage(texture, *state.entry, true)
-                                        : nodeDataTextureImage(texture, *state.entry);
+            if (state.storage) {
+                state.image = nodeStorageTextureImage(texture, *state.entry, true);
+            } else if (texture.get("isRenderTargetTexture").strictEquals(true)) {
+                state.image = state.entry->image;
+                if (!state.image)
+                    throw std::invalid_argument("The node render target texture has not been allocated");
+            } else {
+                state.image = nodeDataTextureImage(texture, *state.entry);
+            }
             state.sampled = true;
         }
         return state.image;
@@ -463,7 +808,7 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command) {
     if (!command.count || !command.instanceCount) return;
     if (rendering || recording || computing || disposing)
         throw std::logic_error("Cannot interrupt a Vulkan pass to draw a node program");
-    requireTypedFramebuffer();
+    if (nodeRenderFramebuffer.isNull()) requireTypedFramebuffer();
     struct ResetRendering {
         bool& value;
         ~ResetRendering() { value = false; }
@@ -477,6 +822,12 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command) {
     });
     draw->gpu = nodeGraphicsProgram(command);
     const auto interfaces = draw->gpu->modules->interfaces();
+    for (const auto& output : interfaces[1].outputs) {
+        if (output.location == ~0u) continue;
+        if (output.location >= managedColorOutputCount() || managedColorOutputFormat(output.location) == VK_FORMAT_UNDEFINED ||
+            !managedFragmentOutputMatches(interfaces[1], output.location, managedColorOutputFormat(output.location)))
+            throw std::invalid_argument("Node fragment output location or type does not match the render target");
+    }
     const auto geometry = command.geometry;
     const auto index = geometry.isObject() ? geometry.get("index") : JSValue{};
     BufferRef indexBuffer;
@@ -566,7 +917,10 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command) {
                     throw std::invalid_argument("Texture image dimension does not match the graphics shader");
             }
         }
-        if (resource->target.get() == active.get())
+        if (resource->target.get() == active.get() || (resource->image.image &&
+            std::ranges::any_of(active->managedColors, [&](const auto& attachment) {
+                return resource->image.image == attachment.image;
+            })))
             throw std::invalid_argument("A node cannot sample its active color attachment");
         if (!snapshot.samplers.emplace(VulkanProgramUniforms::Key{texture.set, texture.binding},
                 std::vector<TextureRef>{std::move(resource)}).second)
@@ -637,6 +991,7 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command) {
             api.vkCmdDrawIndexed(commandBuffer, command.count, command.instanceCount, command.start, 0, 0);
         } else api.vkCmdDraw(commandBuffer, command.count, command.instanceCount, command.start, 0);
         endFrame();
+        resolveNodeRenderColor();
         clearManagedProgramFrame();
     } catch (...) {
         abortFrame();

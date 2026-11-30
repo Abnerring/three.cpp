@@ -1,6 +1,12 @@
 ﻿#pragma once
+#include "core/JSValue.h"
+
 #include <string>
 #include <vector>
+
+JSValue nativeMRTNodeModule();
+JSValue nativeMRTNodeBinding(const std::string& name);
+JSValue nativeMRTNodeConstructor();
 
 // Port of the rules in src/nodes/core/MRTNode.js at the pinned revision. The node names several
 // render targets at once, and four of its rules are worth writing down.
