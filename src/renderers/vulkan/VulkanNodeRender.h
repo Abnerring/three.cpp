@@ -55,7 +55,8 @@ struct VulkanNodeRender {
                                 std::uint32_t face = 0, std::uint32_t mip = 0);
     static void begin(VulkanRenderer& renderer, PassState& pass, bool color, bool depth, bool stencil,
                       const JSValue& mrt, const std::array<double, 4>& clearColor);
-    static void finish(VulkanRenderer& renderer, const JSValue& target, const PassState& pass);
+    static void finish(VulkanRenderer& renderer, const JSValue& target, const PassState& pass,
+                       bool generateMipmaps = true);
     static JSValue readRenderTargetPixelsAsync(VulkanRenderer& renderer, const JSValue& target,
                                               std::uint32_t x, std::uint32_t y, std::uint32_t width,
                                               std::uint32_t height, std::uint32_t index, std::uint32_t face);

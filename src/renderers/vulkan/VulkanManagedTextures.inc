@@ -101,7 +101,7 @@ TextureRef createManagedTextureResource(const TextureConfig& config,const Manage
     const bool depth=aspect&VK_IMAGE_ASPECT_DEPTH_BIT;
     const auto shaderStages=nodeTextureShaderStages();
     if(samples>VK_SAMPLE_COUNT_1_BIT &&
-       (!depth||shape.target!=0x0de1||config.levels!=1||previous||!patches.empty()||generate))
+       (!depth||(shape.target!=0x0de1&&shape.target!=0x8c1a)||config.levels!=1||previous||!patches.empty()||generate))
         throw std::invalid_argument("Invalid multisampled depth texture allocation");
     const auto sampledAspect=depth?VkImageAspectFlags(VK_IMAGE_ASPECT_DEPTH_BIT):aspect;
     // Source uploads may follow draws into the same image. Finish those writes
@@ -246,16 +246,15 @@ struct ManagedTextureStorage final:VulkanTextureCommands::Storage {
     void define(std::uint32_t layer,std::uint32_t level){const auto key=std::pair{layer,level};if(std::find(defined.begin(),defined.end(),key)==defined.end())defined.push_back(key);}
     bool isDefined(std::uint32_t layer,std::uint32_t level)const{return std::find(defined.begin(),defined.end(),std::pair{layer,level})!=defined.end();}
     void allocateNodeMultisampleDepth(std::uint32_t format, std::uint32_t width, std::uint32_t height,
-                                      VkSampleCountFlagBits samples) {
+                                      VkSampleCountFlagBits samples, const ManagedTextureShape& textureShape) {
         auto next = managedTextureFormat(format);
         next.width = width;
         next.height = height;
-        const ManagedTextureShape textureShape{0x0de1, 1};
         resource = owner().createManagedTextureResource(next, textureShape, {}, {}, {}, {}, false, samples);
         config = next;
         shape = textureShape;
         immutable = true;
-        define(0, 0);
+        for (std::uint32_t layer = 0; layer < shape.layers(); ++layer) define(layer, 0);
     }
     void allocate(const VulkanTextureCommands::Allocation& a)override{
         auto& renderer=owner();auto next=*this;

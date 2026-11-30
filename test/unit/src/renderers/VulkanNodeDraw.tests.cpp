@@ -1486,6 +1486,124 @@ void runTextureGather(WebGPURenderer& renderer) {
     expectGather(call(texture.call({}, {color, center}), "gather", {1}), {112, 176, 80, 16}, "RGBA8 green channel gather");
 }
 
+void runArrayCameraDepthLayers(WebGPURenderer& renderer, const JSValue& singleCamera, std::uint32_t samples,
+                               bool explicitDepth) {
+    auto cameras = JSValue::array();
+    for (std::uint32_t layer = 0; layer < 2; ++layer) {
+        auto view = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
+        view.get("position").set("z", 4);
+        // Per-layer passes use the target viewport, even when subcamera viewports are present.
+        view.set("viewport", nativeVector4Constructor().construct({0, 0, 2, 2}));
+        call(view.get("layers"), "set", {layer});
+        call(view, "updateMatrixWorld");
+        call(cameras, "push", {view});
+    }
+    const auto camera = nativeArrayCameraConstructor().construct({cameras});
+    call(camera.get("layers"), "enable", {1});
+
+    auto options = JSValue::object();
+    options.set("depth", 3);
+    options.set("samples", samples);
+    JSValue depth;
+    if (samples == 0 && !explicitDepth) {
+        options.set("generateMipmaps", true);
+        options.set("minFilter", NearestMipmapNearestFilter);
+    }
+    if (explicitDepth) {
+        depth = nativeDepthTextureConstructor().construct({16, 12, FloatType});
+        depth.get("image").set("depth", 3);
+        if (samples == 0) depth.set("compareFunction", LessEqualCompare);
+        options.set("depthTexture", depth);
+    } else {
+        options.set("useArrayDepthTexture", true);
+    }
+    const auto target = nativeRenderTargetConstructor().construct({16, 12, options});
+    const auto tsl = nativeTSLBase();
+    const auto vec4 = tsl.get("vec4");
+    const auto geometry = nativePlaneGeometryConstructor().construct({1, 1.5});
+    const auto scene = nativeSceneConstructor().construct();
+    const auto index = tsl.get("float").call({}, {nativeCameraBinding("cameraIndex")});
+    const auto color = vec4.call({}, {call(index, "oneMinus"), 0, index, 1});
+    const auto near = quad(geometry, color, 0, 2, 0);
+    const auto far = quad(geometry, color, 0, 0, 0);
+    call(far.get("layers"), "set", {1});
+    call(scene, "add", {near, far});
+    const auto expectLayer = [&](std::uint32_t layer, RGB expected, const char* message,
+                                 std::uint32_t x = 8, std::uint32_t y = 6) {
+        const auto bytes = await(renderer.readRenderTargetPixelsAsync(target, x, y, 1, 1, 0, layer));
+        for (std::size_t channel = 0; channel < expected.size(); ++channel)
+            require(bytes.get(JSValue(channel)).strictEquals(expected[channel]), message);
+    };
+
+    const auto sentinel = nativeSceneConstructor().construct();
+    call(sentinel, "add", {quad(geometry, vec4.call({}, {1, 0, 1, 1}), .1, 0, 0)});
+    renderer.setRenderTarget(target, 2);
+    renderer.render(sentinel, singleCamera);
+    renderer.render(scene, camera);
+    require(renderer.getRenderTarget().strictEquals(target) && renderer.getActiveCubeFace() == 2,
+            "Layer replay changed the public render target selection");
+    expectLayer(0, red, "ArrayCamera layer zero uses its corresponding color and depth view");
+    expectLayer(1, blue, "ArrayCamera layer one uses its corresponding color and depth view");
+    expectLayer(2, magenta, "ArrayCamera leaves unaddressed layers intact");
+
+    const auto overlap = nativeSceneConstructor().construct();
+    const auto greenNode = vec4.call({}, {0, 1, 0, 1});
+    const auto middle = quad(geometry, greenNode, 0, 1, 0);
+    call(middle.get("layers"), "enable", {1});
+    call(overlap, "add", {middle});
+    auto rendererObject = renderer.object();
+    rendererObject.set("autoClear", false);
+    renderer.render(overlap, camera);
+    rendererObject.set("autoClear", true);
+    expectLayer(0, red, "Layer zero retained the closer depth with autoClear disabled");
+    expectLayer(1, green, "Layer one used its own farther depth with autoClear disabled");
+
+    if (samples == 0 && !explicitDepth) {
+        const auto level = nativeTextureNodeBinding("textureLevel");
+        const auto uv = tsl.get("vec2").call({}, {.5, .5});
+        const auto first = call(level.call({}, {target.get("texture"), uv, 1}), "depth", {0});
+        const auto second = call(level.call({}, {target.get("texture"), uv, 1}), "depth", {1});
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        material.set("fragmentNode", vec4.call({}, {first.get("r"), second.get("g"), 0, 1}));
+        renderer.setRenderTarget(nullptr);
+        renderer.render(textureScene(material), singleCamera);
+        expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, yellow, "Mipmaps contain both replayed color layers");
+    }
+
+    if (explicitDepth && samples == 0) {
+        require(depth.get("isArrayTexture").strictEquals(true) && depth.get("image").get("depth").strictEquals(3),
+                "Explicit array depth texture shape differs from three.js");
+        const auto load = nativeTextureNodeBinding("textureLoad");
+        const auto coord = tsl.get("ivec2").call({}, {8, 6});
+        const auto first = call(load.call({}, {depth, coord}), "depth", {0});
+        const auto second = call(load.call({}, {depth, coord}), "depth", {1});
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        material.set("fragmentNode", vec4.call({}, {first, second, 0, 1}));
+        renderer.setRenderTarget(nullptr);
+        renderer.render(textureScene(material), singleCamera);
+        expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, {64, 128, 0}, "Depth array sampling selects independent layers", 1);
+
+        const auto texture = nativeTextureNodeBinding("texture");
+        const auto uv = tsl.get("vec2").call({}, {.5, .5});
+        const auto compare = [&](int layer) {
+            return call(call(texture.call({}, {depth, uv}), "depth", {layer}), "compare", {.4});
+        };
+        auto comparisonMaterial = nativeMeshBasicNodeMaterialConstructor().construct();
+        comparisonMaterial.set("fragmentNode", vec4.call({}, {compare(0), compare(1), 0, 1}));
+        renderer.render(textureScene(comparisonMaterial), singleCamera);
+        expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, green, "Depth array comparison uses the selected layer");
+    }
+
+    // A view with no draws still clears its attachment at the start of its pass.
+    call(scene, "remove", {far});
+    renderer.setRenderTarget(target, 2);
+    renderer.render(scene, camera);
+    expectLayer(0, red, "Nonempty ArrayCamera layer rendered after clear");
+    expectLayer(1, black, "Empty ArrayCamera layer was cleared");
+    expectLayer(2, magenta, "Clearing views left unrelated array layers intact");
+    renderer.setRenderTarget(nullptr);
+}
+
 void runSrgbTextureNode(WebGPURenderer& renderer, const JSValue& camera) {
     const auto bytes = nativeGlobalBinding("Uint8Array").construct({4});
     setTexel(bytes, 0, {128, 64, 192});
@@ -1552,6 +1670,10 @@ void run(bool validation) {
     runMultisampledRenderTargetDepthTexture(renderer);
     runLayeredRenderTargets(renderer, camera, 0);
     runLayeredRenderTargets(renderer, camera, 4);
+    for (const std::uint32_t samples : {0u, 4u}) {
+        runArrayCameraDepthLayers(renderer, camera, samples, false);
+        runArrayCameraDepthLayers(renderer, camera, samples, true);
+    }
     runMultisampledRenderTargetStore(renderer);
     runTextureGather(renderer);
     runSrgbTextureNode(renderer, camera);

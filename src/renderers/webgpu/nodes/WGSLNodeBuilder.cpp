@@ -111,8 +111,11 @@ std::string_view requireTexture(const JSValue& texture, bool storageBinding = fa
     if (storageBinding)
         throw std::invalid_argument("WGSLNodeBuilder: storage binding requires a StorageTexture");
     if (isDepthTexture(texture)) {
-        if (textureDimension(texture) != TextureDimension::TwoD)
-            throw std::invalid_argument("WGSLNodeBuilder: expected a 2D DepthTexture");
+        const auto dimension = textureDimension(texture);
+        if (dimension == TextureDimension::TwoDArray && isMultisampledDepthTexture(texture))
+            throw std::invalid_argument("WGSLNodeBuilder: WGSL does not support sampling multisampled depth arrays");
+        if (dimension != TextureDimension::TwoD && dimension != TextureDimension::TwoDArray)
+            throw std::invalid_argument("WGSLNodeBuilder: expected a 2D DepthTexture or depth array");
         return {};
     }
     const auto dimension = textureDimension(texture);
@@ -335,7 +338,7 @@ std::string getBindings(const JSValue& builder, std::initializer_list<const char
             const auto image = group.nextBinding++;
             const auto type = storageImage ?
                 "texture_storage_" + dimension + "<" + std::string(storageFormat) + ", " + storageTextureAccess(node, stage) + ">" :
-                isDepthTexture(texture) ? (isMultisampledDepthTexture(texture) ? "texture_depth_multisampled_2d" : "texture_depth_2d") :
+                isDepthTexture(texture) ? (isMultisampledDepthTexture(texture) ? "texture_depth_multisampled_2d" : "texture_depth_" + dimension) :
                 "texture_" + dimension + "<" + typeName(call(builder, "getComponentTypeFromTexture", {texture}).toString()) + ">";
             declarations += bindingDeclaration(groupIndex, image) + " var " + name + " : " + type + ";\n";
             textureBindings->push_back({groupIndex, image, sampler, node, mipLevel, comparison});
@@ -556,7 +559,7 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
                 throw std::invalid_argument("WGSLNodeBuilder: depth comparison requires the fragment stage");
             const auto compare = arg(args, 3).toString();
             const auto extra = offset.toBoolean() ? ", " + offset.toString() : std::string{};
-            return "textureSampleCompare( " + property + ", " + property + "_sampler, " + coord + ", " + compare + extra + " )";
+            return "textureSampleCompare( " + property + ", " + property + "_sampler, " + coord + layer + ", " + compare + extra + " )";
         }
 
         const auto level = method == "generateTextureLevel" ? arg(args, 3).toString() : "0";

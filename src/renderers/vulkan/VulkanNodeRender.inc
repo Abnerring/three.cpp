@@ -378,31 +378,33 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
     };
     const auto targetViewport = targetRect("viewport"), targetScissor = targetRect("scissor");
     const auto targetScissorTest = target.get("scissorTest").toBoolean();
-    // Like Textures.updateRenderTarget, keep a shared depth attachment at each
-    // mip unless the target requests a distinct depth layer for each face.
-    const bool useArrayDepth = useDepth && colorShapes.front().second > 1 &&
-        target.get("useArrayDepthTexture").toBoolean();
-    if (useArrayDepth && explicitDepth)
-        throw std::invalid_argument("Vulkan node explicit array depth attachments are not yet supported");
+    const auto colorLayers = colorShapes.front().second;
+    const auto depthImage = explicitDepth ? depthTexture.get("image") : JSValue{};
+    const bool hasArrayDepth = explicitDepth && depthImage.get("depth").toNumber() > 1;
+    const bool useArrayDepth = (useDepth || explicitDepth) && colorLayers > 1 &&
+        (target.get("useArrayDepthTexture").toBoolean() || hasArrayDepth);
+    const auto depthTarget = useArrayDepth ? texArray : tex2D;
     auto current = std::ranges::find_if(nodeRenderTargets, [&](const auto& entry) {
         const auto owner = entry.owner.lock();
         return owner && owner->strictEquals(target);
     });
     std::shared_ptr<NodeDataTexture> depthData;
-    std::uint32_t depthWidth = 0, depthHeight = 0;
+    std::uint32_t depthWidth = 0, depthHeight = 0, depthLayers = 1;
     if (explicitDepth) {
-        auto image = depthTexture.get("image");
+        auto image = depthImage;
         auto texture = depthTexture;
+        texture.set("isArrayTexture", useArrayDepth);
         const auto depthOwner = depthTexture.get("renderTarget");
         const auto mipWidth = targetWidth >> mip, mipHeight = targetHeight >> mip;
         if (depthOwner.strictEquals(target)) {
             // The explicit depth texture represents a single image shared by all color mips.
             // Its owner resizes it when its base render target dimensions change.
-            if (current == nodeRenderTargets.end() || current->width != targetWidth || current->height != targetHeight) {
+            if (current == nodeRenderTargets.end() || current->width != targetWidth || current->height != targetHeight ||
+                current->colorShapes.front().second != colorLayers || current->useArrayDepth != useArrayDepth) {
                 texture.set("needsUpdate", true);
                 image.set("width", mipWidth);
                 image.set("height", mipHeight);
-                image.set("depth", 1);
+                image.set("depth", useArrayDepth ? colorLayers : 1u);
             }
             if (current == nodeRenderTargets.end() || current->requestedSamples != requestedSamples)
                 texture.set("needsUpdate", true);
@@ -413,15 +415,22 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
         }
         depthWidth = std::max(1u, nodeInputInteger(image.get("width"), "depth texture width"));
         depthHeight = std::max(1u, nodeInputInteger(image.get("height"), "depth texture height"));
+        if (useArrayDepth) {
+            depthLayers = nodeInputInteger(image.get("depth"), "depth texture layers");
+            if (!depthLayers || (useDepth && face >= depthLayers))
+                throw std::out_of_range("Vulkan node depth texture layer is out of range");
+        }
         if (useDepth && (depthWidth != std::max(1u, mipWidth) || depthHeight != std::max(1u, mipHeight)))
             throw std::invalid_argument("The node depth texture must match the selected color mip dimensions");
         depthData = nodeDataTexture(depthTexture);
     }
+    const ManagedTextureShape depthShape{depthTarget, depthLayers};
     const auto depthVersion = explicitDepth ? depthTexture.get("version").toNumber() : -1;
     const bool reuseDepth = depthData && depthData->image && depthData->version == depthVersion &&
         depthData->image->config.format == managedTextureFormat(depthFormat).format &&
         depthData->image->config.width == depthWidth && depthData->image->config.height == depthHeight &&
-        depthData->image->samples == samples;
+        depthData->image->config.viewType == depthShape.view() &&
+        depthData->image->config.arrayLayers == depthShape.layers() && depthData->image->samples == samples;
     const auto oldDraw = managedTextureCommands->boundFramebuffer(0x8ca9);
     const auto oldRead = managedTextureCommands->boundFramebuffer(0x8ca8);
     const bool matchingColors = current != nodeRenderTargets.end() && current->width == targetWidth &&
@@ -464,6 +473,10 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
         }
         nodeFramebufferCall(gl, "drawBuffers", {outputs});
         return outputs;
+    };
+    const auto attachDepthTexture = [&](const JSValue& image, std::uint32_t layer) {
+        const auto attachment = stencil ? (depth ? 0x821au : 0x8d20u) : 0x8d00u;
+        attachTexture(attachment, depthTarget, image, 0, useArrayDepth ? layer : 0);
     };
     const auto attachMultisampleColors = [&](const JSValue& draw, const JSValue& outputs,
                                              std::vector<JSValue>& multisampleAttachments) {
@@ -568,25 +581,26 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
                     next.depthTexture = JSWeakValue(depthTexture);
                     next.depthImage = reuseDepth ? depthData->depthImage : nodeFramebufferCall(gl, "createTexture");
                     if (!reuseDepth) {
-                        nodeFramebufferCall(gl, "bindTexture", {tex2D, next.depthImage});
+                        nodeFramebufferCall(gl, "bindTexture", {depthTarget, next.depthImage});
                         const auto storage = std::dynamic_pointer_cast<ManagedTextureStorage>(
                             managedTextureCommands->storage(next.depthImage));
-                        if (samples > 1 && storage) {
+                        if (!storage) throw std::logic_error("Vulkan node depth texture storage is unavailable");
+                        if (samples > 1) {
                             storage->allocateNodeMultisampleDepth(depthFormat, depthWidth, depthHeight,
-                                                                  VkSampleCountFlagBits(samples));
+                                                                  VkSampleCountFlagBits(samples), depthShape);
                         } else {
-                            nodeFramebufferCall(gl, "texParameteri", {tex2D, 0x2800, 0x2600});
-                            nodeFramebufferCall(gl, "texParameteri", {tex2D, 0x2801, 0x2600});
-                            nodeFramebufferCall(gl, "texStorage2D", {tex2D, 1, depthFormat, depthWidth, depthHeight});
+                            nodeFramebufferCall(gl, "texParameteri", {depthTarget, 0x2800, 0x2600});
+                            nodeFramebufferCall(gl, "texParameteri", {depthTarget, 0x2801, 0x2600});
+                            if (useArrayDepth)
+                                nodeFramebufferCall(gl, "texStorage3D", {depthTarget, 1, depthFormat, depthWidth, depthHeight, depthLayers});
+                            else
+                                nodeFramebufferCall(gl, "texStorage2D", {depthTarget, 1, depthFormat, depthWidth, depthHeight});
                         }
-                        if (!storage || !storage->resource)
+                        if (!storage->resource)
                             throw std::logic_error("Vulkan node depth texture allocation did not return an image");
                     }
-                    if (useDepth && depthWidth == targetWidth && depthHeight == targetHeight) {
-                        const auto attachment = stencil ? (depth ? 0x821a : 0x8d20) : 0x8d00;
-                        nodeFramebufferCall(gl, "framebufferTexture2D", {framebuffer,
-                            attachment, tex2D, next.depthImage, 0});
-                    }
+                    if (useDepth && depthWidth == targetWidth && depthHeight == targetHeight)
+                        attachDepthTexture(next.depthImage, 0);
                 } else {
                     attachDepth(next.depth, 0);
                 }
@@ -610,8 +624,7 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
                 if (samples > 1)
                     attachMultisampleColors(selected, outputs, newLevel.multisampleAttachments);
                 if (explicitDepth && useDepth) {
-                    const auto attachment = stencil ? (depth ? 0x821a : 0x8d20) : 0x8d00;
-                    attachTexture(attachment, tex2D, entry.depthImage, 0, 0);
+                    attachDepthTexture(entry.depthImage, face);
                 } else if (useDepth) {
                     if (useArrayDepth) {
                         attachDepth(newLevel.depth, mip);
@@ -1032,7 +1045,7 @@ void generateNodeStorageMipmaps(TextureResource& texture) {
     texture.storageMipmapsDirty = false;
 }
 
-void finishNodeRenderTarget(const JSValue& target, const VulkanNodeRender::PassState& pass) {
+void finishNodeRenderTarget(const JSValue& target, const VulkanNodeRender::PassState& pass, bool generateMipmaps) {
     if (!target.isObject()) return;
     const auto entry = std::ranges::find_if(nodeRenderTargets, [&](const auto& candidate) {
         const auto owner = candidate.owner.lock();
@@ -1063,6 +1076,7 @@ void finishNodeRenderTarget(const JSValue& target, const VulkanNodeRender::PassS
         }
     }
 
+    if (!generateMipmaps) return;
     struct Attachment {
         JSValue texture;
         TextureRef image;

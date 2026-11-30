@@ -187,11 +187,43 @@ struct Renderer::State {
         void bind(VulkanRenderer& backend) const { VulkanNodeRender::setRenderTarget(backend, target, face, mip); }
     };
 
+    // A draw can be submitted immediately or kept alive until its array layer is rendered.
+    struct PreparedDraw {
+        VulkanNodeRender::Draw command;
+        std::vector<std::uint32_t> vertex, fragment;
+        std::vector<VulkanNodeRender::Attribute> attributes;
+        std::vector<std::vector<std::byte>> uniformData;
+        std::vector<VulkanNodeRender::UniformBinding> uniforms;
+        std::vector<std::pair<std::size_t, std::size_t>> cameraIndexes;
+        std::vector<VulkanNodeRender::TextureBinding> textures;
+        std::vector<JSValue> attachmentBlendModes;
+
+        void submit(VulkanRenderer& backend, VulkanNodeRender::PassState& pass, std::uint32_t cameraIndex = 0) {
+            for (const auto& [uniform, offset] : cameraIndexes)
+                std::memcpy(uniformData[uniform].data() + offset, &cameraIndex, sizeof(cameraIndex));
+            for (std::size_t i = 0; i < uniforms.size(); ++i) uniforms[i].bytes = uniformData[i];
+            command.vertex = vertex;
+            command.fragment = fragment;
+            command.attributes = attributes;
+            command.uniforms = uniforms;
+            command.textures = textures;
+            command.attachmentBlendModes = attachmentBlendModes;
+            VulkanNodeRender::draw(backend, command, pass);
+        }
+    };
+
+    struct LayeredDraws {
+        explicit LayeredDraws(std::uint32_t count) : layers(count) {}
+        std::vector<std::vector<std::size_t>> layers;
+        std::vector<PreparedDraw> draws;
+    };
+
     struct ViewState {
         double pixelRatio = 1;
         double minDepth = 0;
         double maxDepth = 1;
         std::optional<VulkanNodeRender::Viewport> viewport;
+        std::optional<LayeredDraws> layered;
     };
 
     State(VulkanRendererParameters parameters, VulkanRenderer* backend) : parameters(parameters), backend(backend) {}
@@ -293,9 +325,9 @@ struct Renderer::State {
 
         if (end >= start) {
             const auto program = buildWGSLGraphicsProgram(object, renderer, scene, camera, lights, material);
-            const auto vertex = VulkanWgslCompiler::compile(program.vertexSource, "main", "TSL vertex");
+            auto vertex = VulkanWgslCompiler::compile(program.vertexSource, "main", "TSL vertex");
             if (!vertex.compiled) throw std::runtime_error(vertex.diagnostics);
-            const auto fragment = VulkanWgslCompiler::compile(program.fragmentSource, "main", "TSL fragment");
+            auto fragment = VulkanWgslCompiler::compile(program.fragmentSource, "main", "TSL fragment");
             if (!fragment.compiled) throw std::runtime_error(fragment.diagnostics);
 
             const auto update = [&](const JSValue& nodes, void (NodeFrame::*method)(JSValue)) {
@@ -318,65 +350,74 @@ struct Renderer::State {
             update(program.updateBeforeNodes, &NodeFrame::updateBeforeNode);
             update(program.updateNodes, &NodeFrame::updateNode);
 
-            std::vector<VulkanNodeRender::Attribute> attributes;
+            PreparedDraw draw;
+            draw.vertex = std::move(vertex.spirv);
+            draw.fragment = std::move(fragment.spirv);
             for (const auto& attribute : program.attributes)
-                attributes.push_back({attribute.location, attribute.name, attribute.attribute});
-            std::vector<std::vector<std::byte>> bytes;
-            std::vector<VulkanNodeRender::UniformBinding> uniforms;
-            std::vector<std::byte*> cameraIndexes;
+                draw.attributes.push_back({attribute.location, attribute.name, attribute.attribute});
             const bool arrayCamera = camera.get("isArrayCamera").toBoolean();
-            bytes.reserve(program.uniformBindings.size());
+            draw.uniformData.reserve(program.uniformBindings.size());
+            draw.uniforms.reserve(program.uniformBindings.size());
             for (const auto& uniform : program.uniformBindings) {
-                auto& data = bytes.emplace_back(uniform.bytes());
-                uniforms.push_back({uniform.group, uniform.binding, data});
                 if (arrayCamera) {
                     for (const auto& field : uniform.fields) {
-                        if (field.cameraIndex) cameraIndexes.push_back(data.data() + field.offset);
+                        if (field.cameraIndex) draw.cameraIndexes.emplace_back(draw.uniforms.size(), field.offset);
                     }
                 }
+                draw.uniformData.push_back(uniform.bytes());
+                draw.uniforms.push_back({uniform.group, uniform.binding, {}});
             }
-            std::vector<VulkanNodeRender::TextureBinding> textures;
-            textures.reserve(program.textureBindings.size() * 2);
+            draw.textures.reserve(program.textureBindings.size() * 2);
             for (const auto& binding : program.textureBindings) {
                 const auto texture = binding.node.get("value");
-                textures.push_back({binding.group, binding.imageBinding, texture, binding.mipLevel});
+                draw.textures.push_back({binding.group, binding.imageBinding, texture, binding.mipLevel});
                 if (binding.samplerBinding)
-                    textures.push_back({binding.group, *binding.samplerBinding, texture, 0, binding.comparisonSampler});
+                    draw.textures.push_back({binding.group, *binding.samplerBinding, texture, 0, binding.comparisonSampler});
             }
 
-            std::vector<JSValue> attachmentBlendModes;
             if (target.target.isObject() && target.mrt.isObject()) {
                 forEach(target.target.get("textures"), [&](const JSValue& texture) {
                     const auto blendMode = call(target.mrt, "getBlendMode", {texture.get("name")});
                     if (blendMode.get("blending").strictEquals(MaterialBlending))
-                        attachmentBlendModes.emplace_back();
+                        draw.attachmentBlendModes.emplace_back();
                     else
-                        attachmentBlendModes.push_back(blendMode);
+                        draw.attachmentBlendModes.push_back(blendMode);
                 });
             }
 
-            VulkanNodeRender::Draw command;
-            command.vertex = vertex.spirv;
-            command.fragment = fragment.spirv;
+            auto& command = draw.command;
             command.geometry = geometry;
             command.material = material;
-            command.attributes = attributes;
-            command.uniforms = uniforms;
-            command.textures = textures;
-            command.attachmentBlendModes = attachmentBlendModes;
             command.start = static_cast<std::uint32_t>(byteIndex(start));
             command.count = static_cast<std::uint32_t>(byteIndex(end - start));
             command.frontFaceCW = call(object.get("matrixWorld"), "determinant").toNumber() < 0;
             const auto stats = renderer.get("info").get("render");
-            const auto draw = [&] {
-                target.bind(*backend);
-                VulkanNodeRender::draw(*backend, command, pass);
+            const auto countDraw = [&] {
                 increment(stats, "drawCalls");
                 auto counters = stats;
                 counters.set("triangles", stats.get("triangles").toNumber() + command.count / 3);
             };
+            const auto submit = [&](std::uint32_t cameraIndex) {
+                command.viewport = views.viewport;
+                target.bind(*backend);
+                draw.submit(*backend, pass, cameraIndex);
+                countDraw();
+            };
             const auto cameras = arrayCamera ? camera.get("cameras") : JSValue{};
-            if (arrayCamera && cameras.length() > 0) {
+            if (views.layered) {
+                auto& [layers, draws] = *views.layered;
+                const auto objectLayers = object.get("layers");
+                if (cameras.length() != layers.size())
+                    throw std::logic_error("Cannot change the number of array cameras while recording a layered render");
+                bool visible = false;
+                for (std::uint32_t i = 0; i < cameras.length(); ++i) {
+                    if (!call(objectLayers, "test", {cameras.get(JSValue(i)).get("layers")}).toBoolean()) continue;
+                    layers[i].push_back(draws.size());
+                    visible = true;
+                    countDraw();
+                }
+                if (visible) draws.push_back(std::move(draw));
+            } else if (arrayCamera && cameras.length() > 0) {
                 const auto layers = object.get("layers");
                 for (std::uint32_t i = 0; i < cameras.length(); ++i) {
                     const auto subCamera = cameras.get(JSValue(i));
@@ -389,13 +430,10 @@ struct Renderer::State {
                         views.viewport = VulkanNodeRender::Viewport{{scale("x"), scale("y"),
                             scale("width"), scale("height")}, views.minDepth, views.maxDepth};
                     }
-                    command.viewport = views.viewport;
-                    for (auto* index : cameraIndexes) std::memcpy(index, &i, sizeof(i));
-                    draw();
+                    submit(i);
                 }
             } else {
-                command.viewport = views.viewport;
-                draw();
+                submit(0);
             }
             update(program.updateAfterNodes, &NodeFrame::updateAfterNode);
         }
@@ -451,13 +489,19 @@ struct Renderer::State {
         const RenderTargetSelection target{call(renderer, "getRenderTarget"), call(renderer, "getMRT"),
             framebufferIndex(renderer.get("_activeCubeFace")), framebufferIndex(renderer.get("_activeMipmapLevel"))};
         ViewState views;
+        bool layeredDepth = false;
+        double colorLayerCount = 1;
         if (arrayCamera) {
             if (target.target.isObject()) {
+                const auto colorTexture = target.target.get("texture");
+                const auto colorImage = colorTexture.isObject() ? colorTexture.get("image") : JSValue{};
+                if (colorImage.isObject()) colorLayerCount = colorImage.get("depth").toNumber();
                 const auto depthTexture = target.target.get("depthTexture");
-                if ((target.target.get("depthBuffer").toBoolean() || target.target.get("stencilBuffer").toBoolean()) &&
-                    target.target.get("depth").toNumber() > 1 && (target.target.get("useArrayDepthTexture").toBoolean() ||
-                        (depthTexture.isObject() && depthTexture.get("image").get("depth").toNumber() > 1)))
-                    throw std::logic_error("Vulkan ArrayCamera drawing does not yet support layered depth targets");
+                const auto depthImage = depthTexture.isObject() ? depthTexture.get("image") : JSValue{};
+                layeredDepth = colorLayerCount > 1 && (depthTexture.isObject() ||
+                    target.target.get("depthBuffer").toBoolean() || target.target.get("stencilBuffer").toBoolean()) &&
+                    (target.target.get("useArrayDepthTexture").toBoolean() ||
+                     (depthImage.isObject() && depthImage.get("depth").toNumber() > 1));
                 const auto viewport = target.target.get("viewport");
                 const auto minDepth = viewport.get("minDepth"), maxDepth = viewport.get("maxDepth");
                 if (!minDepth.isUndefined()) views.minDepth = minDepth.toNumber();
@@ -525,19 +569,63 @@ struct Renderer::State {
             if (autoClear) saved = clearColor;
             clearColor = saved;
         }
+        const bool clearColorBuffer = autoClear && renderer.get("autoClearColor").toBoolean();
+        const bool clearDepthBuffer = autoClear && renderer.get("autoClearDepth").toBoolean();
+        const bool clearStencilBuffer = autoClear && renderer.get("autoClearStencil").toBoolean();
+        const auto beginPass = [&](VulkanNodeRender::PassState& pass) {
+            VulkanNodeRender::begin(*backend, pass, clearColorBuffer, clearDepthBuffer, clearStencilBuffer,
+                                    target.mrt, clearColor);
+        };
         VulkanNodeRender::PassState pass;
-        VulkanNodeRender::begin(*backend, pass, autoClear && renderer.get("autoClearColor").toBoolean(),
-            autoClear && renderer.get("autoClearDepth").toBoolean(),
-            autoClear && renderer.get("autoClearStencil").toBoolean(), target.mrt, clearColor);
         const auto lights = list.get("lightsNode");
-        for (const auto* bucket : {"opaque", "transparent"}) {
-            if (!renderer.get(bucket).strictEquals(true)) continue;
-            forEach(list.get(bucket), [&](const JSValue& item) {
-                drawObject(renderer, sceneRef, camera, item, lights, target, pass, views);
-            });
+        const auto drawList = [&] {
+            for (const auto* bucket : {"opaque", "transparent"}) {
+                if (!renderer.get(bucket).strictEquals(true)) continue;
+                forEach(list.get(bucket), [&](const JSValue& item) {
+                    drawObject(renderer, sceneRef, camera, item, lights, target, pass, views);
+                });
+            }
+        };
+        if (layeredDepth) {
+            const auto layerCount = camera.get("cameras").length();
+            if (layerCount > colorLayerCount)
+                throw std::invalid_argument("ArrayCamera has more views than the render target has layers");
+            // Each upstream layer descriptor binds one color view from attachment zero.
+            if (target.target.get("textures").length() != 1)
+                throw std::invalid_argument("ArrayCamera layered rendering requires one color attachment");
+            views.layered.emplace(layerCount);
+            // The layered path records each object once, then runs one pass per view.
+            auto& [layers, draws] = *views.layered;
+            try {
+                drawList();
+                for (std::uint32_t layer = 0; layer < layerCount; ++layer) {
+                    const RenderTargetSelection selection{target.target, target.mrt, layer, target.mip};
+                    selection.bind(*backend);
+                    VulkanNodeRender::PassState layerPass;
+                    beginPass(layerPass);
+                    if (views.minDepth != 0 || views.maxDepth != 1) {
+                        Vector4 viewport;
+                        backend->getCurrentViewport(viewport);
+                        views.viewport = VulkanNodeRender::Viewport{{viewport.x, viewport.y, viewport.z, viewport.w},
+                                                                  views.minDepth, views.maxDepth};
+                    }
+                    for (const auto index : layers[layer]) {
+                        draws[index].command.viewport = views.viewport;
+                        draws[index].submit(*backend, layerPass, layer);
+                    }
+                    VulkanNodeRender::finish(*backend, target.target, layerPass, layer + 1 == layerCount);
+                }
+            } catch (...) {
+                try { target.bind(*backend); } catch (...) {}
+                throw;
+            }
+            target.bind(*backend);
+        } else {
+            beginPass(pass);
+            drawList();
+            target.bind(*backend);
+            VulkanNodeRender::finish(*backend, target.target, pass);
         }
-        target.bind(*backend);
-        VulkanNodeRender::finish(*backend, target.target, pass);
         frame.renderId = restore.renderId;
         call(sceneRef, "onAfterRender", {renderer, scene, camera, target.target});
         call(inspector, "finishRender", {timestamp});

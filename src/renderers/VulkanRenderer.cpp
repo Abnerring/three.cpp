@@ -3688,8 +3688,9 @@ void VulkanNodeRender::setRenderTarget(VulkanRenderer& renderer, const JSValue& 
     renderer.impl->setNodeRenderTarget(target, face, mip);
 }
 
-void VulkanNodeRender::finish(VulkanRenderer& renderer, const JSValue& target, const PassState& pass) {
-    renderer.impl->finishNodeRenderTarget(target, pass);
+void VulkanNodeRender::finish(VulkanRenderer& renderer, const JSValue& target, const PassState& pass,
+                              bool generateMipmaps) {
+    renderer.impl->finishNodeRenderTarget(target, pass, generateMipmaps);
 }
 
 void VulkanNodeRender::begin(VulkanRenderer& renderer, PassState& pass, bool color, bool depth, bool stencil,
