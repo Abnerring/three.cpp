@@ -104,7 +104,8 @@ std::map<VkFormat, TextureRef> nodeDefaultImages;
 
 struct NodeRenderTarget {
     struct SubresourceFramebuffer {
-        JSValue framebuffer, depth;
+        JSValue framebuffer, resolveFramebuffer, depth;
+        std::vector<JSValue> multisampleAttachments;
     };
     JSWeakValue owner, disposeListener;
     JSValue framebuffer, multisampleFramebuffer, depth;
@@ -117,6 +118,7 @@ struct NodeRenderTarget {
     std::map<std::pair<std::uint32_t, std::uint32_t>, SubresourceFramebuffer> subresourceFramebuffers;
     std::map<std::uint32_t, JSValue> sharedDepthMips;
     std::uint32_t width = 0, height = 0, depthFormat = 0, samples = 1;
+    std::uint32_t requestedSamples = 1;
     bool resolveColor = true, depthAttached = false, stencilAttached = false;
     bool useArrayDepth = false;
 
@@ -128,6 +130,14 @@ struct NodeRenderTarget {
         return drawFramebuffer().strictEquals(value) || std::ranges::any_of(subresourceFramebuffers, [&](const auto& item) {
             return item.second.framebuffer.strictEquals(value);
         });
+    }
+
+    JSValue colorResolveFramebuffer(const JSValue& draw) const {
+        if (drawFramebuffer().strictEquals(draw)) return framebuffer;
+        const auto selected = std::ranges::find_if(subresourceFramebuffers, [&](const auto& item) {
+            return item.second.framebuffer.strictEquals(draw);
+        });
+        return selected == subresourceFramebuffers.end() ? JSValue{} : selected->second.resolveFramebuffer;
     }
 };
 std::vector<NodeRenderTarget> nodeRenderTargets;
@@ -141,6 +151,9 @@ static JSValue nodeFramebufferCall(const JSValue& gl, const char* name, const st
 
 void releaseNodeSubresourceFramebuffer(const JSValue& gl, const NodeRenderTarget::SubresourceFramebuffer& level) {
     if (!level.framebuffer.isUndefined()) nodeFramebufferCall(gl, "deleteFramebuffer", {level.framebuffer});
+    if (!level.resolveFramebuffer.isUndefined()) nodeFramebufferCall(gl, "deleteFramebuffer", {level.resolveFramebuffer});
+    for (const auto& attachment : level.multisampleAttachments)
+        nodeFramebufferCall(gl, "deleteRenderbuffer", {attachment});
     if (!level.depth.isUndefined()) nodeFramebufferCall(gl, "deleteRenderbuffer", {level.depth});
 }
 
@@ -299,10 +312,11 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
     const auto depthTexture = target.get("depthTexture");
     const bool explicitDepth = depthTexture.toBoolean();
     // WebGPUUtils.getSampleCount selects between single-sample and four-sample images.
-    const auto samples = nodeInputInteger(target.get("samples"), "render target sample count") >= 4 ? 4u : 1u;
+    const auto requestedSamples = std::max(1u, nodeInputInteger(target.get("samples"), "render target sample count"));
+    const auto samples = requestedSamples >= 4 ? 4u : 1u;
     if (explicitDepth && (!depthTexture.get("isDepthTexture").strictEquals(true) ||
-                          depthTexture.get("isCubeTexture").toBoolean() || mip))
-        throw std::invalid_argument("Vulkan node depth textures require a 2D render target at mip zero");
+                          depthTexture.get("isCubeTexture").toBoolean()))
+        throw std::invalid_argument("Vulkan node explicit depth attachments require a DepthTexture");
     const auto resolveColor = target.get("resolveColorBuffer").strictEquals(true);
     const auto targetWidth = nodeInputInteger(target.get("width"), "render target width");
     const auto targetHeight = nodeInputInteger(target.get("height"), "render target height");
@@ -323,28 +337,6 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
     if (explicitDepth && stencil && !packedDepth)
         throw std::invalid_argument("A Vulkan node stencil attachment needs a depth-stencil texture");
 
-    std::shared_ptr<NodeDataTexture> depthData;
-    if (explicitDepth) {
-        const auto image = depthTexture.get("image");
-        if (depthTexture.get("renderTarget").strictEquals(target)) {
-            if (!image.get("width").strictEquals(targetWidth) || !image.get("height").strictEquals(targetHeight)) {
-                auto resized = image;
-                resized.set("width", targetWidth);
-                resized.set("height", targetHeight);
-                resized.set("depth", 1);
-                auto texture = depthTexture;
-                texture.set("needsUpdate", true);
-            }
-        } else if (!image.get("width").strictEquals(targetWidth) || !image.get("height").strictEquals(targetHeight)) {
-            throw std::invalid_argument("A shared node depth texture must match the render target dimensions");
-        }
-        depthData = nodeDataTexture(depthTexture);
-    }
-    const auto depthVersion = explicitDepth ? depthTexture.get("version").toNumber() : -1;
-    const bool reuseDepth = depthData && depthData->image && depthData->version == depthVersion &&
-        depthData->image->config.format == managedTextureFormat(depthFormat).format &&
-        depthData->image->config.width == targetWidth && depthData->image->config.height == targetHeight &&
-        depthData->image->samples == samples;
     std::vector<JSValue> textures;
     std::vector<std::uint32_t> formats, mipLevels;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> colorShapes;
@@ -368,8 +360,6 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
             throw std::out_of_range("Vulkan node render target face or layer is out of range");
         if (cube && targetWidth != targetHeight)
             throw std::invalid_argument("Vulkan node cube render targets must be square");
-        if ((array || cube) && samples > 1)
-            throw std::invalid_argument("Vulkan node layered render targets do not yet support MSAA");
         colorShapes.emplace_back(cube ? texCube : array ? texArray : tex2D, layers);
         formats.push_back(nodeColorAttachmentFormat(texture));
         const auto explicitLevels = nodeInputInteger(texture.get("mipmaps").get("length"), "render target mip count");
@@ -398,6 +388,40 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
         const auto owner = entry.owner.lock();
         return owner && owner->strictEquals(target);
     });
+    std::shared_ptr<NodeDataTexture> depthData;
+    std::uint32_t depthWidth = 0, depthHeight = 0;
+    if (explicitDepth) {
+        auto image = depthTexture.get("image");
+        auto texture = depthTexture;
+        const auto depthOwner = depthTexture.get("renderTarget");
+        const auto mipWidth = targetWidth >> mip, mipHeight = targetHeight >> mip;
+        if (depthOwner.strictEquals(target)) {
+            // The explicit depth texture represents a single image shared by all color mips.
+            // Its owner resizes it when its base render target dimensions change.
+            if (current == nodeRenderTargets.end() || current->width != targetWidth || current->height != targetHeight) {
+                texture.set("needsUpdate", true);
+                image.set("width", mipWidth);
+                image.set("height", mipHeight);
+                image.set("depth", 1);
+            }
+            if (current == nodeRenderTargets.end() || current->requestedSamples != requestedSamples)
+                texture.set("needsUpdate", true);
+        } else if (useDepth && depthOwner.toBoolean()) {
+            const auto ownerSamples = nodeInputInteger(depthOwner.get("samples"), "depth texture owner sample count");
+            if ((ownerSamples >= 4 ? 4u : 1u) != samples)
+                throw std::invalid_argument("A shared node depth texture must match the selected sample count");
+        }
+        depthWidth = std::max(1u, nodeInputInteger(image.get("width"), "depth texture width"));
+        depthHeight = std::max(1u, nodeInputInteger(image.get("height"), "depth texture height"));
+        if (useDepth && (depthWidth != std::max(1u, mipWidth) || depthHeight != std::max(1u, mipHeight)))
+            throw std::invalid_argument("The node depth texture must match the selected color mip dimensions");
+        depthData = nodeDataTexture(depthTexture);
+    }
+    const auto depthVersion = explicitDepth ? depthTexture.get("version").toNumber() : -1;
+    const bool reuseDepth = depthData && depthData->image && depthData->version == depthVersion &&
+        depthData->image->config.format == managedTextureFormat(depthFormat).format &&
+        depthData->image->config.width == depthWidth && depthData->image->config.height == depthHeight &&
+        depthData->image->samples == samples;
     const auto oldDraw = managedTextureCommands->boundFramebuffer(0x8ca9);
     const auto oldRead = managedTextureCommands->boundFramebuffer(0x8ca8);
     const bool matchingColors = current != nodeRenderTargets.end() && current->width == targetWidth &&
@@ -440,6 +464,28 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
         }
         nodeFramebufferCall(gl, "drawBuffers", {outputs});
         return outputs;
+    };
+    const auto attachMultisampleColors = [&](const JSValue& draw, const JSValue& outputs,
+                                             std::vector<JSValue>& multisampleAttachments) {
+        const auto oldRenderbuffer = managedTextureCommands->boundRenderbuffer();
+        multisampleAttachments.reserve(count);
+        nodeFramebufferCall(gl, "bindFramebuffer", {framebuffer, draw});
+        try {
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const auto attachment = nodeFramebufferCall(gl, "createRenderbuffer");
+                multisampleAttachments.push_back(attachment);
+                nodeFramebufferCall(gl, "bindRenderbuffer", {renderbuffer, attachment});
+                nodeFramebufferCall(gl, "renderbufferStorageMultisample",
+                    {renderbuffer, samples, formats[i], targetWidth, targetHeight});
+                nodeFramebufferCall(gl, "framebufferRenderbuffer",
+                    {framebuffer, color0 + i, renderbuffer, attachment});
+            }
+            nodeFramebufferCall(gl, "drawBuffers", {outputs});
+        } catch (...) {
+            nodeFramebufferCall(gl, "bindRenderbuffer", {renderbuffer, oldRenderbuffer});
+            throw;
+        }
+        nodeFramebufferCall(gl, "bindRenderbuffer", {renderbuffer, oldRenderbuffer});
     };
     const auto bindDepthBuffer = [&](const JSValue& depthBuffer) {
         nodeFramebufferCall(gl, "framebufferRenderbuffer", {framebuffer,
@@ -517,19 +563,7 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
                     }
                 }
                 const auto outputs = attachColors(0, 0);
-                if (samples > 1) {
-                    nodeFramebufferCall(gl, "bindFramebuffer", {framebuffer, selected});
-                    for (std::uint32_t i = 0; i < count; ++i) {
-                        const auto attachment = nodeFramebufferCall(gl, "createRenderbuffer");
-                        next.multisampleAttachments.push_back(attachment);
-                        nodeFramebufferCall(gl, "bindRenderbuffer", {renderbuffer, attachment});
-                        nodeFramebufferCall(gl, "renderbufferStorageMultisample",
-                            {renderbuffer, samples, formats[i], targetWidth, targetHeight});
-                        nodeFramebufferCall(gl, "framebufferRenderbuffer",
-                            {framebuffer, color0 + i, renderbuffer, attachment});
-                    }
-                    nodeFramebufferCall(gl, "drawBuffers", {outputs});
-                }
+                if (samples > 1) attachMultisampleColors(selected, outputs, next.multisampleAttachments);
                 if (explicitDepth) {
                     next.depthTexture = JSWeakValue(depthTexture);
                     next.depthImage = reuseDepth ? depthData->depthImage : nodeFramebufferCall(gl, "createTexture");
@@ -538,17 +572,17 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
                         const auto storage = std::dynamic_pointer_cast<ManagedTextureStorage>(
                             managedTextureCommands->storage(next.depthImage));
                         if (samples > 1 && storage) {
-                            storage->allocateNodeMultisampleDepth(depthFormat, targetWidth, targetHeight,
+                            storage->allocateNodeMultisampleDepth(depthFormat, depthWidth, depthHeight,
                                                                   VkSampleCountFlagBits(samples));
                         } else {
                             nodeFramebufferCall(gl, "texParameteri", {tex2D, 0x2800, 0x2600});
                             nodeFramebufferCall(gl, "texParameteri", {tex2D, 0x2801, 0x2600});
-                            nodeFramebufferCall(gl, "texStorage2D", {tex2D, 1, depthFormat, targetWidth, targetHeight});
+                            nodeFramebufferCall(gl, "texStorage2D", {tex2D, 1, depthFormat, depthWidth, depthHeight});
                         }
                         if (!storage || !storage->resource)
                             throw std::logic_error("Vulkan node depth texture allocation did not return an image");
                     }
-                    if (useDepth) {
+                    if (useDepth && depthWidth == targetWidth && depthHeight == targetHeight) {
                         const auto attachment = stencil ? (depth ? 0x821a : 0x8d20) : 0x8d00;
                         nodeFramebufferCall(gl, "framebufferTexture2D", {framebuffer,
                             attachment, tex2D, next.depthImage, 0});
@@ -569,8 +603,12 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
             } else {
                 newLevel.framebuffer = nodeFramebufferCall(gl, "createFramebuffer");
                 selected = newLevel.framebuffer;
-                nodeFramebufferCall(gl, "bindFramebuffer", {framebuffer, selected});
-                attachColors(mip, face);
+                if (samples > 1) newLevel.resolveFramebuffer = nodeFramebufferCall(gl, "createFramebuffer");
+                nodeFramebufferCall(gl, "bindFramebuffer",
+                    {framebuffer, samples > 1 ? newLevel.resolveFramebuffer : selected});
+                const auto outputs = attachColors(mip, face);
+                if (samples > 1)
+                    attachMultisampleColors(selected, outputs, newLevel.multisampleAttachments);
                 if (explicitDepth && useDepth) {
                     const auto attachment = stencil ? (depth ? 0x821a : 0x8d20) : 0x8d00;
                     attachTexture(attachment, tex2D, entry.depthImage, 0, 0);
@@ -645,6 +683,7 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
             depthData->placeholder = false;
         }
     }
+    current->requestedSamples = requestedSamples;
     current->resolveColor = resolveColor;
     if (nodeRenderFramebuffer.isNull()) {
         nodeRenderSavedViewport = previousView;
@@ -655,20 +694,27 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
     setRectangles(targetViewport, targetScissor, targetScissorTest);
 }
 
-void resolveNodeRenderColor() {
-    const auto current = std::ranges::find_if(nodeRenderTargets, [&](const auto& entry) {
-        return entry.drawFramebuffer().strictEquals(nodeRenderFramebuffer);
-    });
-    if (current == nodeRenderTargets.end() || current->samples <= 1 || !current->resolveColor) return;
-
+void resolveNodeRenderColor(const NodeRenderTarget& target) {
+    if (!target.resolveColor) return;
     VulkanTextureCommands::Blit resolve;
-    resolve.read = managedTextureCommands->framebufferStorage(current->multisampleFramebuffer);
-    resolve.draw = managedTextureCommands->framebufferStorage(current->framebuffer);
-    resolve.source = resolve.destination = {0, 0, int(current->width), int(current->height)};
+    resolve.read = managedTextureCommands->framebufferStorage(nodeRenderFramebuffer);
+    const auto destinationFramebuffer = target.colorResolveFramebuffer(nodeRenderFramebuffer);
+    if (destinationFramebuffer.isNull() || destinationFramebuffer.isUndefined())
+        throw std::logic_error("Missing Vulkan node color resolve framebuffer");
+    const auto destination = std::dynamic_pointer_cast<ManagedFramebufferStorage>(
+        managedTextureCommands->framebufferStorage(destinationFramebuffer));
+    if (!resolve.read || !destination) throw std::logic_error("Unavailable Vulkan node color resolve framebuffer");
+    resolve.draw = destination;
+    resolve.source = resolve.destination = {0, 0, int(active->width), int(active->height)};
     resolve.mask = 0x4000; // COLOR_BUFFER_BIT
     resolve.filter = 0x2600; // NEAREST
-    for (std::uint32_t i = 0; i < current->images.size(); ++i) {
+    for (std::uint32_t i = 0; i < target.images.size(); ++i) {
         const std::array output{0x8ce0u + i};
+        const auto* attachment = destination->color(output.front());
+        if (!attachment) throw std::logic_error("Missing Vulkan node color resolve attachment");
+        const auto color = managedTransferColor(*attachment);
+        if (color.width != active->width || color.height != active->height)
+            throw std::invalid_argument("Vulkan node multisample color resolve requires matching attachment sizes");
         resolve.readBuffer = output.front();
         resolve.drawBuffers = output;
         if (blitManagedFramebuffer(resolve) != 0)
@@ -997,7 +1043,7 @@ void finishNodeRenderTarget(const JSValue& target, const VulkanNodeRender::PassS
     if (pass.multisampled) {
         // The renderer splits one logical pass into multiple Vulkan passes.
         // Resolve the accumulated color before the final store-discard pass.
-        resolveNodeRenderColor();
+        resolveNodeRenderColor(*entry);
         VkImageAspectFlags discard = 0;
         if (pass.discardColor) discard |= VK_IMAGE_ASPECT_COLOR_BIT;
         if (pass.discardDepth) discard |= VK_IMAGE_ASPECT_DEPTH_BIT;

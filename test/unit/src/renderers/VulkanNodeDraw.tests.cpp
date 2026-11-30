@@ -837,28 +837,30 @@ void runMultipleRenderTargets(WebGPURenderer& renderer, const JSValue& camera) {
     const auto mrt = nativeMRTNodeBinding("mrt").call({}, {outputs});
     call(mrt, "setClearColor", {"auxColor", 0x0000ff});
 
-    for (const int samples : {0, 4}) {
+    const std::array<std::array<std::uint32_t, 2>, 3> targets{{{0, 0}, {4, 0}, {4, 2}}};
+    for (const auto& [samples, layer] : targets) {
         auto options = JSValue::object();
         options.set("count", 2);
         options.set("samples", samples);
+        options.set("depth", layer + 1);
         const auto target = nativeRenderTargetConstructor().construct({size, size, options});
         const auto attachments = target.get("textures");
         attachments.get("0").set("name", "output");
         attachments.get("1").set("name", "auxColor");
 
-        renderer.setMRT(mrt).setRenderTarget(target);
+        renderer.setMRT(mrt).setRenderTarget(target, layer);
         require(renderer.getMRT().strictEquals(mrt) && renderer.getRenderTarget().strictEquals(target),
                 "Renderer did not retain the active MRT and render target");
         renderer.render(scene, camera);
         renderer.setMRT(nullptr).setRenderTarget(nullptr);
 
         const auto expectAttachment = [&](std::uint32_t index, std::uint32_t row, RGB color) {
-            const auto bytes = await(renderer.readRenderTargetPixelsAsync(target, size / 2, row, 1, 1, index));
+            const auto bytes = await(renderer.readRenderTargetPixelsAsync(target, size / 2, row, 1, 1, index, layer));
             if (!bytes.get("length").strictEquals(4) || !bytes.get("0").strictEquals(color[0]) ||
                 !bytes.get("1").strictEquals(color[1]) || !bytes.get("2").strictEquals(color[2]) ||
                 !bytes.get("3").strictEquals(255)) {
                 throw std::runtime_error("Incorrect MRT attachment " + std::to_string(index) +
-                                         " with samples=" + std::to_string(samples));
+                                         " with samples=" + std::to_string(samples) + " and layer=" + std::to_string(layer));
             }
         };
         expectAttachment(0, size / 4, red);
@@ -1085,6 +1087,64 @@ void runRenderTargetDepthTexture(WebGPURenderer& renderer) {
     require(preserved.get("0").strictEquals(255), "Replacing the depth attachment lost rendered color");
 }
 
+void runRenderTargetDepthTextureMip(WebGPURenderer& renderer) {
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
+    call(camera.get("position"), "set", {.1, 0, 4});
+    const auto tsl = nativeTSLBase();
+    const auto vec4 = tsl.get("vec4");
+    const auto depth = nativeDepthTextureConstructor().construct({16, 12, FloatType});
+    auto options = JSValue::object();
+    options.set("depthTexture", depth);
+    options.set("generateMipmaps", true);
+    options.set("mipmapsAutoUpdate", false);
+    options.set("minFilter", NearestMipmapNearestFilter);
+    const auto target = nativeRenderTargetConstructor().construct({16, 12, options});
+    const auto geometry = nativePlaneGeometryConstructor().construct({.8, 1.8});
+    const auto mesh = quad(geometry, vec4.call({}, {1, 0, 0, 1}), -.4, 2, 0);
+    const auto scene = nativeSceneConstructor().construct();
+    call(scene, "add", {mesh});
+
+    auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+    const auto load = nativeTextureNodeBinding("textureLoad");
+    const auto left = load.call({}, {depth, tsl.get("ivec2").call({}, {2, 2})});
+    const auto right = load.call({}, {depth, tsl.get("ivec2").call({}, {6, 2})});
+    material.set("fragmentNode", vec4.call({}, {left, right, 0, 1}));
+    const auto sampleScene = textureScene(material);
+    const auto verifyDepth = [&](std::uint32_t height, RGB expected, double version) {
+        const auto image = depth.get("image");
+        require(image.get("width").strictEquals(8) && image.get("height").strictEquals(height),
+                "Explicit depth dimensions must match the selected color mip");
+        require(depth.get("version").strictEquals(version), "Depth texture version differs from three.js");
+        renderer.setRenderTarget(nullptr);
+        renderer.render(sampleScene, camera);
+        expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, expected, "Explicit depth texture at color mip", 1);
+    };
+
+    const auto initialVersion = depth.get("version").toNumber();
+    renderer.setRenderTarget(target, 0, 1);
+    renderer.render(scene, camera);
+    verifyDepth(6, {64, 255, 0}, initialVersion + 2);
+
+    renderer.setRenderTarget(target);
+    bool rejected = false;
+    try {
+        renderer.render(scene, camera);
+    } catch (const std::invalid_argument&) {
+        rejected = true;
+    }
+    require(rejected, "Switching mip must reject incompatible explicit depth dimensions");
+    require(depth.get("image").get("height").strictEquals(6), "Changing mip resized existing depth");
+
+    call(target, "setSize", {32, 20});
+    require(target.get("depthTexture").strictEquals(depth), "Resize replaced the explicit depth object");
+    require(depth.get("image").get("height").strictEquals(6), "Resize allocated depth before rendering");
+    const auto resizeVersion = depth.get("version").toNumber();
+    mesh.get("position").set("z", 1);
+    renderer.setRenderTarget(target, 0, 2);
+    renderer.render(scene, camera);
+    verifyDepth(5, {128, 255, 0}, resizeVersion + 2);
+}
+
 void runMultisampledRenderTargetDepthTexture(WebGPURenderer& renderer) {
     const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
     call(camera.get("position"), "set", {.1, 0, 4});
@@ -1178,7 +1238,7 @@ void runMultisampledRenderTargetStore(WebGPURenderer& renderer) {
     renderer.setRenderTarget(nullptr);
 }
 
-void runLayeredRenderTargets(WebGPURenderer& renderer, const JSValue& camera) {
+void runLayeredRenderTargets(WebGPURenderer& renderer, const JSValue& camera, std::uint32_t samples) {
     const auto tsl = nativeTSLBase();
     const auto geometry = nativePlaneGeometryConstructor().construct({2, 2});
     const auto makeScene = [&](RGB color, double z = 0) {
@@ -1210,25 +1270,42 @@ void runLayeredRenderTargets(WebGPURenderer& renderer, const JSValue& camera) {
 
     auto options = JSValue::object();
     options.set("depth", 3);
-    options.set("generateMipmaps", true);
+    options.set("samples", samples);
+    options.set("generateMipmaps", samples == 0);
     options.set("mipmapsAutoUpdate", false);
     options.set("minFilter", NearestMipmapNearestFilter);
     options.set("magFilter", NearestFilter);
-    const auto array = nativeRenderTargetConstructor().construct({16, 12, options});
+    auto array = nativeRenderTargetConstructor().construct({16, 12, options});
     draw(array, 0, 0, redScene);
     draw(array, 2, 0, blueScene);
-    draw(array, 2, 1, greenScene);
     expectLayer(array, 0, red, "Array layer 0 was changed by another layer");
-    expectLayer(array, 2, blue, "Array readback should still read mip 0");
     const auto uv = tsl.get("vec2").call({}, {.5, .5});
     const auto level = nativeTextureNodeBinding("textureLevel");
-    const auto arrayMip = call(level.call({}, {array.get("texture"), uv, 1}), "depth", {2});
-    expectSample(arrayMip, green, "Sampling array layer 2 at mip 1");
+    if (samples == 0) {
+        draw(array, 2, 1, greenScene);
+        expectLayer(array, 2, blue, "Array readback should still read mip 0");
+        const auto arrayMip = call(level.call({}, {array.get("texture"), uv, 1}), "depth", {2});
+        expectSample(arrayMip, green, "Sampling array layer 2 at mip 1");
+    } else {
+        expectLayer(array, 2, blue, "MSAA color resolve should select the active array layer");
+        array.set("resolveColorBuffer", false);
+        draw(array, 2, 0, greenScene);
+        expectLayer(array, 2, blue, "Disabling MSAA resolve should preserve the color texture");
+        array.set("resolveColorBuffer", true);
+        renderer.object().set("autoClear", false);
+        draw(array, 2, 0, nativeSceneConstructor().construct());
+        renderer.object().set("autoClear", true);
+        expectLayer(array, 2, green, "Enabling resolve should copy stored MSAA color from layer 2");
+        expectLayer(array, 0, red, "Resolving another layer should preserve layer 0");
+        expectSample(call(level.call({}, {array.get("texture"), uv, 0}), "depth", {2}), green,
+                     "Sampling resolved MSAA array layer 2");
+    }
 
     const auto nearScene = makeScene(red, .5);
     for (const bool perLayerDepth : {false, true}) {
         auto depthOptions = JSValue::object();
         depthOptions.set("depth", 3);
+        depthOptions.set("samples", samples);
         depthOptions.set("useArrayDepthTexture", perLayerDepth);
         const auto layeredDepth = nativeRenderTargetConstructor().construct({16, 12, depthOptions});
         draw(layeredDepth, 2, 0, blueScene);
@@ -1240,6 +1317,7 @@ void runLayeredRenderTargets(WebGPURenderer& renderer, const JSValue& camera) {
     }
 
     auto cubeOptions = JSValue::object();
+    cubeOptions.set("samples", samples);
     cubeOptions.set("minFilter", NearestFilter);
     cubeOptions.set("magFilter", NearestFilter);
     const auto cube = nativeCubeRenderTargetConstructor().construct({16, cubeOptions});
@@ -1390,8 +1468,10 @@ void run(bool validation) {
     runMultipleRenderTargetBlendConstants(renderer, camera);
     runRenderTargetMipLevel(renderer, camera);
     runRenderTargetDepthTexture(renderer);
+    runRenderTargetDepthTextureMip(renderer);
     runMultisampledRenderTargetDepthTexture(renderer);
-    runLayeredRenderTargets(renderer, camera);
+    runLayeredRenderTargets(renderer, camera, 0);
+    runLayeredRenderTargets(renderer, camera, 4);
     runMultisampledRenderTargetStore(renderer);
     runTextureGather(renderer);
     runSrgbTextureNode(renderer, camera);
