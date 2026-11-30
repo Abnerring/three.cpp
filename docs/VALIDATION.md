@@ -1,3 +1,9 @@
+# 2026-12-01 传统 Vulkan 的叠加、残影、半色调与过渡
+
+- 137 条后处理差分记录与固定版 three.js 一致，本轮新增 56 条。
+- Windows Vulkan 像素检查覆盖模板内 Bloom 叠加、Afterimage 三帧衰减与缓冲交换、Halftone 灰阶与透传、双场景过渡的纹理与无纹理混合。Khronos 验证层检查通过。
+- 8 项 CTest 通过。审计共 1,251 项，扩展缺失 306 项，AST 解析错误为 0。日志位于 D:/Temp/surui/threecpp-postprocessing-temporal-ctest.log 和 threecpp-postprocessing-temporal-vvl.log。
+
 # 2026-12-01 传统 Vulkan 后处理的输出与效果验证
 
 - 相对于固定版 three.js 的 81 条差分记录通过。覆盖七个 Pass 的初始属性、选项和着色器 uniform、目标尺寸与切换、命令顺序和资源释放。

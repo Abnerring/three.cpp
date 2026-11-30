@@ -201,9 +201,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 631,
+    "partial-unverified": 635,
     "vulkan-port-pending": 290,
-    "missing": 310,
+    "missing": 306,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -217,8 +217,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 310,
-        "partial-unverified": 166,
+        "missing": 306,
+        "partial-unverified": 170,
         "dependency-unverified": 20
       }
     }
@@ -543,7 +543,7 @@
       "path": "examples/jsm/postprocessing",
       "upstreamFiles": 30,
       "moduleCount": 30,
-      "modulesWithCppFiles": 12,
+      "modulesWithCppFiles": 16,
       "verifiedComplete": 0
     },
     {
@@ -30765,11 +30765,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "f002277259afe1b62ddbc170f2130c07ee637371c24c73e69d2799f5e5bd4b2b",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/AfterimagePass.h",
+      "implementation": "examples/jsm/postprocessing/AfterimagePass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/AfterimagePass.h",
       "expectedImplementation": "examples/jsm/postprocessing/AfterimagePass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -30792,11 +30792,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "240b3883842fd678620f276b2de6e30264c5946a9d521192d71ac5aa9f5d6d88",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/BloomPass.h",
+      "implementation": "examples/jsm/postprocessing/BloomPass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/BloomPass.h",
       "expectedImplementation": "examples/jsm/postprocessing/BloomPass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -31064,11 +31064,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "52920fb26d25078a5bfcbc9cd9051d7240fe81abdcc23da73fd777d4fd965646",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/HalftonePass.h",
+      "implementation": "examples/jsm/postprocessing/HalftonePass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/HalftonePass.h",
       "expectedImplementation": "examples/jsm/postprocessing/HalftonePass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -31280,11 +31280,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "6839b0c8c8e108783d080c89c3800842a0f1e710bf946111effcfb62088cde4c",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/RenderTransitionPass.h",
+      "implementation": "examples/jsm/postprocessing/RenderTransitionPass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/RenderTransitionPass.h",
       "expectedImplementation": "examples/jsm/postprocessing/RenderTransitionPass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {

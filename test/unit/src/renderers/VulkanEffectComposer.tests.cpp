@@ -2,6 +2,11 @@
 #include "geometries/PlaneGeometry.h"
 #include "materials/MeshBasicMaterial.h"
 #include "objects/Mesh.h"
+#include "core/JSGlobal.h"
+#include "postprocessing/AfterimagePass.h"
+#include "postprocessing/BloomPass.h"
+#include "postprocessing/HalftonePass.h"
+#include "postprocessing/RenderTransitionPass.h"
 #include "postprocessing/ClearPass.h"
 #include "postprocessing/DotScreenPass.h"
 #include "postprocessing/EffectComposer.h"
@@ -202,6 +207,149 @@ void renderEffects(bool validation) {
     for (const auto& pass : {dot, fxaa, film, texture, save, composer}) call(pass, "dispose");
     for (const auto& message : gpu.getValidationMessages()) throw std::runtime_error(message);
 }
+void renderBloom(bool validation) {
+    VulkanRenderer gpu({size, size, validation});
+    auto renderer = gpu.object();
+    renderer.set("outputColorSpace", LinearSRGBColorSpace);
+    renderer.set("autoClear", false);
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+    camera.get("position").set("z", 3);
+    const auto target = nativeWebGLRenderTargetConstructor().construct({size, size, fields({
+        {"type", HalfFloatType}, {"stencilBuffer", true}
+    })});
+    const auto composer = nativeEffectComposerConstructor().construct({renderer, target});
+    const auto input = nativeShaderPassConstructor().construct({fields({
+        {"uniforms", fields({})},
+        {"vertexShader", "void main() { gl_Position = vec4(position, 1.0); }"},
+        {"fragmentShader", "void main() { gl_FragColor = vec4(0.25, 0.125, 0.5, 1.0); }"}
+    })});
+    const auto mask = nativeMaskPassConstructor().construct({makePlane(0xffffff, true), camera});
+    const auto bloom = nativeBloomPassConstructor().construct({0.5});
+    const auto copy = nativeShaderPassConstructor().construct({CopyShader::nativeCopyShader().get("CopyShader")});
+    for (const auto& pass : {input, mask, bloom, nativeClearMaskPassConstructor().construct(), copy}) {
+        call(composer, "addPass", {pass});
+    }
+    call(composer, "render", {0.25});
+
+    // The kernel preserves the uniform input. Additive blending scales the
+    // blurred color by the combine strength and again by the resulting alpha.
+    const auto pixels = gpu.readPixels();
+    expectPixel(pixels, size / 4, {80, 40, 159, 255});
+    expectPixel(pixels, size * 3 / 4, {64, 32, 128, 255});
+    const auto gl = call(renderer, "getContext");
+    require(call(gl, "getError").strictEquals(0), "Bloom leaves no GL errors");
+    for (const auto& pass : {copy, bloom, input, composer}) call(pass, "dispose");
+    for (const auto& message : gpu.getValidationMessages()) throw std::runtime_error(message);
+}
+
+void renderAfterimage(bool validation) {
+    VulkanRenderer gpu({size, size, validation});
+    auto renderer = gpu.object();
+    renderer.set("outputColorSpace", LinearSRGBColorSpace);
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+    camera.get("position").set("z", 3);
+
+    auto global = nativeGlobalObject();
+    const auto originalWindow = global.getOwnPropertyDescriptor("window");
+    global.set("window", fields({{"innerWidth", 2}, {"innerHeight", 3}}));
+    const auto afterimage = nativeAfterimagePassConstructor().construct({0.5});
+    if (originalWindow) global.defineProperty("window", *originalWindow);
+    else global.erase("window");
+
+    auto beauty = nativeRenderPassConstructor().construct({makePlane(0xff0000), camera});
+    const auto composer = nativeEffectComposerConstructor().construct({renderer});
+    call(composer, "addPass", {beauty});
+    call(composer, "addPass", {afterimage});
+
+    const auto firstOld = afterimage.get("_textureOld");
+    const auto firstComp = afterimage.get("_textureComp");
+    call(renderer, "setRenderTarget", {firstOld});
+    call(renderer, "setClearColor", {0, 0});
+    call(renderer, "clear");
+    call(renderer, "setRenderTarget", {nullptr});
+
+    call(composer, "render", {0.25});
+    expectPixel(gpu.readPixels(), size / 2, {255, 0, 0, 255});
+    require(afterimage.get("_textureOld").strictEquals(firstComp), "Afterimage swaps its temporal targets");
+
+    beauty.set("scene", makePlane(0x00ff00));
+    call(composer, "render", {0.25});
+    expectPixel(gpu.readPixels(), size / 2, {128, 255, 0, 255});
+    require(afterimage.get("_textureOld").strictEquals(firstOld), "Afterimage reuses both temporal targets");
+
+    beauty.set("scene", makePlane(0x0000ff));
+    call(composer, "render", {0.25});
+    expectPixel(gpu.readPixels(), size / 2, {64, 128, 255, 255});
+
+    const auto gl = call(renderer, "getContext");
+    require(call(gl, "getError").strictEquals(0), "Afterimage leaves no GL errors");
+    call(afterimage, "dispose");
+    call(composer, "dispose");
+    for (const auto& message : gpu.getValidationMessages()) throw std::runtime_error(message);
+}
+
+void renderHalftone(bool validation) {
+    VulkanRenderer gpu({size, size, validation});
+    auto renderer = gpu.object();
+    renderer.set("outputColorSpace", LinearSRGBColorSpace);
+    const auto gl = call(renderer, "getContext");
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+    camera.get("position").set("z", 3);
+    const auto composer = nativeEffectComposerConstructor().construct({renderer});
+    const auto halftone = nativeHalftonePassConstructor().construct({
+        fields({{"blending", 0}, {"greyscale", true}})
+    });
+    call(composer, "addPass", {nativeRenderPassConstructor().construct({makePlane(0xff0000), camera})});
+    call(composer, "addPass", {halftone});
+
+    // Zero blend takes the original RGB before the shader averages its channels.
+    call(composer, "render", {0.25});
+    require(call(gl, "getError").strictEquals(0), "HalftonePass greyscale draw reported a GL error");
+    expectPixel(gpu.readPixels(), size / 2, {85, 85, 85, 255});
+
+    halftone.get("uniforms").get("disable").set("value", true);
+    call(composer, "render", {0.25});
+    require(call(gl, "getError").strictEquals(0), "HalftonePass bypass draw reported a GL error");
+    expectPixel(gpu.readPixels(), size / 2, {255, 0, 0, 255});
+
+    call(halftone, "dispose");
+    call(composer, "dispose");
+    for (const auto& message : gpu.getValidationMessages()) throw std::runtime_error(message);
+}
+
+void renderTransition(bool validation) {
+    VulkanRenderer gpu({size, size, validation});
+    auto renderer = gpu.object();
+    renderer.set("outputColorSpace", LinearSRGBColorSpace);
+    const auto gl = call(renderer, "getContext");
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+    camera.get("position").set("z", 3);
+    const auto composer = nativeEffectComposerConstructor().construct({renderer});
+    const auto transition = nativeRenderTransitionPassConstructor().construct({
+        makePlane(0xff0000), camera, makePlane(0x0000ff), camera
+    });
+    call(composer, "addPass", {transition});
+
+    call(transition, "useTexture", {false});
+    call(transition, "setTransition", {0.25});
+    call(composer, "render", {0.25});
+    require(call(gl, "getError").strictEquals(0), "RenderTransitionPass untextured draw reported a GL error");
+    expectPixel(gpu.readPixels(), size / 2, {64, 0, 191, 255});
+
+    // Scene A's red channel supplies a constant mask of one. At this
+    // threshold and ratio, the shader weights the two scenes equally.
+    call(transition, "setTexture", {transition.get("_renderTargetA").get("texture")});
+    call(transition, "useTexture", {true});
+    call(transition, "setTextureThreshold", {0.5});
+    call(transition, "setTransition", {0.625});
+    call(composer, "render", {0.25});
+    require(call(gl, "getError").strictEquals(0), "RenderTransitionPass textured draw reported a GL error");
+    expectPixel(gpu.readPixels(), size / 2, {128, 0, 128, 255});
+
+    call(transition, "dispose");
+    call(composer, "dispose");
+    for (const auto& message : gpu.getValidationMessages()) throw std::runtime_error(message);
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -212,6 +360,10 @@ int main(int argc, char** argv) {
         renderComposer(validation, true, true);
         renderEffects(validation);
         renderOutput(validation);
+        renderBloom(validation);
+        renderAfterimage(validation);
+        renderHalftone(validation);
+        renderTransition(validation);
         std::cout << "Vulkan EffectComposer scenarios passed\n";
     } catch (const std::exception& error) {
         std::cerr << "Vulkan EffectComposer failed: " << error.what() << '\n';

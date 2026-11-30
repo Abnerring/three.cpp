@@ -30,6 +30,9 @@ const load = async name => (await import(moduleUrl(path.resolve(root, 'examples/
 const [OutputPass, ClearPass, TexturePass, SavePass, FXAAPass, FilmPass, DotScreenPass] = await Promise.all(
     ['OutputPass', 'ClearPass', 'TexturePass', 'SavePass', 'FXAAPass', 'FilmPass', 'DotScreenPass'].map(load)
 );
+const [BloomPass, AfterimagePass, HalftonePass, RenderTransitionPass] = await Promise.all(
+    ['BloomPass', 'AfterimagePass', 'HalftonePass', 'RenderTransitionPass'].map(load)
+);
 
 const rows = [];
 const write = new THREE.WebGLRenderTarget(2, 3);
@@ -145,6 +148,95 @@ dot.render(renderer, write, read);
 rows.push(['dot', 'state', dot.uniforms.center.value.x, dot.uniforms.center.value.y, dot.uniforms.angle.value,
     dot.uniforms.scale.value, dot.uniforms.tSize.value.x, dot.uniforms.tSize.value.y]);
 trackDispose(dot, 'dot');
+
+const track = (resource, label) => resource.addEventListener('dispose', () => rows.push([renderer.label, 'dispose', label]));
+const vector = value => [value.x, value.y];
+const name = target => target.texture.name;
+renderer.state = { buffers: { stencil: { setTest(on) { rows.push([renderer.label, 'stencil', on]); } } } };
+renderer.label = 'bloom';
+const bloom = new BloomPass(0.5, 7, 1);
+bloom.setSize(12, 6);
+rows.push(['bloom', 'state', bloom.needsSwap, bloom.combineUniforms.strength.value,
+    bloom.convolutionUniforms.cKernel.value.map(x => Math.round(x * 1e9)),
+    bloom.materialConvolution.defines.KERNEL_SIZE_FLOAT, bloom.materialConvolution.defines.KERNEL_SIZE_INT,
+    bloom._renderTargetX.width, bloom._renderTargetY.height, bloom._renderTargetX.texture.type]);
+renderer.render = mesh => {
+    const m = mesh.material;
+    rows.push(['bloom', 'draw', m.name, m.uniforms.tDiffuse.value.name,
+        m.uniforms.uImageIncrement ? vector(m.uniforms.uImageIncrement.value) : null]);
+};
+bloom.render(renderer, write, read, 0.25, true);
+for (const [resource, label] of [[bloom._renderTargetX, 'x'], [bloom._renderTargetY, 'y'],
+    [bloom.materialCombine, 'combine'], [bloom.materialConvolution, 'convolution']]) track(resource, label);
+bloom.dispose();
+
+renderer.label = 'afterimage';
+globalThis.window = { innerWidth: 60, innerHeight: 40 };
+const afterimage = new AfterimagePass(0.5);
+const originalOld = afterimage._textureOld, originalComp = afterimage._textureComp;
+originalOld.texture.name = 'old';
+originalComp.texture.name = 'comp';
+rows.push(['afterimage', 'initial', afterimage.damp, originalOld.width, originalOld.height,
+    originalOld.texture.magFilter, originalComp.texture.type, originalComp.depthBuffer]);
+afterimage.damp = 0.75;
+afterimage.setSize(12, 6);
+renderer.render = mesh => {
+    const { tOld, tNew, tDiffuse } = mesh.material.uniforms;
+    rows.push(tOld ? ['afterimage', 'compose', tOld.value.name, tNew.value.name] : ['afterimage', 'copy', tDiffuse.value.name]);
+};
+afterimage.clear = true;
+afterimage.render(renderer, write, read);
+rows.push(['afterimage', 'swapped', afterimage._textureOld === originalComp, afterimage._textureComp === originalOld]);
+afterimage.renderToScreen = true;
+afterimage.render(renderer, write, read);
+rows.push(['afterimage', 'state', afterimage.damp, afterimage._textureOld === originalOld,
+    afterimage._textureComp === originalComp, originalOld.width, originalComp.height]);
+for (const [resource, label] of [[originalOld, 'old'], [originalComp, 'comp'],
+    [afterimage.compFsMaterial, 'compose'], [afterimage.copyFsMaterial, 'copy']]) track(resource, label);
+afterimage.dispose();
+
+renderer.label = 'halftone';
+const params = Object.assign(Object.create({ shape: 4 }), { radius: 3, greyscale: true, unknown: 21 });
+const halftone = new HalftonePass(params);
+halftone.setSize(12, 6);
+const h = halftone.uniforms;
+rows.push(['halftone', 'state', h.shape.value, h.radius.value, h.greyscale.value, h.width.value, h.height.value,
+    Object.hasOwn(h, 'unknown')]);
+renderer.render = mesh => rows.push(['halftone', 'draw', mesh.material.uniforms.tDiffuse.value.name]);
+halftone.clear = true;
+halftone.render(renderer, write, read);
+halftone.renderToScreen = true;
+halftone.render(renderer, write, read);
+trackDispose(halftone, 'halftone');
+
+renderer.label = 'transition';
+const sceneA = { id: 'scene A' }, sceneB = { id: 'scene B' };
+const cameraA = { id: 'camera A' }, cameraB = { id: 'camera B' };
+const transition = new RenderTransitionPass(sceneA, cameraA, sceneB, cameraB);
+const a = transition._renderTargetA, b = transition._renderTargetB;
+a.texture.name = 'a';
+b.texture.name = 'b';
+transition.setSize(12, 6);
+transition.setTransition(0.25);
+transition.useTexture(false);
+transition.setTexture(read.texture);
+transition.setTextureThreshold(0.5);
+rows.push(['transition', 'state', a.width, b.height, a.texture.type, b.texture.type,
+    transition.material.uniforms.mixRatio.value, transition.material.uniforms.useTexture.value,
+    transition.material.uniforms.threshold.value, transition.material.uniforms.tMixTexture.value.name]);
+renderer.render = (object, camera) => {
+    if (object === sceneA || object === sceneB) rows.push(['transition', 'scene', object.id, camera.id]);
+    else {
+        const { tDiffuse1, tDiffuse2, useTexture } = object.material.uniforms;
+        rows.push(['transition', 'draw', tDiffuse1.value.name, tDiffuse2.value.name, useTexture.value]);
+    }
+};
+transition.render(renderer, write);
+transition.useTexture(true);
+transition.renderToScreen = true;
+transition.render(renderer, write);
+for (const [resource, label] of [[transition.material, 'material'], [a, 'a'], [b, 'b']]) track(resource, label);
+transition.dispose();
 
 if (probe === '--oracle-only') {
     console.log(JSON.stringify(rows));

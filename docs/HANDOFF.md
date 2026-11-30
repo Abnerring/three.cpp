@@ -1,3 +1,9 @@
+# 2026-12-01 传统 Vulkan 后处理的叠加、残影、半色调与过渡
+
+移植 BloomPass、AfterimagePass、HalftonePass 和 RenderTransitionPass，保留上游 GLSL 和 Pass 的渲染顺序、缓冲交换、uniform 更新及资源释放。AfterimagePass 通过原生宿主读取 window，缺少该绑定时与上游一样抛出 ReferenceError。
+
+后处理差分共 137 条，新增 GPU 像素场景通过 Khronos Vulkan 验证层检查。8 项 CTest 通过。审计剩余 306 个缺失扩展，其中 14 个属于传统后处理。
+
 # 2026-12-01 传统 Vulkan 后处理的输出与效果
 
 移植 OutputPass、ClearPass、TexturePass、SavePass、FXAAPass、FilmPass 和 DotScreenPass。旧版 GLSL 的 gl_FragColor 映射到 Vulkan 颜色附件 0，保留 OutputShader 源码和 RawShaderMaterial 行为。
