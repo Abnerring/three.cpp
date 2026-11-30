@@ -1,6 +1,8 @@
 #include "core/RenderTarget.h"
+#include "core/RenderTarget3D.h"
 #include "renderers/common/CubeRenderTarget.h"
 #include "textures/CubeTexture.h"
+#include "textures/Data3DTexture.h"
 #include "core/NativeArray.h"
 #include "math/Vector3.h"
 #include "utils.h"
@@ -60,6 +62,40 @@ void construction() {
         row("construct arbitrary values", state(ctor.construct({value, value, options})));
     }
     for (const auto& options : Args{nullptr, false, 0, "abc", array({1, 2})}) row("construct primitive options", state(ctor.construct({3, 4, options})));
+}
+void volumeCases() {
+    const auto ctor = nativeRenderTarget3DConstructor();
+    const auto texturePrototype = nativeData3DTextureConstructor().get("prototype");
+    const auto defaults = ctor.construct();
+    const auto defaultTexture = defaults.get("texture");
+    row("RenderTarget3D defaults", A{
+        ctor.strictEquals(nativeRenderTarget3DModule().get("RenderTarget3D")),
+        ctor.getPrototype().strictEquals(nativeRenderTargetConstructor()),
+        defaults.getPrototype().strictEquals(ctor.get("prototype")),
+        defaultTexture.getPrototype().strictEquals(texturePrototype),
+        encode(defaults.get("isRenderTarget3D")), encode(defaultTexture.get("wrapR")),
+        encode(defaultTexture.get("image").get("data")), state(defaults)});
+
+    const auto target = ctor.construct({4, 5, 7, object({
+        {"count", 2}, {"depth", 3}, {"depthBuffer", false}, {"wrapR", RepeatWrapping},
+        {"magFilter", NearestFilter}, {"type", HalfFloatType}})});
+    call(target.get("viewport"), "set", {1, 2, 3, 4});
+    const auto clone = call(target, "clone");
+    const auto textures = target.get("textures"), copied = clone.get("textures");
+    A attachments;
+    for (unsigned i = 0; i < textures.length(); ++i) {
+        const auto source = textures.get(JSValue(i)), copy = copied.get(JSValue(i));
+        attachments.emplace_back(A{source.strictEquals(copy),
+            source.get("source").strictEquals(copy.get("source")),
+            source.get("image").strictEquals(copy.get("image")),
+            copy.getPrototype().strictEquals(texturePrototype),
+            encode(source.get("wrapR")), encode(copy.get("wrapR"))});
+    }
+    const auto beforeResize = state(clone);
+    call(clone, "setSize", {8, 6, 3});
+    row("RenderTarget3D clone and resize", A{
+        clone.getPrototype().strictEquals(ctor.get("prototype")), encode(clone.get("isRenderTarget3D")),
+        attachments, state(target), beforeResize, state(clone)});
 }
 void sizeCases() {
     const auto ctor = nativeRenderTargetConstructor();
@@ -252,4 +288,4 @@ void evaluationOrder() {
     }
 }
 }
-int main() { try { metadata(); construction(); sizeCases(); depthCases(); copyCases(); cubeCases(); protocols(); garbageCollection(); intrinsics(); evaluationOrder(); } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; } }
+int main() { try { metadata(); construction(); volumeCases(); sizeCases(); depthCases(); copyCases(); cubeCases(); protocols(); garbageCollection(); intrinsics(); evaluationOrder(); } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; } }

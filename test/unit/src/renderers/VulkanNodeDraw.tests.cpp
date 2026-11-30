@@ -3,6 +3,7 @@
 #include "core/JSGlobal.h"
 #include "core/JSPromise.h"
 #include "core/RenderTarget.h"
+#include "core/RenderTarget3D.h"
 #include "geometries/PlaneGeometry.h"
 #include "materials/nodes/MeshBasicNodeMaterial.h"
 #include "math/Vector4.h"
@@ -1486,6 +1487,89 @@ void runTextureGather(WebGPURenderer& renderer) {
     expectGather(call(texture.call({}, {color, center}), "gather", {1}), {112, 176, 80, 16}, "RGBA8 green channel gather");
 }
 
+void runVolumeRenderTargets(WebGPURenderer& renderer, const JSValue& camera) {
+    const auto tsl = nativeTSLBase();
+    const auto vec4 = tsl.get("vec4");
+    const auto geometry = nativePlaneGeometryConstructor().construct({2, 2});
+    const auto scene = nativeSceneConstructor().construct();
+    const auto mesh = quad(geometry, vec4.call({}, {1, 0, 0, 1}), .1, 0, 0);
+    call(scene, "add", {mesh});
+
+    auto options = JSValue::object();
+    options.set("generateMipmaps", true);
+    options.set("mipmapsAutoUpdate", false);
+    options.set("minFilter", NearestMipmapNearestFilter);
+    options.set("magFilter", NearestFilter);
+    const auto volume = nativeRenderTarget3DConstructor().construct({16, 12, 5, options});
+    const auto texture = volume.get("texture");
+    require(volume.get("isRenderTarget3D").strictEquals(true) && texture.get("isData3DTexture").strictEquals(true) &&
+            texture.get("renderTarget").strictEquals(volume), "RenderTarget3D texture shape or ownership differs from three.js");
+
+    const auto draw = [&](std::uint32_t slice, std::uint32_t mip, RGB color) {
+        mesh.get("material").set("fragmentNode", vec4.call({}, {color[0] / 255., color[1] / 255., color[2] / 255., 1}));
+        renderer.setRenderTarget(volume, slice, mip);
+        renderer.render(scene, camera);
+    };
+    draw(1, 0, red);
+    draw(4, 0, blue);
+    draw(1, 1, green);
+    const auto expectSlice = [&](const JSValue& target, std::uint32_t slice, std::uint32_t attachment,
+                                 RGB color, const char* message) {
+        const auto bytes = await(renderer.readRenderTargetPixelsAsync(target, 4, 4, 1, 1, attachment, slice));
+        require(bytes.get("length").strictEquals(4), "Unexpected volume readback size");
+        for (std::size_t channel = 0; channel < color.size(); ++channel)
+            require(bytes.get(JSValue(channel)).strictEquals(color[channel]), message);
+    };
+    expectSlice(volume, 1, 0, red, "Volume readback uses mip 0 and the requested slice");
+    expectSlice(volume, 4, 0, blue, "Drawing a mip did not alter a different base slice");
+
+    renderer.setRenderTarget(nullptr);
+    auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+    const auto sample = nativeTexture3DNodeBinding("texture3DLevel");
+    const auto uvw = tsl.get("vec3").call({}, {.5, .5, .75});
+    material.set("fragmentNode", sample.call({}, {texture, uvw, 1}));
+    renderer.render(textureScene(material), camera);
+    expectPixel(renderer.vulkanBackend().readPixels(), 24, green, "WGSL samples a rendered nonzero 3D mip and slice");
+
+    bool rejected = false;
+    try {
+        draw(2, 1, red);
+    } catch (const std::out_of_range&) {
+        rejected = true;
+    }
+    require(rejected, "A 3D slice must be in range for the selected mip");
+
+    mesh.get("position").set("z", 1);
+    draw(1, 0, red);
+    auto rendererObject = renderer.object();
+    rendererObject.set("autoClear", false);
+    mesh.get("position").set("z", 0);
+    draw(4, 0, green);
+    rendererObject.set("autoClear", true);
+    expectSlice(volume, 4, 0, blue, "Volume slices at the same mip share default depth");
+
+    call(volume, "setSize", {10, 8, 7});
+    draw(6, 0, magenta);
+    expectSlice(volume, 6, 0, magenta, "Resizing a 3D target retained its volume texture type");
+
+    auto mrtOptions = JSValue::object();
+    mrtOptions.set("count", 2);
+    const auto mrtTarget = nativeRenderTarget3DConstructor().construct({16, 12, 3, mrtOptions});
+    mrtTarget.get("textures").get("0").set("name", "output");
+    mrtTarget.get("textures").get("1").set("name", "auxColor");
+    auto outputs = JSValue::object();
+    outputs.set("output", nativePropertyNodeBinding("output"));
+    outputs.set("auxColor", vec4.call({}, {0, 1, 0, 1}));
+    auto mrtMaterial = mesh.get("material");
+    mrtMaterial.set("fragmentNode", nullptr);
+    mrtMaterial.set("colorNode", tsl.get("vec3").call({}, {1, 0, 0}));
+    renderer.setMRT(nativeMRTNodeBinding("mrt").call({}, {outputs})).setRenderTarget(mrtTarget, 2);
+    renderer.render(scene, camera);
+    renderer.setMRT(nullptr).setRenderTarget(nullptr);
+    expectSlice(mrtTarget, 2, 0, red, "MRT writes its primary volume slice");
+    expectSlice(mrtTarget, 2, 1, green, "MRT writes its auxiliary volume slice");
+}
+
 void runArrayCameraDepthLayers(WebGPURenderer& renderer, const JSValue& singleCamera, std::uint32_t samples,
                                bool explicitDepth) {
     auto cameras = JSValue::array();
@@ -1670,6 +1754,7 @@ void run(bool validation) {
     runMultisampledRenderTargetDepthTexture(renderer);
     runLayeredRenderTargets(renderer, camera, 0);
     runLayeredRenderTargets(renderer, camera, 4);
+    runVolumeRenderTargets(renderer, camera);
     for (const std::uint32_t samples : {0u, 4u}) {
         runArrayCameraDepthLayers(renderer, camera, samples, false);
         runArrayCameraDepthLayers(renderer, camera, samples, true);

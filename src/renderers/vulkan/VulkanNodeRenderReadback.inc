@@ -46,26 +46,17 @@ JSValue readNodeRenderTargetPixelsAsync(const JSValue& target, std::uint32_t x, 
         const auto stored = entry->textures[textureIndex].lock();
         if (!stored || !stored->strictEquals(attachment))
             throw std::invalid_argument("RenderTarget attachment has changed since its last render");
-        const auto [binding, layers] = entry->colorShapes[textureIndex];
-        if (faceIndex >= layers)
-            throw JSRangeError("RenderTarget readback face or layer is out of range");
+        const auto storage = std::dynamic_pointer_cast<ManagedTextureStorage>(
+            managedTextureCommands->storage(entry->images[textureIndex]));
+        if (!storage) throw std::invalid_argument("RenderTarget color attachment is unavailable");
+        const auto& shape = storage->shape;
+        const auto slices = shape.type() == VK_IMAGE_TYPE_3D ? shape.mipDepth(0) : shape.layers();
+        if (faceIndex >= slices)
+            throw JSRangeError("RenderTarget readback face, layer or depth slice is out of range");
 
-        VulkanTextureCommands::ReadPixels read;
-        read.readBuffer = 0x8ce0 + textureIndex; // COLOR_ATTACHMENT0
-        // readRenderTargetPixelsAsync always copies from mip level zero.
-        read.read = managedTextureCommands->framebufferStorage(entry->framebuffer);
-        if (faceIndex) {
-            const auto image = managedTextureCommands->storage(entry->images[textureIndex]);
-            auto view = std::make_shared<ManagedFramebufferStorage>(lifecycle);
-            constexpr std::uint32_t texCube = 0x8513, firstCubeFace = 0x8515;
-            view->texture(read.readBuffer, image, binding == texCube ? firstCubeFace + faceIndex : binding,
-                          0, int(faceIndex));
-            read.read = std::move(view);
-        }
-        if (!read.read) throw std::invalid_argument("RenderTarget framebuffer is unavailable");
-        const auto color = managedReadColor(read.read, read.readBuffer);
+        // The selected texture is copied from mip zero using its array layer or z offset.
+        const auto color = managedTransferTextureColor(*storage, 0, faceIndex);
         if (!color.image) throw std::invalid_argument("RenderTarget color attachment is unavailable");
-        if (color.mip != 0) throw std::logic_error("Vulkan render target base framebuffer must use mip level zero");
         // Node rendering maps the viewport directly to top-left Vulkan image coordinates.
         if (x > color.width || y > color.height || readWidth > color.width - x || readHeight > color.height - y)
             throw JSRangeError("RenderTarget readback rectangle is out of range");
@@ -78,6 +69,7 @@ JSValue readNodeRenderTargetPixelsAsync(const JSValue& target, std::uint32_t x, 
             default: throw std::invalid_argument("Unsupported Vulkan render target readback format");
         }
         const auto constructor = nativeGlobalBinding(arrayType);
+        VulkanTextureCommands::ReadPixels read;
         read.x = int(x);
         read.y = int(y);
         read.width = int(readWidth);
@@ -85,7 +77,7 @@ JSValue readNodeRenderTargetPixelsAsync(const JSValue& target, std::uint32_t x, 
         read.format = format.format;
         read.type = format.type;
         read.asynchronous = true;
-        if (readManagedFramebuffer(read) != 0)
+        if (readManagedColorPixels(read, color) != 0)
             throw std::invalid_argument("Vulkan render target pixel copy failed");
         if (const auto pending = std::static_pointer_cast<ManagedFramebufferReadback>(read.pending)) {
             const auto token = JSValue::hostObject(pending, pending.get(), "VulkanNodeRender.Readback");

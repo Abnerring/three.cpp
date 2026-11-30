@@ -560,20 +560,29 @@ struct ManagedTransferColor {
     }
 };
 
-static ManagedTransferColor managedTransferColor(const ManagedFramebufferStorage::Attachment& attachment) {
+static ManagedTransferColor managedTransferTextureColor(const ManagedTextureStorage& storage,
+                                                       std::uint32_t mip, std::uint32_t layer) {
     ManagedTransferColor color;
+    if (!storage.resource) return color;
+    color.volume = storage.shape.target == 0x806f;
+    if (color.volume) color.z = int(layer);
+    else if (storage.shape.target == 0x8513 || storage.shape.target == 0x8c1a) color.layer = layer;
+    color.texture = storage.resource;
+    color.image = color.texture->image.image;
+    color.format = storage.config.format;
+    color.mip = mip;
+    color.width = std::max(1u, storage.config.width >> mip);
+    color.height = std::max(1u, storage.config.height >> mip);
+    return color;
+}
+
+static ManagedTransferColor managedTransferColor(const ManagedFramebufferStorage::Attachment& attachment) {
     if (const auto& storage = attachment.texture) {
-        color.volume = storage->shape.target == 0x806f;
-        if (color.volume) color.z = attachment.layer;
-        color.texture = storage->resource;
-        color.image = color.texture->image.image;
-        color.format = storage->config.format;
-        color.mip = std::uint32_t(attachment.level);
-        color.layer = storage->shape.target == 0x8513 ? attachment.target - 0x8515 :
-            storage->shape.target == 0x8c1a ? std::uint32_t(attachment.layer) : 0;
-        color.width = std::max(1u, storage->config.width >> color.mip);
-        color.height = std::max(1u, storage->config.height >> color.mip);
-    } else if (attachment.renderbuffer && attachment.renderbuffer->image) {
+        const auto layer = storage->shape.target == 0x8513 ? attachment.target - 0x8515 : std::uint32_t(attachment.layer);
+        return managedTransferTextureColor(*storage, std::uint32_t(attachment.level), layer);
+    }
+    ManagedTransferColor color;
+    if (attachment.renderbuffer && attachment.renderbuffer->image) {
         color.renderbuffer = attachment.renderbuffer->image;
         color.image = color.renderbuffer->image.image;
         color.format = color.renderbuffer->format;
@@ -1212,9 +1221,8 @@ struct ManagedFramebufferReadback final : VulkanTextureCommands::Readback {
     }
 };
 
-std::uint32_t readManagedFramebuffer(VulkanTextureCommands::ReadPixels& read) {
+std::uint32_t readManagedColorPixels(VulkanTextureCommands::ReadPixels& read, const ManagedTransferColor& color) {
     constexpr std::uint32_t invalidOperation = 0x0502;
-    const auto color = managedReadColor(read.read, read.readBuffer);
     if (!color.image || color.samples != VK_SAMPLE_COUNT_1_BIT) return invalidOperation;
     const auto native = managedReadFormat(color.format);
     if (!native.format) return invalidOperation;
@@ -1300,6 +1308,10 @@ std::uint32_t readManagedFramebuffer(VulkanTextureCommands::ReadPixels& read) {
     if (read.asynchronous) read.pending = std::move(readback);
     else read.pixels = readback->takePixels();
     return 0;
+}
+
+std::uint32_t readManagedFramebuffer(VulkanTextureCommands::ReadPixels& read) {
+    return readManagedColorPixels(read, managedReadColor(read.read, read.readBuffer));
 }
 
 bool managedFeedbackLoop(std::uint32_t unit,std::uint32_t target)const{

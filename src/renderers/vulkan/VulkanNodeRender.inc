@@ -221,7 +221,7 @@ std::shared_ptr<NodeDataTexture> nodeDataTexture(const JSValue& texture) {
 void releaseOwnedNodeDepthTexture(const NodeRenderTarget& target) {
     const auto owner = target.owner.lock();
     const auto texture = target.depthTexture.lock();
-    if (!owner || !texture || !texture->get("renderTarget").strictEquals(*owner)) return;
+    if (!owner || !texture || !texture->isObject() || !texture->get("renderTarget").strictEquals(*owner)) return;
     const auto found = findNodeDataTexture(*texture);
     if (found == nodeDataTextures.end() || !(*found)->depthImage.strictEquals(target.depthImage)) return;
     const auto listener = (*found)->disposeListener.lock();
@@ -290,7 +290,7 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
     initializeManagedTextureCommands();
     const auto gl = managedTextureCommands->object();
     constexpr std::uint32_t framebuffer = 0x8d40, color0 = 0x8ce0, renderbuffer = 0x8d41;
-    constexpr std::uint32_t tex2D = 0x0de1, texCube = 0x8513, firstCubeFace = 0x8515, texArray = 0x8c1a;
+    constexpr std::uint32_t tex2D = 0x0de1, tex3D = 0x806f, texCube = 0x8513, firstCubeFace = 0x8515, texArray = 0x8c1a;
     const auto setRectangles = [&](const Vector4& view, const Vector4& scissor, bool test) {
         currentViewport.copy(view);
         currentScissor.copy(scissor);
@@ -307,13 +307,16 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
     }
     if (!target.isObject() || !target.get("isRenderTarget").strictEquals(true))
         throw std::invalid_argument("Expected a node RenderTarget");
-    if (target.get("isRenderTarget3D").toBoolean() || target.get("multiview").toBoolean())
-        throw std::invalid_argument("Vulkan node render targets do not yet support 3D or multiview attachments");
+    if (target.get("multiview").toBoolean())
+        throw std::invalid_argument("Vulkan node render targets do not yet support multiview attachments");
+    const bool volumeTarget = target.get("isRenderTarget3D").toBoolean();
     const auto depthTexture = target.get("depthTexture");
     const bool explicitDepth = depthTexture.toBoolean();
     // WebGPUUtils.getSampleCount selects between single-sample and four-sample images.
     const auto requestedSamples = std::max(1u, nodeInputInteger(target.get("samples"), "render target sample count"));
     const auto samples = requestedSamples >= 4 ? 4u : 1u;
+    if (volumeTarget && samples > 1)
+        throw std::invalid_argument("Vulkan node 3D render targets require a single sample");
     if (explicitDepth && (!depthTexture.get("isDepthTexture").strictEquals(true) ||
                           depthTexture.get("isCubeTexture").toBoolean()))
         throw std::invalid_argument("Vulkan node explicit depth attachments require a DepthTexture");
@@ -344,29 +347,36 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
     formats.reserve(count);
     mipLevels.reserve(count);
     colorShapes.reserve(count);
-    const auto maxLevels = std::uint32_t(std::bit_width(std::max(targetWidth, targetHeight)));
+    const auto maxPlaneExtent = std::max(targetWidth, targetHeight);
+    const auto maxGeneratedLevels = std::uint32_t(std::bit_width(maxPlaneExtent));
     for (std::uint32_t i = 0; i < count; ++i) {
         auto texture = attachments.get(JSValue(i));
         if (!texture.isObject() || !texture.get("isRenderTargetTexture").strictEquals(true) ||
             std::ranges::any_of(textures, [&](const auto& other) { return texture.strictEquals(other); }))
             throw std::invalid_argument("Vulkan node render target attachments must be distinct render target textures");
         const bool cube = texture.get("isCubeTexture").strictEquals(true);
-        const bool array = !cube && (texture.get("isArrayTexture").strictEquals(true) ||
-                                    texture.get("isDataArrayTexture").strictEquals(true));
-        if (texture.get("isData3DTexture").strictEquals(true) || texture.get("is3DTexture").strictEquals(true))
-            throw std::invalid_argument("Vulkan node render targets do not yet support 3D attachments");
-        const auto layers = cube ? 6u : array ? nodeInputInteger(texture.get("image").get("depth"), "render target layers") : 1u;
-        if (face >= layers)
+        const bool volume = texture.get("isData3DTexture").strictEquals(true) || texture.get("is3DTexture").strictEquals(true);
+        const bool array = !cube && !volume && (texture.get("isArrayTexture").strictEquals(true) ||
+                                               texture.get("isDataArrayTexture").strictEquals(true));
+        if (volume != volumeTarget || (volume && cube))
+            throw std::invalid_argument("Vulkan node 3D color attachments require a RenderTarget3D");
+        const auto layers = cube ? 6u : (array || volume) ?
+            nodeInputInteger(texture.get("image").get("depth"), "render target depth") : 1u;
+        if (!layers || (!volume && face >= layers))
             throw std::out_of_range("Vulkan node render target face or layer is out of range");
         if (cube && targetWidth != targetHeight)
             throw std::invalid_argument("Vulkan node cube render targets must be square");
-        colorShapes.emplace_back(cube ? texCube : array ? texArray : tex2D, layers);
+        colorShapes.emplace_back(volume ? tex3D : cube ? texCube : array ? texArray : tex2D, layers);
         formats.push_back(nodeColorAttachmentFormat(texture));
         const auto explicitLevels = nodeInputInteger(texture.get("mipmaps").get("length"), "render target mip count");
         const auto levels = explicitLevels ? explicitLevels :
-            texture.get("generateMipmaps").strictEquals(true) ? maxLevels : 1u;
+            texture.get("generateMipmaps").strictEquals(true) ? maxGeneratedLevels : 1u;
+        const auto maxExtent = volume ? std::max(maxPlaneExtent, layers) : maxPlaneExtent;
+        const auto maxLevels = std::uint32_t(std::bit_width(maxExtent));
         if (levels > maxLevels || mip >= levels)
             throw std::out_of_range("Vulkan node render target mip level exceeds the allocated texture chain");
+        if (volume && face >= std::max(1u, layers >> mip))
+            throw std::out_of_range("Vulkan node render target slice is out of range for its mip level");
         mipLevels.push_back(levels);
         textures.push_back(std::move(texture));
     }
@@ -458,7 +468,7 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
     JSValue newSharedDepth;
     const auto attachTexture = [&](std::uint32_t attachment, std::uint32_t binding, const JSValue& image,
                                    std::uint32_t level, std::uint32_t layer) {
-        if (binding == texArray) {
+        if (binding == texArray || binding == tex3D) {
             nodeFramebufferCall(gl, "framebufferTextureLayer", {framebuffer, attachment, image, level, layer});
         } else {
             nodeFramebufferCall(gl, "framebufferTexture2D",
@@ -539,7 +549,7 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
             next.depthAttached = depth;
             next.stencilAttached = stencil;
             next.useArrayDepth = useArrayDepth;
-            const std::array textureBindings{tex2D, texCube, texArray};
+            const std::array textureBindings{tex2D, tex3D, texCube, texArray};
             std::array<JSValue, textureBindings.size()> oldTextures;
             for (std::size_t i = 0; i < textureBindings.size(); ++i)
                 oldTextures[i] = managedTextureCommands->boundTexture(0, textureBindings[i]);
@@ -566,7 +576,7 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
                         nodeFramebufferCall(gl, "texParameteri", {binding, 0x2800, 0x2600});
                         // The managed texture image view must expose the full mip chain.
                         nodeFramebufferCall(gl, "texParameteri", {binding, 0x2801, 0x2700});
-                        if (binding == texArray) {
+                        if (binding == texArray || binding == tex3D) {
                             nodeFramebufferCall(gl, "texStorage3D",
                                 {binding, mipLevels[i], formats[i], targetWidth, targetHeight, layers});
                         } else {
@@ -1093,8 +1103,11 @@ void finishNodeRenderTarget(const JSValue& target, const VulkanNodeRender::PassS
     }
     for (const auto& attachment : attachments) {
         if (attachment.texture.get("generateMipmaps").strictEquals(true) &&
-            attachment.texture.get("mipmapsAutoUpdate").strictEquals(true))
+            attachment.texture.get("mipmapsAutoUpdate").strictEquals(true)) {
+            if (attachment.shape.type() == VK_IMAGE_TYPE_3D)
+                throw std::invalid_argument("Automatic mipmap generation is unsupported for RenderTarget3D");
             generateNodeMipmaps(*attachment.image, attachment.shape, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT);
+        }
     }
 }
 

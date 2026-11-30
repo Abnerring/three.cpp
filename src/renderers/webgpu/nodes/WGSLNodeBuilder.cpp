@@ -119,9 +119,8 @@ std::string_view requireTexture(const JSValue& texture, bool storageBinding = fa
         return {};
     }
     const auto dimension = textureDimension(texture);
-    const bool layeredTarget = (dimension == TextureDimension::TwoDArray || dimension == TextureDimension::Cube) &&
-        texture.get("isRenderTargetTexture").strictEquals(true);
-    if ((dimension != TextureDimension::TwoD && !layeredTarget) ||
+    const bool renderTargetTexture = texture.get("isRenderTargetTexture").strictEquals(true);
+    if ((dimension != TextureDimension::TwoD && !renderTargetTexture) ||
         !texture.get("type").strictEquals(UnsignedByteType) || !texture.get("format").strictEquals(RGBAFormat))
         throw std::invalid_argument("WGSLNodeBuilder: expected RGBA8 for a sampled color texture");
     return {};

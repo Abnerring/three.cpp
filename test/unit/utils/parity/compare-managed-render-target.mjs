@@ -7,6 +7,8 @@ const [ upstream, executable, output ] = process.argv.slice( 2 );
 assert.equal( execFileSync( 'git', [ '-C', upstream, 'rev-parse', 'HEAD' ], { encoding: 'utf8' } ).trim(), '11738a9d55e502fb484cefffcea3a66dc44e9fe9' );
 const load = relative => import( pathToFileURL( path.join( upstream, 'src', relative ) ) );
 const [ { RenderTarget }, { default: CubeRenderTarget }, { Texture }, { TextureSource }, { CubeTexture }, { Vector2 }, { Vector3 }, { Vector4 } ] = await Promise.all( [ load( 'core/RenderTarget.js' ), load( 'renderers/common/CubeRenderTarget.js' ), load( 'textures/Texture.js' ), load( 'textures/TextureSource.js' ), load( 'textures/CubeTexture.js' ), load( 'math/Vector2.js' ), load( 'math/Vector3.js' ), load( 'math/Vector4.js' ) ] );
+const [ { RenderTarget3D: CoreRenderTarget3D, Data3DTexture, RepeatWrapping, NearestFilter, HalfFloatType }, { RenderTarget3D } ] =
+    await Promise.all( [ load( 'Three.Core.js' ), load( 'core/RenderTarget3D.js' ) ] );
 function encode( value ) {
     if ( value === undefined ) return '#undefined';
     if ( typeof value === 'number' ) { if ( Number.isNaN( value ) ) return '#NaN';if ( value === Infinity ) return '#Infinity';if ( value === - Infinity ) return '#-Infinity';if ( Object.is( value, - 0 ) ) return '#-0';return value; }
@@ -37,6 +39,34 @@ function construction() {
     for ( const count of [ undefined, null, false, true, - 1, 0, 1, 2, 1.5, '2', 'bad', NaN ] ) row( 'construct count', state( new RenderTarget( 3, 4, { count, depth: 2, minFilter: 1008, flipY: true, internalFormat: 'R8' } ) ) );
     for ( const value of [ undefined, null, false, true, 0, - 0, - 1, 2.5, '5', '', NaN, Infinity, { tag: 'raw' } ] ) { const options = { count: 0 };for ( const key of [ 'depth', 'depthBuffer', 'stencilBuffer', 'resolveColorBuffer', 'resolveDepthBuffer', 'resolveStencilBuffer', 'storeMultisampledColorBuffer', 'storeMultisampledDepthBuffer', 'storeMultisampledStencilBuffer', 'samples', 'multiview', 'useArrayDepthTexture' ] ) options[ key ] = value;row( 'construct arbitrary values', state( new RenderTarget( value, value, options ) ) ); }
     for ( const options of [ null, false, 0, 'abc', [ 1, 2 ] ] ) row( 'construct primitive options', state( new RenderTarget( 3, 4, options ) ) );
+}
+function volumeCases() {
+    const defaults = new RenderTarget3D(), defaultTexture = defaults.texture;
+    row( 'RenderTarget3D defaults', [
+        CoreRenderTarget3D === RenderTarget3D, Object.getPrototypeOf( RenderTarget3D ) === RenderTarget,
+        Object.getPrototypeOf( defaults ) === RenderTarget3D.prototype,
+        Object.getPrototypeOf( defaultTexture ) === Data3DTexture.prototype,
+        encode( defaults.isRenderTarget3D ), encode( defaultTexture.wrapR ),
+        encode( defaultTexture.image.data ), state( defaults )
+    ] );
+
+    const target = new RenderTarget3D( 4, 5, 7, {
+        count: 2, depth: 3, depthBuffer: false, wrapR: RepeatWrapping,
+        magFilter: NearestFilter, type: HalfFloatType
+    } );
+    target.viewport.set( 1, 2, 3, 4 );
+    const clone = target.clone();
+    const attachments = target.textures.map( ( source, i ) => {
+        const copy = clone.textures[ i ];
+        return [ source === copy, source.source === copy.source, source.image === copy.image,
+            Object.getPrototypeOf( copy ) === Data3DTexture.prototype, encode( source.wrapR ), encode( copy.wrapR ) ];
+    } );
+    const beforeResize = state( clone );
+    clone.setSize( 8, 6, 3 );
+    row( 'RenderTarget3D clone and resize', [
+        Object.getPrototypeOf( clone ) === RenderTarget3D.prototype, encode( clone.isRenderTarget3D ),
+        attachments, state( target ), beforeResize, state( clone )
+    ] );
 }
 function sizeCases() {
     for ( let mode = 0; mode < 12; ++ mode ) {
@@ -89,7 +119,7 @@ function protocols() {
     texture.addUpdateRange( 1, 2 );texture.addUpdateRange( 3, 4 );row( 'texture update ranges', encode( texture.updateRanges ) );texture.clearUpdateRanges();row( 'texture clear update ranges', encode( texture.updateRanges ) );
     for ( const mapping of [ 300, 999 ] ) for ( const wrap of [ 1000, 1001, 1002 ] ) { const uv = new Vector2( - 1.25, 2.25 );texture.mapping = mapping;texture.wrapS = wrap;texture.wrapT = wrap;row( 'texture transformUv', [ texture.transformUv( uv ) === uv, encode( uv.toArray() ) ] ); }
 }
-metadata();construction();sizeCases();depthCases();copyCases();cubeCases();protocols();
+metadata();construction();volumeCases();sizeCases();depthCases();copyCases();cubeCases();protocols();
 // The native probe additionally proves actual managed-cycle collection. These
 // expected reachability booleans are separate from the upstream behavior rows.
 row( 'managed resource cycle collection', [ true, true, true, true ] );
