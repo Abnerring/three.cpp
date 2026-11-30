@@ -1,3 +1,9 @@
+# 2026-12-01 传统 Vulkan 后处理的输出与效果验证
+
+- 相对于固定版 three.js 的 81 条差分记录通过。覆盖七个 Pass 的初始属性、选项和着色器 uniform、目标尺寸与切换、命令顺序和资源释放。
+- Windows Vulkan 验证层检查通过。新增像素检查覆盖 HDR 曝光、线性和 sRGB 输出切换，以及 SavePass、ClearPass、TexturePass、FilmPass、FXAAPass 和 DotScreenPass 组合。
+- 6 项 CTest 通过，包括传统 MRT 和 ESSL 输入输出接口回归。日志位于 D:/Temp/surui/threecpp-postprocessing-passes-ctest.log 和 threecpp-postprocessing-passes-vvl.log。
+
 # 2026-12-01 传统 Vulkan 后处理验证
 
 - EffectComposer 与固定版 three.js 的 37 条行为记录一致，覆盖 Pass 顺序、尺寸、缓冲交换、定时、目标恢复和资源释放。

@@ -217,6 +217,12 @@ struct VulkanBuiltIns : TIntermTraverser {
         auto& qualifier=symbol->getWritableType().getQualifier();
         if (qualifier.builtIn==EbvVertexId) qualifier.builtIn=EbvVertexIndex;
         if (qualifier.builtIn==EbvInstanceId) qualifier.builtIn=EbvInstanceIndex;
+        if (qualifier.builtIn == EbvFragColor) {
+            // The legacy single color output writes to attachment zero.
+            qualifier.builtIn = EbvNone;
+            qualifier.storage = EvqVaryingOut;
+            qualifier.layoutLocation = 0;
+        }
     }
 };
 

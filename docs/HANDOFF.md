@@ -1,3 +1,9 @@
+# 2026-12-01 传统 Vulkan 后处理的输出与效果
+
+移植 OutputPass、ClearPass、TexturePass、SavePass、FXAAPass、FilmPass 和 DotScreenPass。旧版 GLSL 的 gl_FragColor 映射到 Vulkan 颜色附件 0，保留 OutputShader 源码和 RawShaderMaterial 行为。
+
+这七个模块与固定版 three.js 的 81 条行为记录一致。Windows Vulkan 完成色调映射、曝光、sRGB、保存纹理、透明合成、灰度和点阵效果的像素验证。审计仍有 310 个扩展缺失，其中 18 个为传统后处理模块。
+
 # 2026-12-01 传统 Vulkan 后处理基础
 
 移植 EffectComposer、Pass、FullScreenQuad、RenderPass、ShaderPass、MaskPass 和 ClearMaskPass，对应固定版的五个模块。窗口外渲染通过交换半浮点缓冲、恢复调用者目标、应用普通和反向模板遮罩来执行。Vulkan SPIR-V 不再声明未使用的用户顶点属性和片段输入。

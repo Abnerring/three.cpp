@@ -705,11 +705,18 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/shaders/MirrorShader.cpp
         examples/jsm/shaders/NormalMapShader.cpp
         examples/jsm/shaders/OutputShader.cpp
+        examples/jsm/postprocessing/ClearPass.cpp
+        examples/jsm/postprocessing/DotScreenPass.cpp
         examples/jsm/postprocessing/EffectComposer.cpp
+        examples/jsm/postprocessing/FilmPass.cpp
+        examples/jsm/postprocessing/FXAAPass.cpp
         examples/jsm/postprocessing/MaskPass.cpp
+        examples/jsm/postprocessing/OutputPass.cpp
         examples/jsm/postprocessing/Pass.cpp
         examples/jsm/postprocessing/RenderPass.cpp
+        examples/jsm/postprocessing/SavePass.cpp
         examples/jsm/postprocessing/ShaderPass.cpp
+        examples/jsm/postprocessing/TexturePass.cpp
         examples/jsm/shaders/PoissonDenoiseShader.cpp
         examples/jsm/shaders/RGBShiftShader.cpp
         examples/jsm/shaders/SAOShader.cpp

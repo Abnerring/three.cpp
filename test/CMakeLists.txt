@@ -3905,6 +3905,12 @@ if(THREECPP_BUILD_ADDONS AND THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)
     add_test(NAME threecpp.effect-composer-source-parity
         COMMAND "${THREECPP_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/unit/utils/parity/compare-effect-composer.mjs"
             "${THREEJS_SOURCE_DIR}" "$<TARGET_FILE:EffectComposerParityProbe>")
+
+    add_executable(PostprocessingPassesParityProbe unit/utils/parity/PostprocessingPassesParityProbe.cpp)
+    target_link_libraries(PostprocessingPassesParityProbe PRIVATE threecpp::addons)
+    add_test(NAME threecpp.postprocessing-passes-source-parity
+        COMMAND "${THREECPP_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/unit/utils/parity/compare-postprocessing-passes.mjs"
+            "${THREEJS_SOURCE_DIR}" "$<TARGET_FILE:PostprocessingPassesParityProbe>")
 endif()
 
 add_executable(CubeDepthRenderTargetParityProbe unit/utils/parity/CubeDepthRenderTargetParityProbe.cpp)

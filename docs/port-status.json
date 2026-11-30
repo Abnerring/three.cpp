@@ -201,9 +201,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 624,
+    "partial-unverified": 631,
     "vulkan-port-pending": 290,
-    "missing": 317,
+    "missing": 310,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -217,8 +217,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 317,
-        "partial-unverified": 159,
+        "missing": 310,
+        "partial-unverified": 166,
         "dependency-unverified": 20
       }
     }
@@ -543,7 +543,7 @@
       "path": "examples/jsm/postprocessing",
       "upstreamFiles": 30,
       "moduleCount": 30,
-      "modulesWithCppFiles": 5,
+      "modulesWithCppFiles": 12,
       "verifiedComplete": 0
     },
     {
@@ -30846,11 +30846,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "254707d087749411206691eb9b5fa27f4b7224c8c8ffd42ba87bafbe2267ec75",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/ClearPass.h",
+      "implementation": "examples/jsm/postprocessing/ClearPass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/ClearPass.h",
       "expectedImplementation": "examples/jsm/postprocessing/ClearPass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -30900,11 +30900,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "03d5fb2115ed1715ac9831c0f8b8f69f795f0c0e982b68e0794ce3a69cff8fcc",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/DotScreenPass.h",
+      "implementation": "examples/jsm/postprocessing/DotScreenPass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/DotScreenPass.h",
       "expectedImplementation": "examples/jsm/postprocessing/DotScreenPass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -30954,11 +30954,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "e86957617e9dd1a259a1dd67327ae31a666db26a3a415aecfd835ba0415afedf",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/FXAAPass.h",
+      "implementation": "examples/jsm/postprocessing/FXAAPass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/FXAAPass.h",
       "expectedImplementation": "examples/jsm/postprocessing/FXAAPass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -30981,11 +30981,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "fa27ee6cdc1c434e03c52fbfab9c88843a23818224aaa9668e32f41270477b38",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/FilmPass.h",
+      "implementation": "examples/jsm/postprocessing/FilmPass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/FilmPass.h",
       "expectedImplementation": "examples/jsm/postprocessing/FilmPass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -31172,11 +31172,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "400eeb5dbc0afb2bcc5b91fcd1c6a5460006d50009c6a04b079101c1b9f48be2",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/OutputPass.h",
+      "implementation": "examples/jsm/postprocessing/OutputPass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/OutputPass.h",
       "expectedImplementation": "examples/jsm/postprocessing/OutputPass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -31442,11 +31442,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "6edd6a5595119c2096356ade089087ca3de7f6ad47d3742e5d0a546e95462f3a",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/SavePass.h",
+      "implementation": "examples/jsm/postprocessing/SavePass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/SavePass.h",
       "expectedImplementation": "examples/jsm/postprocessing/SavePass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -31523,11 +31523,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "79fb45852c58756aa0d2097bd9e62816c1070b0e862d1ccf11055d139091e1de",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/TexturePass.h",
+      "implementation": "examples/jsm/postprocessing/TexturePass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/TexturePass.h",
       "expectedImplementation": "examples/jsm/postprocessing/TexturePass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
