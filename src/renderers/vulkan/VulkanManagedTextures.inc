@@ -69,10 +69,12 @@ static TextureConfig managedTextureFormat(std::uint32_t format){
     }
     return c;
 }
-void validateManagedTexture(const TextureConfig& c,const ManagedTextureShape& shape,bool generate,bool comparison)const{
+void validateManagedTexture(const TextureConfig& c,const ManagedTextureShape& shape,bool generate,bool comparison,
+    VkImageUsageFlags additionalUsage=0)const{
     if(!c.width||!c.height||!c.levels||!shape.depth)throw std::invalid_argument("Native Vulkan texture storage requires positive dimensions");
     VkFormatProperties p{};api.vkGetPhysicalDeviceFormatProperties(physicalDevice,c.format,&p);
     VkFormatFeatureFlags required=VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT|VK_FORMAT_FEATURE_TRANSFER_SRC_BIT|VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    if(additionalUsage&VK_IMAGE_USAGE_STORAGE_BIT)required|=VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
     const bool depth=managedTextureAspect(c.format)&VK_IMAGE_ASPECT_DEPTH_BIT;
     if(depth&&generate)throw std::invalid_argument("Native depth textures cannot generate mipmaps");
     // WebGL comparison filtering may use nearest on devices without depth
@@ -83,7 +85,7 @@ void validateManagedTexture(const TextureConfig& c,const ManagedTextureShape& sh
     const auto flags=shape.target==0x8513?VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT:VkImageCreateFlags(0);
     VkImageFormatProperties limits{};
     const auto result=api.vkGetPhysicalDeviceImageFormatProperties(physicalDevice,c.format,shape.type(),VK_IMAGE_TILING_OPTIMAL,
-        VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,flags,&limits);
+        VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|additionalUsage,flags,&limits);
     if(result==VK_ERROR_FORMAT_NOT_SUPPORTED)throw std::invalid_argument("Native GL texture image shape is not supported by this Vulkan device");
     check(result,"vkGetPhysicalDeviceImageFormatProperties(managed texture)");
     if(c.width>limits.maxExtent.width||c.height>limits.maxExtent.height||shape.mipDepth(0)>limits.maxExtent.depth||shape.layers()>limits.maxArrayLayers||c.levels>limits.maxMipLevels)

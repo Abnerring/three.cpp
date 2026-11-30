@@ -1062,7 +1062,7 @@
       "path": "src/renderers/webgpu/utils",
       "upstreamFiles": 9,
       "moduleCount": 9,
-      "modulesWithCppFiles": 0,
+      "modulesWithCppFiles": 1,
       "verifiedComplete": 0
     },
     {
@@ -21677,7 +21677,7 @@
       "scope": "src",
       "kind": "core",
       "upstreamSha256": "64d3d04d29f640f3dde2b5142957be13b0be61f5440642c3b7c3fcb20b8be330",
-      "header": null,
+      "header": "src/renderers/webgpu/utils/WebGPUTextureUtils.h",
       "implementation": null,
       "expectedHeader": "src/renderers/webgpu/utils/WebGPUTextureUtils.h",
       "expectedImplementation": "src/renderers/webgpu/utils/WebGPUTextureUtils.cpp",

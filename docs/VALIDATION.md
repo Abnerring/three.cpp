@@ -1,3 +1,8 @@
+# 2026-12-01 Vulkan 浮点和有符号归一化存储纹理
+
+- Windows GPU 测试覆盖 rgba8snorm、rgba16float、rgba32float、rg32float 和 r32float 的计算写入与读回，验证负值、超出 1 的浮点值和单通道到 vec4 的转换。另验证 rgba32float 的片元采样，以及 internalFormat 与着色器格式不匹配时拒绝绑定。
+- 六种格式与固定版 WebGPUTextureUtils.getFormat() 对照一致。四项定向 CTest、节点绘制的 Khronos 同步验证和 1,251 项审计通过。
+
 # 2026-12-01 Vulkan 存储纹理的显式 mip 绑定
 
 - Windows Vulkan 像素检查验证二维线性 RGBA8 StorageTexture 的 mip 0 与 mip 1 分别写入及绘制采样。关闭自动更新时，两级内容独立。一次 TSL dispatch 通过两个绑定读取同一纹理的两个 mip，并拒绝未分配的级别。

@@ -454,6 +454,82 @@ void runExplicitStorageMipLevels(WebGPURenderer& renderer, const JSValue& camera
     require(rejected, "A nonexistent storage mip level was accepted");
 }
 
+void runStorageTextureFormats(WebGPURenderer& renderer, const JSValue& camera) {
+    struct FormatCase {
+        const char* name;
+        int format;
+        int type;
+        const char* internalFormat;
+        std::array<double, 4> expected;
+        double tolerance = 0;
+        bool reject = false;
+    };
+    constexpr FormatCase cases[] = {
+        {"rgba8snorm", RGBAFormat, ByteType, nullptr, {-.5, 1, .25, .75}, .005},
+        {"rgba16float", RGBAFormat, HalfFloatType, nullptr, {-.5, 1.5, .25, .75}},
+        {"rgba32float", RGBAFormat, FloatType, nullptr, {-.5, 1.5, .25, .75}},
+        {"rg32float", RGFormat, FloatType, nullptr, {-.5, 1.5, 0, 1}},
+        // RedFormat loads a scalar, which the vec4 assignment broadcasts.
+        {"r32float", RedFormat, FloatType, nullptr, {-.5, -.5, -.5, -.5}},
+        {"matching r32float override", RedFormat, FloatType, "r32float", {-.5, -.5, -.5, -.5}},
+        {"mismatched r32float override", RGBAFormat, UnsignedByteType, "r32float", {}, 0, true},
+    };
+    const auto tsl = nativeTSLBase();
+    const auto rgba = tsl.get("vec4").call({}, {-.5, 1.5, .25, .75});
+    const auto storeTexel = tsl.get("uvec2").call({}, {0, 0});
+    const auto loadTexel = tsl.get("ivec2").call({}, {0, 0});
+    for (const auto& test : cases) {
+        auto texture = nativeStorageTextureConstructor().construct({1, 1});
+        texture.set("format", test.format);
+        texture.set("type", test.type);
+        if (test.internalFormat) texture.set("internalFormat", test.internalFormat);
+
+        const auto write = tsl.get("Fn").call({}, {JSValue::function(
+            +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+                const auto store = nativeStorageTextureNodeBinding("textureStore").call({}, captures);
+                call(store, "toWriteOnly");
+                return {};
+            }, {texture, storeTexel, rgba})});
+        const auto compute = call(write.call(), "compute", {1});
+        if (test.reject) {
+            try {
+                renderer.compute(compute);
+            } catch (const std::invalid_argument&) {
+                continue;
+            }
+            throw std::runtime_error("StorageTexture accepted an internalFormat that disagrees with the shader format");
+        }
+        renderer.compute(compute);
+
+        const auto attribute = nativeStorageBufferAttributeConstructor().construct({1, 4, nativeGlobalBinding("Float32Array")});
+        const auto result = nativeStorageBufferNodeBinding("storage").call({}, {attribute, "vec4", 1});
+        const auto read = tsl.get("Fn").call({}, {JSValue::function(
+            +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+                const auto image = nativeStorageTextureNodeBinding("storageTexture").call({}, {captures[0]});
+                call(image, "toReadOnly");
+                call(call(captures[1], "element", {0}), "assign", {call(image, "load", {captures[2]})});
+                return {};
+            }, {texture, result, loadTexel})});
+        renderer.compute(call(read.call(), "compute", {1}));
+        const auto values = nativeGlobalBinding("Float32Array").construct({await(renderer.getArrayBufferAsync(attribute))});
+        for (std::size_t channel = 0; channel < test.expected.size(); ++channel) {
+            const double actual = values.get(JSValue(channel)).toNumber();
+            if (!(std::abs(actual - test.expected[channel]) <= test.tolerance)) {
+                throw std::runtime_error(std::string(test.name) + " channel " + std::to_string(channel) +
+                    " expected " + std::to_string(test.expected[channel]) + ", got " + std::to_string(actual));
+            }
+        }
+
+        if (test.format == RGBAFormat && test.type == FloatType) {
+            const auto uv = tsl.get("vec2").call({}, {.5, .5});
+            auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+            material.set("fragmentNode", nativeTextureNodeBinding("textureLevel").call({}, {texture, uv, 0}));
+            renderer.render(textureScene(material), camera);
+            expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, {0, 255, 64}, "RGBA32Float fragment sample", 1);
+        }
+    }
+}
+
 void runSrgbTextureNode(WebGPURenderer& renderer, const JSValue& camera) {
     const auto bytes = nativeGlobalBinding("Uint8Array").construct({4});
     setTexel(bytes, 0, {128, 64, 192});
@@ -507,6 +583,7 @@ void run(bool validation) {
     runComputeTexture(renderer, camera);
     runComputeTextureMipmaps(renderer, camera);
     runExplicitStorageMipLevels(renderer, camera);
+    runStorageTextureFormats(renderer, camera);
     runSrgbTextureNode(renderer, camera);
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }

@@ -292,6 +292,7 @@ VkPipelineStageFlags nodeTextureShaderStages() const {
 }
 
 void generateNodeStorageMipmaps(TextureResource& texture) {
+    validateManagedTexture(texture.config, {}, true, false, VK_IMAGE_USAGE_STORAGE_BIT);
     const auto commands = textureCommandBuffer;
     check(api.vkResetCommandBuffer(commands, 0), "vkResetCommandBuffer(storage texture mipmaps)");
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -355,11 +356,14 @@ TextureRef nodeStorageTextureImage(const JSValue& texture, NodeDataTexture& entr
     if (entry.image && entry.version != version)
         throw std::invalid_argument("Dispose an allocated Vulkan StorageTexture before changing its version");
     if (!entry.image) {
-        auto config = nodeDataTextureFormat(texture);
-        const auto internal = texture.get("internalFormat");
-        if (config.format != VK_FORMAT_R8G8B8A8_UNORM ||
-            (!internal.isNull() && !internal.isUndefined() && !internal.strictEquals("rgba8unorm")))
-            throw std::invalid_argument("Vulkan node StorageTexture currently requires rgba8unorm");
+        const auto& imageFormat = webGPUStorageTextureImageFormat(texture);
+        const auto format = std::ranges::find(storageImageFormats, imageFormat.name, &VulkanStorageImageFormat::name);
+        if (format == storageImageFormats.end()) throw std::invalid_argument("Unsupported Vulkan storage texture image format");
+        TextureConfig config;
+        config.format = format->format;
+        config.type = imageFormat.type;
+        config.components = imageFormat.components;
+        config.componentBytes = imageFormat.componentBytes;
         const auto image = texture.get("image");
         config.width = nodeDataDimension(image.get("width"));
         config.height = nodeDataDimension(image.get("height"));
@@ -368,11 +372,7 @@ TextureRef nodeStorageTextureImage(const JSValue& texture, NodeDataTexture& entr
         const auto limit = std::uint32_t(std::floor(std::log2(std::max(config.width, config.height)))) + 1;
         if (mipCount > limit) throw std::out_of_range("Vulkan node StorageTexture has too many mip levels");
         config.levels = mipCount ? mipCount : texture.get("generateMipmaps").strictEquals(true) ? limit : 1;
-        validateManagedTexture(config, {}, config.levels > 1, false);
-        VkFormatProperties properties{};
-        api.vkGetPhysicalDeviceFormatProperties(physicalDevice, config.format, &properties);
-        if (!(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
-            throw std::invalid_argument("The Vulkan device does not support rgba8unorm storage images");
+        validateManagedTexture(config, {}, false, false, VK_IMAGE_USAGE_STORAGE_BIT);
         entry.image = createTextureResource(config, {}, {}, true, false, true);
         entry.version = version;
     }

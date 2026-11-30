@@ -1,3 +1,9 @@
+# 2026-12-01 Vulkan 浮点和有符号归一化存储纹理
+
+二维 StorageTexture 增加 rgba8snorm、rgba16float、rgba32float、rg32float 和 r32float。WGSL 按纹理的 format 与 type 声明格式，图像分配尊重 internalFormat，Vulkan 提交核对实际图像和反射格式是否一致。float32 节点采样使用 textureLoad，rg32float 需要 shaderStorageImageExtendedFormats。
+
+Windows 计算读回、rgba32float 片元像素、同步验证和固定版格式对照通过。下一步补齐整数存储格式、纹理维度、图形存储绑定和现代 MRT。
+
 # 2026-12-01 Vulkan 存储纹理的显式 mip 绑定
 
 WGSL builder 在首次注册绑定时记录 StorageTextureNode.setMipLevel() 设置的级别，计算管线向 Vulkan 传递该级别。Vulkan 按 mip 复用单级视图，绘制采样使用同一图像的完整 mip 链。

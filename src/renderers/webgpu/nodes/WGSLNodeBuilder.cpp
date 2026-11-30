@@ -3,6 +3,7 @@
 #include "constants.h"
 #include "nodes/core/NodeBuilder.h"
 #include "renderers/webgpu/nodes/WGSLNodeParser.h"
+#include "renderers/webgpu/utils/WebGPUTextureUtils.h"
 
 #include <algorithm>
 #include <cmath>
@@ -42,24 +43,27 @@ bool isStorage(std::string_view type) {
     return type == "storageBuffer" || type == "indirectStorageBuffer";
 }
 
-bool usesNearestLoad(const JSValue& texture) {
+bool usesTextureLoad(const JSValue& texture) {
+    // The backend does not expose WebGPU's optional float32-filterable feature.
+    if (texture.get("isStorageTexture").strictEquals(true) && texture.get("type").strictEquals(FloatType))
+        return true;
     return texture.get("minFilter").strictEquals(NearestFilter) &&
         texture.get("magFilter").strictEquals(NearestFilter);
 }
 
-void requireTexture2D(const JSValue& texture) {
+std::string_view requireTexture2D(const JSValue& texture, bool storageBinding = false) {
     if (!texture.isObject() || !texture.get("isTexture").strictEquals(true) ||
         texture.get("isDepthTexture").toBoolean() || texture.get("isArrayTexture").toBoolean() ||
         texture.get("isCubeTexture").toBoolean() || texture.get("isCompressedTexture").toBoolean() ||
-        texture.get("isData3DTexture").toBoolean() || texture.get("is3DTexture").toBoolean() ||
-        !texture.get("type").strictEquals(UnsignedByteType) || !texture.get("format").strictEquals(RGBAFormat))
+        texture.get("isData3DTexture").toBoolean() || texture.get("is3DTexture").toBoolean())
+        throw std::invalid_argument("WGSLNodeBuilder: expected a 2D texture");
+    if (texture.get("isStorageTexture").strictEquals(true))
+        return webGPUStorageTextureFormat(texture).name;
+    if (storageBinding)
+        throw std::invalid_argument("WGSLNodeBuilder: storage binding requires a StorageTexture");
+    if (!texture.get("type").strictEquals(UnsignedByteType) || !texture.get("format").strictEquals(RGBAFormat))
         throw std::invalid_argument("WGSLNodeBuilder: expected a 2D RGBA8 texture");
-}
-
-void requireStorageTexture2D(const JSValue& texture) {
-    requireTexture2D(texture);
-    if (!texture.get("isStorageTexture").strictEquals(true) || texture.get("colorSpace").strictEquals(SRGBColorSpace))
-        throw std::invalid_argument("WGSLNodeBuilder: storage binding requires a linear RGBA8 StorageTexture");
+    return {};
 }
 
 const char* storageTextureAccess(const JSValue& node, std::string_view stage) {
@@ -215,11 +219,7 @@ std::string getBindings(const JSValue& builder, std::initializer_list<const char
                 throw std::logic_error("WGSLNodeBuilder: expected texture bindings");
             const auto texture = node.get("value");
             const bool storageImage = inputType == "storageTexture";
-            if (storageImage) {
-                requireStorageTexture2D(texture);
-            } else {
-                requireTexture2D(texture);
-            }
+            const auto storageFormat = requireTexture2D(texture, storageImage);
             if (std::find(textureNames.begin(), textureNames.end(), name) != textureNames.end()) continue;
             textureNames.push_back(name);
             std::uint32_t mipLevel = 0;
@@ -231,13 +231,13 @@ std::string getBindings(const JSValue& builder, std::initializer_list<const char
                 mipLevel = static_cast<std::uint32_t>(level);
             }
             std::optional<std::uint32_t> sampler;
-            if (!storageImage && !usesNearestLoad(texture)) {
+            if (!storageImage && !usesTextureLoad(texture)) {
                 sampler = group.nextBinding++;
                 declarations += bindingDeclaration(groupIndex, *sampler) + " var " + name + "_sampler : sampler;\n";
             }
             const auto image = group.nextBinding++;
             const auto type = storageImage ?
-                std::string("texture_storage_2d<rgba8unorm, ") + storageTextureAccess(node, stage) + ">" :
+                "texture_storage_2d<" + std::string(storageFormat) + ", " + storageTextureAccess(node, stage) + ">" :
                 "texture_2d<f32>";
             declarations += bindingDeclaration(groupIndex, image) + " var " + name + " : " + type + ";\n";
             textureBindings->push_back({groupIndex, image, sampler, node, mipLevel});
@@ -342,7 +342,7 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
     // WebGPU keeps the UV unchanged. The Vulkan upload handles the image's flipY flag.
     if (method == "isFlipY") return false;
     if (method == "generateStorageTextureLoad" || method == "generateTextureStore") {
-        requireStorageTexture2D(a);
+        requireTexture2D(a, true);
         const auto property = arg(args, 1).toString();
         auto coord = arg(args, 2).toString();
         if (method == "generateTextureStore") {
@@ -378,10 +378,10 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
         if (depth.toBoolean()) throw std::invalid_argument("WGSLNodeBuilder: texture arrays are not supported yet");
         const auto level = method == "generateTextureLevel" ? arg(args, 3).toString() : "0";
         const bool fragment = builder.get("shaderStage").strictEquals("fragment");
-        const bool nearest = usesNearestLoad(a);
-        if ((method == "generateTextureBias" || method == "generateTextureGrad") && (!fragment || nearest))
+        const bool load = usesTextureLoad(a);
+        if ((method == "generateTextureBias" || method == "generateTextureGrad") && (!fragment || load))
             throw std::invalid_argument("WGSLNodeBuilder: texture bias and gradient require filterable fragment textures");
-        if (nearest) return nearestTextureSample(a, property, coord, level, offset);
+        if (load) return nearestTextureSample(a, property, coord, level, offset);
 
         std::string operation = "textureSampleLevel";
         std::string extra = ", " + level;

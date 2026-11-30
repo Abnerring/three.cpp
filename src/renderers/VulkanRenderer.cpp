@@ -63,6 +63,7 @@
 #include "renderers/vulkan/VulkanPipelineLayout.h"
 #include "renderers/vulkan/VulkanUniformBuffer.h"
 #include "renderers/vulkan/lib/spirv_reflect/include/spirv/unified1/spirv.h"
+#include "renderers/webgpu/utils/WebGPUTextureUtils.h"
 #include "materials/MeshBasicMaterial.h"
 #include "math/Frustum.h"
 #include "math/Matrix4.h"
@@ -99,6 +100,21 @@
 #endif
 
 namespace {
+struct VulkanStorageImageFormat {
+    std::string_view name;
+    VkFormat format;
+    std::uint32_t shaderFormat;
+    bool extended = false;
+};
+constexpr auto storageImageFormats = std::to_array<VulkanStorageImageFormat>({
+    {"rgba8unorm", VK_FORMAT_R8G8B8A8_UNORM, SpvImageFormatRgba8},
+    {"rgba8snorm", VK_FORMAT_R8G8B8A8_SNORM, SpvImageFormatRgba8Snorm},
+    {"rgba16float", VK_FORMAT_R16G16B16A16_SFLOAT, SpvImageFormatRgba16f},
+    {"rgba32float", VK_FORMAT_R32G32B32A32_SFLOAT, SpvImageFormatRgba32f},
+    {"rg32float", VK_FORMAT_R32G32_SFLOAT, SpvImageFormatRg32f, true},
+    {"r32float", VK_FORMAT_R32_SFLOAT, SpvImageFormatR32f},
+});
+
 // A stack camera has no owning shared_ptr. Its clipping view borrows live matrix
 // elements only for this render; escaped views fail after either exit path.
 struct ClippingCameraView {
@@ -452,6 +468,7 @@ struct VulkanRenderer::Impl {
     VkCommandBuffer textureCommandBuffer = VK_NULL_HANDLE;
     VkFence textureFence = VK_NULL_HANDLE;
     bool samplerAnisotropy = false, largePoints = false, independentBlend = false;
+    bool storageImageExtendedFormats = false;
     float maxAnisotropy = 1;
     std::uint32_t maxTextureSize = 0;
     struct Image {
@@ -766,9 +783,14 @@ struct VulkanRenderer::Impl {
         JSWeakValue listener;
     };
     struct ComputeProgram {
+        struct StorageImage {
+            std::uint32_t set, binding;
+            VkFormat format;
+            bool writable;
+        };
         std::vector<std::uint32_t> words;
         std::array<std::uint32_t, 3> localSize{};
-        std::vector<std::pair<std::uint32_t, std::uint32_t>> writableImages;
+        std::vector<StorageImage> storageImages;
         std::unique_ptr<VulkanPipelineLayout> layout;
         VkPipeline pipeline = VK_NULL_HANDLE;
     };
@@ -1253,9 +1275,11 @@ struct VulkanRenderer::Impl {
         enabled.largePoints = supported.largePoints;
         enabled.independentBlend = supported.independentBlend;
         enabled.robustBufferAccess = supported.robustBufferAccess;
+        enabled.shaderStorageImageExtendedFormats = supported.shaderStorageImageExtendedFormats;
         independentBlend = supported.independentBlend == VK_TRUE;
         largePoints = supported.largePoints == VK_TRUE;
         samplerAnisotropy = supported.samplerAnisotropy == VK_TRUE;
+        storageImageExtendedFormats = supported.shaderStorageImageExtendedFormats == VK_TRUE;
         const bool coreDepthResolve = application.apiVersion >= VK_API_VERSION_1_2 &&
                                       physicalDeviceVersion >= VK_API_VERSION_1_2;
         std::vector<const char*> deviceExtensions;
