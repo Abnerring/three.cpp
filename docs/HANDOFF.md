@@ -1,3 +1,9 @@
+# 2026-12-01 Vulkan 存储纹理计算与绘制
+
+StorageTexture 按固定版实现构造、默认过滤器和 setSize，并由两个 WebGPU 聚合入口导出。Renderer.compute() 的 TSL 可从 DataTexture 采样并写入二维线性 RGBA8 StorageTexture。WebGPURenderer.render() 复用同一 Vulkan 图像，并在采样前按需生成 mipmap。
+
+Windows 像素读回和 Khronos 同步验证覆盖重复写入、只读计算、线性采样、mip 1 更新和改尺寸重建。存储绑定限 mip 0。后续补齐其他格式、存储 mip 绑定、现代绘制缓存、MRT、光照及 ReadbackBuffer 映射生命周期。
+
 # 2026-12-01 Vulkan 节点纹理采样
 
 现代绘制可通过 MeshBasicNodeMaterial.map、TSL texture() 和 textureLoad() 读取二维 RGBA8 DataTexture。WGSL 按过滤方式使用 texel 读取或独立图像与 sampler 绑定。Vulkan 按纹理身份和版本管理上传，处理 flipY、sRGB 解码、onUpdate 和 dispose。

@@ -32,16 +32,25 @@ ComputeProgram& computeProgram(std::span<const std::uint32_t> words) {
         invocations *= dimension;
     }
     for (const auto& binding : reflected.descriptors) {
-        if ((binding.type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && binding.type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) ||
-            binding.count != 1 ||
-            !binding.arrayDimensions.empty())
-            throw std::invalid_argument("Compute pipeline requires individual storage or uniform buffer descriptors");
+        const bool image = binding.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE || binding.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        const bool supported = image || binding.type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+            binding.type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || binding.type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        if (!supported || binding.count != 1 || !binding.arrayDimensions.empty())
+            throw std::invalid_argument("Compute pipeline requires individual buffer, image, or sampler descriptors");
+        if (image && (binding.imageDimension != SpvDim2D || binding.imageArray || binding.imageMultisampled ||
+                      binding.imageDepth == 1))
+            throw std::invalid_argument("Compute texture descriptors currently require non-depth 2D images");
+        if (binding.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && binding.imageFormat != SpvImageFormatRgba8)
+            throw std::invalid_argument("Compute storage image descriptors currently require rgba8unorm");
     }
 
     const auto stage = module.pipelineStages().front();
     auto program = std::make_unique<ComputeProgram>();
     program->words.assign(words.begin(), words.end());
     program->localSize = reflected.localSize;
+    for (const auto& binding : reflected.descriptors)
+        if (binding.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && !binding.imageReadOnly)
+            program->writableImages.emplace_back(binding.set, binding.binding);
     program->layout = std::make_unique<VulkanPipelineLayout>(device,
         VulkanPipelineLayout::Dispatch{api.vkCreateDescriptorSetLayout, api.vkDestroyDescriptorSetLayout,
                                        api.vkCreatePipelineLayout, api.vkDestroyPipelineLayout},
@@ -171,10 +180,13 @@ BufferRef uploadComputeStorage(const JSValue& attribute) {
 
 void dispatchCompute(std::span<const std::uint32_t> words, std::span<const VulkanCompute::StorageBinding> bindings,
                      std::span<const VulkanCompute::UniformBinding> uniforms,
+                     std::span<const VulkanCompute::TextureBinding> textures,
                      std::array<std::uint32_t, 3> groups, std::optional<std::uint64_t> count,
                      const JSValue& indirect = {}, bool updateIndirectAttribute = false) {
     if (!queueSupportsCompute) throw std::runtime_error("The Vulkan renderer queue does not support compute");
     if (computing || disposing) throw std::logic_error("Cannot reenter Vulkan compute submission");
+    if (recording && !textures.empty())
+        throw std::logic_error("Cannot dispatch Vulkan texture compute during frame recording");
     const struct ResetComputing {
         bool& flag;
         ~ResetComputing() { flag = false; }
@@ -195,9 +207,12 @@ void dispatchCompute(std::span<const std::uint32_t> words, std::span<const Vulka
         VkDescriptorType type;
         const VulkanCompute::StorageBinding* storage = nullptr;
         const VulkanCompute::UniformBinding* uniform = nullptr;
+        const VulkanCompute::TextureBinding* texture = nullptr;
+        bool writesImage = false;
     };
     std::vector<Binding> ordered;
-    std::uint32_t storageCount = 0, uniformCount = 0;
+    std::map<VkDescriptorType, std::uint32_t> descriptorCounts;
+    std::size_t textureCount = 0;
     for (std::size_t set = 0; set < descriptions.size(); ++set) {
         for (const auto& entry : descriptions[set]) {
             Binding binding{static_cast<std::uint32_t>(set), entry.binding, entry.descriptorType};
@@ -208,20 +223,35 @@ void dispatchCompute(std::span<const std::uint32_t> words, std::span<const Vulka
                 const auto match = std::ranges::find_if(bindings, matches);
                 if (match == bindings.end()) throw std::invalid_argument("Missing compute storage binding");
                 binding.storage = &*match;
-                ++storageCount;
-            } else {
+            } else if (entry.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
                 const auto match = std::ranges::find_if(uniforms, matches);
                 if (match == uniforms.end()) throw std::invalid_argument("Missing compute uniform binding");
                 if (match->bytes.empty() || match->bytes.size() > computeLimits.maxUniformBufferRange)
                     throw std::out_of_range("Compute uniform buffer size is outside device limits");
                 binding.uniform = &*match;
-                ++uniformCount;
+            } else {
+                const auto match = std::ranges::find_if(textures, matches);
+                if (match == textures.end()) throw std::invalid_argument("Missing compute texture or sampler binding");
+                binding.texture = &*match;
+                binding.writesImage = std::ranges::find(program.writableImages, std::pair{binding.set, binding.binding}) !=
+                    program.writableImages.end();
+                ++textureCount;
             }
+            ++descriptorCounts[entry.descriptorType];
             ordered.push_back(binding);
         }
     }
-    if (storageCount != bindings.size() || uniformCount != uniforms.size())
+    if (descriptorCounts[VK_DESCRIPTOR_TYPE_STORAGE_BUFFER] != bindings.size() ||
+        descriptorCounts[VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER] != uniforms.size() || textureCount != textures.size())
         throw std::invalid_argument("Unexpected or duplicate compute descriptor binding");
+    for (const auto& writer : ordered) {
+        if (!writer.writesImage) continue;
+        for (const auto& sampled : ordered) {
+            if (sampled.type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE && sampled.texture &&
+                sampled.texture->texture.strictEquals(writer.texture->texture))
+                throw std::invalid_argument("A compute dispatch cannot sample a texture bound for storage writes");
+        }
+    }
 
     struct DescriptorPool {
         Impl& impl;
@@ -233,8 +263,8 @@ void dispatchCompute(std::span<const std::uint32_t> words, std::span<const Vulka
     std::vector<VkDescriptorSet> sets(layouts.size());
     if (!layouts.empty()) {
         std::vector<VkDescriptorPoolSize> sizes;
-        if (storageCount) sizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, storageCount});
-        if (uniformCount) sizes.push_back({VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uniformCount});
+        for (const auto& [type, count] : descriptorCounts)
+            if (count) sizes.push_back({type, count});
         VkDescriptorPoolCreateInfo create{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         create.maxSets = static_cast<std::uint32_t>(layouts.size());
         create.poolSizeCount = static_cast<std::uint32_t>(sizes.size());
@@ -247,9 +277,12 @@ void dispatchCompute(std::span<const std::uint32_t> words, std::span<const Vulka
         check(api.vkAllocateDescriptorSets(device, &allocate, sets.data()), "vkAllocateDescriptorSets(compute)");
     }
     std::vector<VkDescriptorBufferInfo> buffers(ordered.size());
+    std::vector<VkDescriptorImageInfo> images(ordered.size());
     std::vector<VkWriteDescriptorSet> writes(ordered.size());
     std::vector<BufferRef> uniformBuffers;
-    uniformBuffers.reserve(uniformCount);
+    uniformBuffers.reserve(uniforms.size());
+    std::vector<TextureRef> dirtyMipmaps;
+    std::vector<NodeTextureSnapshot> textureResources;
     // The same attribute may be bound multiple times. Upload once per dispatch and retain it until completion.
     std::vector<std::pair<JSValue, BufferRef>> uploaded;
     const auto acquireStorage = [&](const JSValue& attribute) {
@@ -264,17 +297,27 @@ void dispatchCompute(std::span<const std::uint32_t> words, std::span<const Vulka
         throw JSTypeError("Expected an IndirectStorageBufferAttribute");
     for (std::size_t i = 0; i < ordered.size(); ++i) {
         const auto& entry = ordered[i];
-        const auto buffer = entry.storage ? acquireStorage(entry.storage->attribute) :
-            uniformBuffers.emplace_back(sharedBuffer(entry.uniform->bytes.size(), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                                                      entry.uniform->bytes.data()));
-        buffers[i] = {buffer->buffer, 0, buffer->size};
         auto& write = writes[i];
         write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         write.dstSet = sets[entry.set];
         write.dstBinding = entry.binding;
         write.descriptorCount = 1;
         write.descriptorType = entry.type;
-        write.pBufferInfo = &buffers[i];
+        if (entry.texture) {
+            const auto& texture = entry.texture->texture;
+            const auto resource = nodeTextureBinding(texture, entry.type, textureResources);
+            if (entry.writesImage && resource->config.levels > 1 && texture.get("mipmapsAutoUpdate").strictEquals(true))
+                dirtyMipmaps.push_back(resource);
+            const auto view = entry.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? resource->storageView : resource->image.view;
+            images[i] = {resource->sampler, view, resource->layout};
+            write.pImageInfo = &images[i];
+        } else {
+            const auto buffer = entry.storage ? acquireStorage(entry.storage->attribute) :
+                uniformBuffers.emplace_back(sharedBuffer(entry.uniform->bytes.size(), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                                                          entry.uniform->bytes.data()));
+            buffers[i] = {buffer->buffer, 0, buffer->size};
+            write.pBufferInfo = &buffers[i];
+        }
     }
     if (!indirect.isUndefined()) {
         if (updateIndirectAttribute) {
@@ -303,7 +346,9 @@ void dispatchCompute(std::span<const std::uint32_t> words, std::span<const Vulka
         shader.dstAccessMask |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
         stages |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
     }
-    api.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, stages,
+    const bool writesImages = !program.writableImages.empty();
+    if (writesImages) shader.srcAccessMask |= VK_ACCESS_SHADER_READ_BIT;
+    api.vkCmdPipelineBarrier(commands, writesImages ? nodeTextureShaderStages() : VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, stages,
                              0, 1, &shader, 0, nullptr, 0, nullptr);
     api.vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_COMPUTE, program.pipeline);
     if (!sets.empty()) api.vkCmdBindDescriptorSets(commands, VK_PIPELINE_BIND_POINT_COMPUTE, program.layout->handle(),
@@ -313,7 +358,12 @@ void dispatchCompute(std::span<const std::uint32_t> words, std::span<const Vulka
     VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     host.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     host.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
-    api.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+    VkPipelineStageFlags consumers = VK_PIPELINE_STAGE_HOST_BIT;
+    if (writesImages) {
+        consumers |= nodeTextureShaderStages();
+        host.dstAccessMask |= VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    }
+    api.vkCmdPipelineBarrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, consumers,
                              0, 1, &host, 0, nullptr, 0, nullptr);
     check(api.vkEndCommandBuffer(commands), "vkEndCommandBuffer(compute)");
     check(api.vkResetFences(device, 1, &textureFence), "vkResetFences(compute)");
@@ -322,6 +372,7 @@ void dispatchCompute(std::span<const std::uint32_t> words, std::span<const Vulka
     submit.pCommandBuffers = &commands;
     check(api.vkQueueSubmit(queue, 1, &submit, textureFence), "vkQueueSubmit(compute)");
     check(api.vkWaitForFences(device, 1, &textureFence, VK_TRUE, UINT64_MAX), "vkWaitForFences(compute)");
+    for (const auto& texture : dirtyMipmaps) texture->storageMipmapsDirty = true;
 }
 
 std::vector<std::byte> readComputeStorage(const JSValue& attribute, std::size_t offset, std::size_t count) {

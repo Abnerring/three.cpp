@@ -1,3 +1,8 @@
+# 2026-12-01 Vulkan 存储纹理计算与绘制
+
+- Windows 通过 WebGPURenderer.compute() 写入二维线性 RGBA8 StorageTexture，再由 WebGPURenderer.render() 采样并验证像素。覆盖重复写入、toReadOnly() 后读回存储缓冲、相同尺寸保留内容、改尺寸触发 dispose 后重建。
+- GPU 验证覆盖计算线性采样、自动生成 mip 1 及再次写入后更新 mip 1。六项定向 CTest、固定版 three.js 的 WGSL 对照、Khronos Vulkan 同步验证及 1,251 项审计通过。
+
 # 2026-12-01 Vulkan 节点纹理采样
 
 - Windows 像素测试覆盖二维 RGBA8 DataTexture 的 map UV、行方向、flipY、按版本上传、onUpdate、dispose 后重建、显式 textureLoad 坐标、纹理替换和 sRGB 线性解码。

@@ -62,6 +62,7 @@
 #include "renderers/vulkan/VulkanShaderModules.h"
 #include "renderers/vulkan/VulkanPipelineLayout.h"
 #include "renderers/vulkan/VulkanUniformBuffer.h"
+#include "renderers/vulkan/lib/spirv_reflect/include/spirv/unified1/spirv.h"
 #include "materials/MeshBasicMaterial.h"
 #include "math/Frustum.h"
 #include "math/Matrix4.h"
@@ -767,6 +768,7 @@ struct VulkanRenderer::Impl {
     struct ComputeProgram {
         std::vector<std::uint32_t> words;
         std::array<std::uint32_t, 3> localSize{};
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> writableImages;
         std::unique_ptr<VulkanPipelineLayout> layout;
         VkPipeline pipeline = VK_NULL_HANDLE;
     };
@@ -858,6 +860,9 @@ struct VulkanRenderer::Impl {
         std::shared_ptr<GpuTarget> target;
         Image image;
         VkSampler sampler = VK_NULL_HANDLE;
+        VkImageView storageView = VK_NULL_HANDLE;
+        VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        bool storageMipmapsDirty = false;
         TextureConfig config;
     };
     using TextureRef = std::shared_ptr<TextureResource>;
@@ -2003,9 +2008,11 @@ struct VulkanRenderer::Impl {
         return result;
     }
     TextureRef createTextureResource(const TextureConfig& config, const std::vector<TextureUpload>& uploads,
-                                    const TextureRef& previous = {}, bool tracked = true, bool createSampler = true) {
+                                    const TextureRef& previous = {}, bool tracked = true, bool createSampler = true,
+                                    bool storageImage = false) {
         auto result = TextureRef(new TextureResource{}, [this, tracked](TextureResource* texture) {
             if (texture->sampler) api.vkDestroySampler(device, texture->sampler, nullptr);
+            if (texture->storageView) api.vkDestroyImageView(device, texture->storageView, nullptr);
             destroyImage(texture->image); delete texture;
             if (tracked) --info.textureImages;
         });
@@ -2019,6 +2026,10 @@ struct VulkanRenderer::Impl {
         create.samples = VK_SAMPLE_COUNT_1_BIT;
         create.tiling = VK_IMAGE_TILING_OPTIMAL;
         create.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        if (storageImage) {
+            create.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+            result->layout = VK_IMAGE_LAYOUT_GENERAL;
+        }
         create.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         check(api.vkCreateImage(device, &create, nullptr, &image.image), "vkCreateImage(texture)");
         VkMemoryRequirements requirements{}; api.vkGetImageMemoryRequirements(device, image.image, &requirements);
@@ -2031,6 +2042,10 @@ struct VulkanRenderer::Impl {
         view.image = image.image; view.viewType = VK_IMAGE_VIEW_TYPE_2D; view.format = config.format;
         view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, config.levels, 0, 1};
         check(api.vkCreateImageView(device, &view, nullptr, &image.view), "vkCreateImageView(texture)");
+        if (storageImage) {
+            view.subresourceRange.levelCount = 1;
+            check(api.vkCreateImageView(device, &view, nullptr, &result->storageView), "vkCreateImageView(storage texture)");
+        }
         if (createSampler)
             result->sampler = createTextureSampler(config, config.mipFilter ? float(config.levels - 1) : 0);
         std::vector<std::byte> pixels;
@@ -2048,6 +2063,7 @@ struct VulkanRenderer::Impl {
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
         check(api.vkBeginCommandBuffer(textureCommandBuffer, &begin), "vkBeginCommandBuffer(texture)");
+        const auto shaderStages = nodeTextureShaderStages();
         const auto barrier = [&](std::uint32_t first, std::uint32_t levels, VkImageLayout oldLayout,
                                  VkImageLayout newLayout, VkAccessFlags source, VkAccessFlags destination,
                                  VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage,
@@ -2066,7 +2082,7 @@ struct VulkanRenderer::Impl {
         if (previous) {
             barrier(0, config.levels, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                     VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
-                    (VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT), VK_PIPELINE_STAGE_TRANSFER_BIT, previous->image.image);
+                    shaderStages, VK_PIPELINE_STAGE_TRANSFER_BIT, previous->image.image);
             std::vector<VkImageCopy> regions;
             for (std::uint32_t level = 0; level < config.levels; ++level) {
                 VkImageCopy copy{}; copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
@@ -2077,7 +2093,7 @@ struct VulkanRenderer::Impl {
                                image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, std::uint32_t(regions.size()), regions.data());
             barrier(0, config.levels, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT, (VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT), previous->image.image);
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, shaderStages, previous->image.image);
         } else {
             const VkClearColorValue zero{};
             const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, config.levels, 0, 1};
@@ -2102,13 +2118,13 @@ struct VulkanRenderer::Impl {
                                image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &blit, VK_FILTER_LINEAR);
             barrier(level - 1, 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
-                    VK_PIPELINE_STAGE_TRANSFER_BIT, (VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT));
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, shaderStages);
             previousWidth = nextWidth; previousHeight = nextHeight;
         }
         barrier(config.generateMipmaps ? config.levels - 1 : 0, config.generateMipmaps ? 1 : config.levels,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, (VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT));
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, result->layout,
+                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | (storageImage ? VK_ACCESS_SHADER_WRITE_BIT : 0),
+                VK_PIPELINE_STAGE_TRANSFER_BIT, shaderStages);
         check(api.vkEndCommandBuffer(textureCommandBuffer), "vkEndCommandBuffer(texture)");
         check(api.vkResetFences(device, 1, &textureFence), "vkResetFences(texture)");
         VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -3573,20 +3589,21 @@ void VulkanNodeRender::draw(VulkanRenderer& renderer, const Draw& command) {
 
 void VulkanCompute::dispatch(VulkanRenderer& renderer, std::span<const std::uint32_t> spirv,
                              std::span<const StorageBinding> bindings, std::array<std::uint32_t, 3> groups,
-                             std::span<const UniformBinding> uniforms) {
-    renderer.impl->dispatchCompute(spirv, bindings, uniforms, groups, std::nullopt);
+                             std::span<const UniformBinding> uniforms, std::span<const TextureBinding> textures) {
+    renderer.impl->dispatchCompute(spirv, bindings, uniforms, textures, groups, std::nullopt);
 }
 
 void VulkanCompute::dispatchCount(VulkanRenderer& renderer, std::span<const std::uint32_t> spirv,
                                   std::span<const StorageBinding> bindings, std::uint64_t count,
-                                  std::span<const UniformBinding> uniforms) {
-    renderer.impl->dispatchCompute(spirv, bindings, uniforms, {}, count);
+                                  std::span<const UniformBinding> uniforms, std::span<const TextureBinding> textures) {
+    renderer.impl->dispatchCompute(spirv, bindings, uniforms, textures, {}, count);
 }
 
 void VulkanCompute::dispatchIndirect(VulkanRenderer& renderer, std::span<const std::uint32_t> spirv,
                                      std::span<const StorageBinding> bindings, const JSValue& attribute,
-                                     std::span<const UniformBinding> uniforms, bool updateIndirectAttribute) {
-    renderer.impl->dispatchCompute(spirv, bindings, uniforms, {}, std::nullopt, attribute, updateIndirectAttribute);
+                                     std::span<const UniformBinding> uniforms, bool updateIndirectAttribute,
+                                     std::span<const TextureBinding> textures) {
+    renderer.impl->dispatchCompute(spirv, bindings, uniforms, textures, {}, std::nullopt, attribute, updateIndirectAttribute);
 }
 
 std::vector<std::byte> VulkanCompute::readStorage(VulkanRenderer& renderer, const JSValue& attribute,

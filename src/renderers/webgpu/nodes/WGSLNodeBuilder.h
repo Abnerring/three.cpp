@@ -32,11 +32,19 @@ struct WGSLComputeUniformBinding {
     std::vector<std::byte> bytes() const;
 };
 
+struct WGSLTextureBinding {
+    std::uint32_t group;
+    std::uint32_t imageBinding;
+    std::optional<std::uint32_t> samplerBinding;
+    JSValue node;
+};
+
 struct WGSLComputeProgram {
     std::string source;
     std::array<std::uint32_t, 3> workgroupSize;
     std::vector<WGSLComputeStorageBinding> storageBindings;
     std::vector<WGSLComputeUniformBinding> uniformBindings;
+    std::vector<WGSLTextureBinding> textureBindings;
     JSValue updateNodes;
     JSValue updateBeforeNodes;
     JSValue updateAfterNodes;
@@ -49,13 +57,6 @@ struct WGSLVertexAttribute {
     std::string name;
     std::string type;
     JSValue attribute;
-};
-
-struct WGSLTextureBinding {
-    std::uint32_t group;
-    std::uint32_t imageBinding;
-    std::optional<std::uint32_t> samplerBinding;
-    JSValue node;
 };
 
 struct WGSLGraphicsProgram {

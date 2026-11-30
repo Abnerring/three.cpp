@@ -4,10 +4,15 @@
 #include "geometries/PlaneGeometry.h"
 #include "materials/nodes/MeshBasicNodeMaterial.h"
 #include "nodes/accessors/Position.h"
+#include "nodes/accessors/StorageBufferNode.h"
+#include "nodes/accessors/StorageTextureNode.h"
 #include "nodes/accessors/TextureNode.h"
+#include "nodes/core/IndexNode.h"
 #include "nodes/core/UniformNode.h"
 #include "nodes/tsl/TSLBase.h"
 #include "objects/Mesh.h"
+#include "renderers/common/StorageBufferAttribute.h"
+#include "renderers/common/StorageTexture.h"
 #include "renderers/webgpu/WebGPURenderer.h"
 #include "scenes/Scene.h"
 #include "textures/DataTexture.h"
@@ -41,13 +46,12 @@ JSValue call(const JSValue& receiver, const char* name, const Args& args = {}) {
     return receiver.get(name).call(receiver, args);
 }
 
-void initialize(WebGPURenderer& renderer) {
-    const auto promise = renderer.init();
+JSValue await(const JSValue& promise) {
     auto result = JSValue::object();
     awaitNativePromise(promise, JSValue::function(
         +[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
             auto state = captures[0];
-            state.set("renderer", args.at(0));
+            state.set("value", args.at(0));
             return {};
         }, {result}), JSValue::function(
         +[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
@@ -58,10 +62,11 @@ void initialize(WebGPURenderer& renderer) {
     drainMicrotasks();
     const auto error = result.get("error");
     if (!error.isUndefined()) {
-        throw std::runtime_error("Renderer initialization failed: " +
+        throw std::runtime_error("Promise rejected: " +
             (error.isObject() ? error.get("message") : error).toString());
     }
-    require(result.get("renderer").strictEquals(renderer.object()), "init() did not resolve to the renderer");
+    require(result.has("value"), "Expected the promise to settle after draining microtasks");
+    return result.get("value");
 }
 
 JSValue quad(const JSValue& geometry, const JSValue& fragment, double x, double z, int renderOrder) {
@@ -218,6 +223,153 @@ void runTextureLoad(WebGPURenderer& renderer, const JSValue& camera) {
     expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, magenta, "textureLoad after replacing its texture");
 }
 
+void runComputeTexture(WebGPURenderer& renderer, const JSValue& camera) {
+    const auto inputBytes = nativeGlobalBinding("Uint8Array").construct({16});
+    setTexel(inputBytes, 0, red);
+    setTexel(inputBytes, 1, green);
+    setTexel(inputBytes, 2, blue);
+    setTexel(inputBytes, 3, yellow);
+    auto input = nativeDataTextureConstructor().construct({inputBytes, 2, 2});
+    input.set("needsUpdate", true);
+
+    auto output = nativeStorageTextureConstructor().construct({2, 2});
+    output.set("minFilter", NearestFilter);
+    output.set("magFilter", NearestFilter);
+    const auto write = nativeTSLBase().get("Fn").call({}, {JSValue::function(
+        +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+            const auto index = nativeIndexNodeBinding("instanceIndex");
+            const auto xy = nativeTSLBase().get("uvec2").call({}, {call(index, "mod", {2}), call(index, "div", {2})});
+            const auto rgba = nativeTextureNodeBinding("textureLoad").call({}, {captures[0], xy});
+            const auto store = nativeStorageTextureNodeBinding("textureStore").call({}, {captures[1], xy, rgba});
+            call(store, "toWriteOnly");
+            return {};
+        }, {input, output})});
+    auto workgroupSize = JSValue::array();
+    call(workgroupSize, "push", {4});
+    auto compute = call(write.call(), "compute", {4, workgroupSize});
+
+    auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+    material.set("fragmentNode", nativeTextureNodeBinding("texture").call({}, {output}));
+    const auto scene = textureScene(material);
+    auto& backend = renderer.vulkanBackend();
+    const auto version = output.get("version");
+
+    renderer.compute(compute);
+    const auto pipelines = backend.getInfo().computePipelines;
+    renderer.render(scene, camera);
+    auto pixels = backend.readPixels();
+    expectPixel(pixels, 12, 12, blue, "StorageTexture top left after compute");
+    expectPixel(pixels, 36, 12, yellow, "StorageTexture top right after compute");
+    expectPixel(pixels, 12, 36, red, "StorageTexture bottom left after compute");
+    expectPixel(pixels, 36, 36, green, "StorageTexture bottom right after compute");
+
+    setTexel(inputBytes, 1, black);
+    setTexel(inputBytes, 2, magenta);
+    input.set("needsUpdate", true);
+    renderer.compute(compute);
+    renderer.render(scene, camera);
+    pixels = backend.readPixels();
+    expectPixel(pixels, 12, 12, magenta, "StorageTexture top left after second compute");
+    expectPixel(pixels, 36, 12, yellow, "StorageTexture top right after second compute");
+    expectPixel(pixels, 12, 36, red, "StorageTexture bottom left after second compute");
+    expectPixel(pixels, 36, 36, black, "StorageTexture bottom right after second compute");
+    require(backend.getInfo().computePipelines == pipelines, "Refreshing the input rebuilt the compute pipeline");
+    require(output.get("version").strictEquals(version), "GPU writes changed the StorageTexture version");
+
+    auto events = JSValue::object();
+    events.set("disposals", 0);
+    call(output, "addEventListener", {"dispose", JSValue::function(
+        +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+            auto counters = captures[0];
+            counters.set("disposals", counters.get("disposals").toNumber() + 1);
+            return {};
+        }, {events})});
+    call(output, "setSize", {2, 2});
+    require(events.get("disposals").strictEquals(0), "Unchanged StorageTexture size dispatched dispose");
+
+    const auto attribute = nativeStorageBufferAttributeConstructor().construct(
+        {1, 4, nativeGlobalBinding("Float32Array")});
+    const auto result = nativeStorageBufferNodeBinding("storage").call({}, {attribute, "vec4", 1});
+    const auto read = nativeTSLBase().get("Fn").call({}, {JSValue::function(
+        +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+            const auto texture = nativeStorageTextureNodeBinding("storageTexture").call({}, {captures[0]});
+            const auto readOnly = call(texture, "toReadOnly");
+            const auto texel = nativeTSLBase().get("ivec2").call({}, {0, 1});
+            call(call(captures[1], "element", {0}), "assign", {call(readOnly, "load", {texel})});
+            return {};
+        }, {output, result})});
+    renderer.compute(call(read.call(), "compute", {1}));
+    const auto values = nativeGlobalBinding("Float32Array").construct({await(renderer.getArrayBufferAsync(attribute))});
+    require(values.get("0").strictEquals(1) && values.get("1").strictEquals(0) &&
+                values.get("2").strictEquals(1) && values.get("3").strictEquals(1),
+            "Read-only storage image did not read back the last magenta write");
+
+    call(output, "setSize", {1, 1});
+    require(events.get("disposals").strictEquals(1), "Changing StorageTexture size did not dispatch dispose");
+    setTexel(inputBytes, 0, green);
+    input.set("needsUpdate", true);
+    compute.set("count", 1);
+    renderer.compute(compute);
+    renderer.render(scene, camera);
+    pixels = backend.readPixels();
+    expectPixel(pixels, 12, 12, green, "Resized StorageTexture top left");
+    expectPixel(pixels, 36, 36, green, "Resized StorageTexture bottom right");
+}
+
+void runComputeTextureMipmaps(WebGPURenderer& renderer, const JSValue& camera) {
+    const auto bytes = nativeGlobalBinding("Uint8Array").construct({8});
+    setTexel(bytes, 0, black);
+    setTexel(bytes, 1, red);
+    auto input = nativeDataTextureConstructor().construct({bytes, 2, 1});
+    input.set("minFilter", LinearFilter);
+    input.set("magFilter", LinearFilter);
+    input.set("needsUpdate", true);
+
+    auto output = nativeStorageTextureConstructor().construct({2, 2});
+    output.set("minFilter", LinearMipmapLinearFilter);
+    output.set("generateMipmaps", true);
+    const auto tsl = nativeTSLBase();
+    const auto textureLevel = nativeTextureNodeBinding("textureLevel");
+    const auto write = tsl.get("Fn").call({}, {JSValue::function(
+        +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+            const auto tsl = nativeTSLBase();
+            const auto index = nativeIndexNodeBinding("instanceIndex");
+            const auto x = call(index, "mod", {2});
+            const auto y = call(index, "div", {2});
+            const auto texel = tsl.get("uvec2").call({}, {x, y});
+            const auto column = tsl.get("float").call({}, {x});
+            // The two output columns sample at 0.375 and 0.625, between input texel centers.
+            const auto u = call(call(column, "mul", {.25}), "add", {.375});
+            const auto uv = tsl.get("vec2").call({}, {u, .5});
+            const auto rgba = captures[2].call({}, {captures[0], uv, 0});
+            const auto store = nativeStorageTextureNodeBinding("textureStore").call({}, {captures[1], texel, rgba});
+            call(store, "toWriteOnly");
+            return {};
+        }, {input, output, textureLevel})});
+    const auto compute = call(write.call(), "compute", {4});
+
+    auto mip = nativeUniformFactory().call({}, {0, "float"});
+    const auto uv = tsl.get("vec2").call({}, {.25, .25});
+    auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+    material.set("fragmentNode", textureLevel.call({}, {output, uv, mip}));
+    const auto scene = textureScene(material);
+    auto& backend = renderer.vulkanBackend();
+
+    renderer.compute(compute);
+    renderer.render(scene, camera);
+    expectPixel(backend.readPixels(), 24, 24, {64, 0, 0}, "Linear compute sample at mip 0", 1);
+
+    mip.set("value", 1);
+    renderer.render(scene, camera);
+    expectPixel(backend.readPixels(), 24, 24, {128, 0, 0}, "Generated mip 1 after compute", 1);
+
+    setTexel(bytes, 1, blue);
+    input.set("needsUpdate", true);
+    renderer.compute(compute);
+    renderer.render(scene, camera);
+    expectPixel(backend.readPixels(), 24, 24, {0, 0, 128}, "Regenerated mip 1 after the next compute", 1);
+}
+
 void runSrgbTextureNode(WebGPURenderer& renderer, const JSValue& camera) {
     const auto bytes = nativeGlobalBinding("Uint8Array").construct({4});
     setTexel(bytes, 0, {128, 64, 192});
@@ -237,7 +389,7 @@ void runSrgbTextureNode(WebGPURenderer& renderer, const JSValue& camera) {
 
 void run(bool validation) {
     WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
-    initialize(renderer);
+    require(await(renderer.init()).strictEquals(renderer.object()), "init() did not resolve to the renderer");
     auto& backend = renderer.vulkanBackend();
     require(!validation || backend.getInfo().validationEnabled, "Khronos validation layer was not enabled");
 
@@ -268,6 +420,8 @@ void run(bool validation) {
     runPositionNode(renderer, camera);
     runTextureMap(renderer, camera);
     runTextureLoad(renderer, camera);
+    runComputeTexture(renderer, camera);
+    runComputeTextureMipmaps(renderer, camera);
     runSrgbTextureNode(renderer, camera);
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }

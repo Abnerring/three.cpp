@@ -563,7 +563,7 @@ void managedProgramDescriptors(const ManagedProgramDrawSnapshot& snapshot, Manag
                 for (const auto& texture : found->second) {
                     const auto sampler = binding.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ? VK_NULL_HANDLE : texture->sampler;
                     const auto image = binding.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ? VK_NULL_HANDLE : texture->image.view;
-                    images.push_back({sampler, image, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL});
+                    images.push_back({sampler, image, texture->layout});
                     draw.textures.push_back(texture);
                 }
                 write.pImageInfo = images.data(); api.vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);

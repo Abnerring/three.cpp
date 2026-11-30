@@ -228,6 +228,7 @@ VulkanShaderInterface VulkanShaderInterface::read(std::span<const std::uint32_t>
         descriptor.imageDimension=source->image.dim;descriptor.imageFormat=source->image.image_format;
         descriptor.imageArray=source->image.arrayed!=0;descriptor.imageMultisampled=source->image.ms!=0;
         descriptor.imageDepth=source->image.depth;descriptor.imageSampled=source->image.sampled;
+        descriptor.imageReadOnly=(source->decoration_flags&SPV_REFLECT_DECORATION_NON_WRITABLE)!=0;
         descriptor.block=block(source->block,index);
         result.descriptors.push_back(std::move(descriptor));
     }

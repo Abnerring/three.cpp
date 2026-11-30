@@ -971,7 +971,7 @@
       "path": "src/renderers/common",
       "upstreamFiles": 58,
       "moduleCount": 58,
-      "modulesWithCppFiles": 23,
+      "modulesWithCppFiles": 24,
       "verifiedComplete": 0
     },
     {
@@ -15446,8 +15446,8 @@
       "scope": "src",
       "kind": "core",
       "upstreamSha256": "e2a4920a1c13f40f5d20a852c542bf7e7b625153c5e3edcdc76ecfa9a8552ed6",
-      "header": null,
-      "implementation": null,
+      "header": "src/renderers/common/StorageTexture.h",
+      "implementation": "src/renderers/common/StorageTexture.cpp",
       "expectedHeader": "src/renderers/common/StorageTexture.h",
       "expectedImplementation": "src/renderers/common/StorageTexture.cpp",
       "status": "vulkan-port-pending",

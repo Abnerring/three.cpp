@@ -33,7 +33,7 @@ struct VulkanShaderInterface {
         std::uint32_t set = 0, binding = 0, type = 0, count = 0;
         std::vector<std::uint32_t> arrayDimensions;
         std::uint32_t imageDimension = 0, imageFormat = 0, imageDepth = 0, imageSampled = 0;
-        bool imageArray = false, imageMultisampled = false;
+        bool imageArray = false, imageMultisampled = false, imageReadOnly = false;
         Block block;
     };
     struct Variable {

@@ -8,6 +8,7 @@
 
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 
 namespace {
@@ -20,9 +21,14 @@ struct CompiledProgram {
         std::size_t byteSize;
         std::vector<std::pair<std::string, std::size_t>> fields;
     };
+    struct TextureLayout {
+        Location image;
+        std::optional<std::uint32_t> samplerBinding;
+    };
     std::vector<std::uint32_t> words;
     std::vector<Location> storage;
     std::vector<UniformLayout> uniforms;
+    std::vector<TextureLayout> textures;
 };
 
 constexpr auto programType = "Renderer.ComputeProgram";
@@ -45,6 +51,7 @@ JSValue buildRendererComputeProgram(const JSValue& computeNode, const JSValue& r
     program->words = std::move(compilation.spirv);
     auto storage = JSValue::array();
     auto uniforms = JSValue::array();
+    auto textures = JSValue::array();
     for (const auto& resource : build.storageBindings) {
         storage.set(JSValue(program->storage.size()), resource.attribute);
         program->storage.push_back({resource.group, resource.binding});
@@ -59,10 +66,15 @@ JSValue buildRendererComputeProgram(const JSValue& computeNode, const JSValue& r
         uniforms.set(JSValue(program->uniforms.size()), fields);
         program->uniforms.push_back(std::move(layout));
     }
+    for (const auto& resource : build.textureBindings) {
+        textures.set(JSValue(program->textures.size()), resource.node);
+        program->textures.push_back({{resource.group, resource.imageBinding}, resource.samplerBinding});
+    }
     auto result = JSValue::object();
     result.set("native", JSValue::hostObject(program, program.get(), programType));
     result.set("storage", storage);
     result.set("uniforms", uniforms);
+    result.set("textures", textures);
     result.set("updateNodes", build.updateNodes);
     result.set("updateBeforeNodes", build.updateBeforeNodes);
     result.set("updateAfterNodes", build.updateAfterNodes);
@@ -92,8 +104,19 @@ void dispatchRendererComputeProgram(VulkanRenderer& backend, const JSValue& prog
             binding.fields.push_back({fields.get(JSValue(binding.fields.size())), type, offset});
         uniforms.push_back({binding.group, binding.binding, uniformBytes.emplace_back(binding.bytes())});
     }
+    std::vector<VulkanCompute::TextureBinding> textures;
+    textures.reserve(compiled->textures.size() * 2);
+    const auto textureNodes = program.get("textures");
+    for (std::size_t i = 0; i < compiled->textures.size(); ++i) {
+        const auto& resource = compiled->textures[i];
+        const auto texture = textureNodes.get(JSValue(i)).get("value");
+        textures.push_back({resource.image.set, resource.image.binding, texture});
+        if (resource.samplerBinding)
+            textures.push_back({resource.image.set, *resource.samplerBinding, texture});
+    }
     if (size.type() == JSValue::Type::Number) {
-        VulkanCompute::dispatchCount(backend, compiled->words, storage, dispatchCount(size, 9007199254740991.0), uniforms);
+        VulkanCompute::dispatchCount(backend, compiled->words, storage, dispatchCount(size, 9007199254740991.0),
+                                     uniforms, textures);
     } else if (size.type() == JSValue::Type::Array) {
         std::array<std::uint32_t, 3> groups;
         for (std::size_t i = 0; i < groups.size(); ++i) {
@@ -102,9 +125,9 @@ void dispatchRendererComputeProgram(VulkanRenderer& backend, const JSValue& prog
             else if (value.isUndefined()) groups[i] = 0;
             else groups[i] = static_cast<std::uint32_t>(dispatchCount(value, std::numeric_limits<std::uint32_t>::max()));
         }
-        VulkanCompute::dispatch(backend, compiled->words, storage, groups, uniforms);
+        VulkanCompute::dispatch(backend, compiled->words, storage, groups, uniforms, textures);
     } else if (size.isObject() && size.get("isIndirectStorageBufferAttribute").strictEquals(true)) {
-        VulkanCompute::dispatchIndirect(backend, compiled->words, storage, size, uniforms, true);
+        VulkanCompute::dispatchIndirect(backend, compiled->words, storage, size, uniforms, true, textures);
     } else {
         throw JSTypeError("Expected a compute count, workgroup counts, or IndirectStorageBufferAttribute");
     }

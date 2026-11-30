@@ -110,6 +110,7 @@ std::shared_ptr<NodeDataTexture> nodeDataTexture(const JSValue& texture) {
     const auto token = JSValue::hostObject(lifecycle, lifecycle.get(), "VulkanRenderer.Lifecycle");
     const auto entry = std::make_shared<NodeDataTexture>();
     entry->owner = JSWeakValue(texture);
+    auto listenerIdentity = JSValue::object(nullptr);
     const auto listener = JSValue::function(+[](const JSValue& texture, const auto&, const auto& captures) -> JSValue {
         const auto lifetime = std::static_pointer_cast<Lifecycle>(captures[0].hostPayload("VulkanRenderer.Lifecycle"));
         if (!lifetime || !lifetime->owner) return {};
@@ -117,14 +118,21 @@ std::shared_ptr<NodeDataTexture> nodeDataTexture(const JSValue& texture) {
         const auto found = renderer.findNodeDataTexture(texture);
         if (found == renderer.nodeDataTextures.end()) return {};
         const auto entry = *found;
+        const auto listener = entry->disposeListener.lock();
+        if (!listener || !listener->strictEquals(captures[1].get("listener"))) return {};
         renderer.nodeDataTextures.erase(found);
-        if (const auto listener = entry->disposeListener.lock())
-            texture.get("removeEventListener").call(texture, {"dispose", *listener});
+        texture.get("removeEventListener").call(texture, {"dispose", *listener});
         return {};
-    }, {token});
+    }, {token, listenerIdentity});
+    listenerIdentity.set("listener", listener);
     entry->disposeListener = JSWeakValue(listener);
-    texture.get("addEventListener").call(texture, {"dispose", listener});
     nodeDataTextures.push_back(entry);
+    try {
+        texture.get("addEventListener").call(texture, {"dispose", listener});
+    } catch (...) {
+        std::erase(nodeDataTextures, entry);
+        throw;
+    }
     return entry;
 }
 
@@ -278,6 +286,143 @@ TextureRef nodeDataTextureImage(const JSValue& texture, NodeDataTexture& entry) 
     return entry.image;
 }
 
+VkPipelineStageFlags nodeTextureShaderStages() const {
+    return VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+        (queueSupportsCompute ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0);
+}
+
+void generateNodeStorageMipmaps(TextureResource& texture) {
+    const auto commands = textureCommandBuffer;
+    check(api.vkResetCommandBuffer(commands, 0), "vkResetCommandBuffer(storage texture mipmaps)");
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    check(api.vkBeginCommandBuffer(commands, &begin), "vkBeginCommandBuffer(storage texture mipmaps)");
+    const auto layout = texture.layout;
+    const auto shaderStages = nodeTextureShaderStages();
+    const auto shaderAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+    const auto transition = [&](std::uint32_t level, VkImageLayout oldLayout, VkImageLayout newLayout,
+                                VkAccessFlags srcAccess, VkAccessFlags dstAccess,
+                                VkPipelineStageFlags srcStage, VkPipelineStageFlags dstStage) {
+        VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        barrier.srcAccessMask = srcAccess;
+        barrier.dstAccessMask = dstAccess;
+        barrier.oldLayout = oldLayout;
+        barrier.newLayout = newLayout;
+        barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.image = texture.image.image;
+        barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, level, 1, 0, 1};
+        api.vkCmdPipelineBarrier(commands, srcStage, dstStage, 0, 0, nullptr, 0, nullptr, 1, &barrier);
+    };
+    auto width = texture.config.width;
+    auto height = texture.config.height;
+    constexpr auto source = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    constexpr auto destination = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    transition(0, layout, source, shaderAccess, VK_ACCESS_TRANSFER_READ_BIT, shaderStages, transfer);
+    for (std::uint32_t level = 1; level < texture.config.levels; ++level) {
+        transition(level, layout, destination, shaderAccess, VK_ACCESS_TRANSFER_WRITE_BIT, shaderStages, transfer);
+        const auto nextWidth = std::max(1u, width / 2);
+        const auto nextHeight = std::max(1u, height / 2);
+        VkImageBlit blit{};
+        blit.srcSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level - 1, 0, 1};
+        blit.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, 1};
+        blit.srcOffsets[1] = {int(width), int(height), 1};
+        blit.dstOffsets[1] = {int(nextWidth), int(nextHeight), 1};
+        api.vkCmdBlitImage(commands, texture.image.image, source, texture.image.image, destination, 1, &blit, VK_FILTER_LINEAR);
+        transition(level - 1, source, layout, VK_ACCESS_TRANSFER_READ_BIT | (level > 1 ? VK_ACCESS_TRANSFER_WRITE_BIT : 0),
+            shaderAccess, transfer, shaderStages);
+        if (level + 1 < texture.config.levels) {
+            transition(level, destination, source, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                transfer, transfer);
+        } else {
+            transition(level, destination, layout, VK_ACCESS_TRANSFER_WRITE_BIT, shaderAccess, transfer, shaderStages);
+        }
+        width = nextWidth;
+        height = nextHeight;
+    }
+    check(api.vkEndCommandBuffer(commands), "vkEndCommandBuffer(storage texture mipmaps)");
+    check(api.vkResetFences(device, 1, &textureFence), "vkResetFences(storage texture mipmaps)");
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &commands;
+    check(api.vkQueueSubmit(queue, 1, &submit, textureFence), "vkQueueSubmit(storage texture mipmaps)");
+    check(api.vkWaitForFences(device, 1, &textureFence, VK_TRUE, UINT64_MAX), "vkWaitForFences(storage texture mipmaps)");
+    texture.storageMipmapsDirty = false;
+}
+
+TextureRef nodeStorageTextureImage(const JSValue& texture, NodeDataTexture& entry, bool sampled) {
+    const auto version = texture.get("version").toNumber();
+    if (entry.image && entry.version != version)
+        throw std::invalid_argument("Dispose an allocated Vulkan StorageTexture before changing its version");
+    if (!entry.image) {
+        auto config = nodeDataTextureFormat(texture);
+        const auto internal = texture.get("internalFormat");
+        if (config.format != VK_FORMAT_R8G8B8A8_UNORM ||
+            (!internal.isNull() && !internal.isUndefined() && !internal.strictEquals("rgba8unorm")))
+            throw std::invalid_argument("Vulkan node StorageTexture currently requires rgba8unorm");
+        const auto image = texture.get("image");
+        config.width = nodeDataDimension(image.get("width"));
+        config.height = nodeDataDimension(image.get("height"));
+        const auto mipmaps = texture.get("mipmaps").get("length");
+        const auto mipCount = nodeInputInteger(mipmaps, "StorageTexture mip count");
+        const auto limit = std::uint32_t(std::floor(std::log2(std::max(config.width, config.height)))) + 1;
+        if (mipCount > limit) throw std::out_of_range("Vulkan node StorageTexture has too many mip levels");
+        config.levels = mipCount ? mipCount : texture.get("generateMipmaps").strictEquals(true) ? limit : 1;
+        validateManagedTexture(config, {}, config.levels > 1, false);
+        VkFormatProperties properties{};
+        api.vkGetPhysicalDeviceFormatProperties(physicalDevice, config.format, &properties);
+        if (!(properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
+            throw std::invalid_argument("The Vulkan device does not support rgba8unorm storage images");
+        entry.image = createTextureResource(config, {}, {}, true, false, true);
+        entry.version = version;
+    }
+    if (sampled && entry.image->storageMipmapsDirty && texture.get("mipmapsAutoUpdate").strictEquals(true) &&
+        (texture.get("generateMipmaps").strictEquals(true) || texture.get("mipmaps").get("length").toBoolean()))
+        generateNodeStorageMipmaps(*entry.image);
+    return entry.image;
+}
+
+bool isNodeStorageTexture(const JSValue& texture) {
+    return texture.isObject() && texture.get("isStorageTexture").strictEquals(true) &&
+        !texture.get("is3DTexture").toBoolean() && !texture.get("isArrayTexture").toBoolean();
+}
+
+struct NodeTextureSnapshot {
+    JSValue texture;
+    std::shared_ptr<NodeDataTexture> entry;
+    TextureRef image, sampler;
+    bool storage = false, sampled = false;
+};
+
+TextureRef nodeTextureBinding(const JSValue& texture, VkDescriptorType kind, std::vector<NodeTextureSnapshot>& snapshots) {
+    auto found = std::ranges::find_if(snapshots, [&](const auto& item) { return item.texture.strictEquals(texture); });
+    if (found == snapshots.end()) {
+        const bool storage = isNodeStorageTexture(texture);
+        if (!storage && (!texture.isObject() || !texture.get("isDataTexture").strictEquals(true)))
+            throw std::invalid_argument("Vulkan node texture binding requires a managed 2D DataTexture or StorageTexture");
+        snapshots.push_back({texture, nodeDataTexture(texture), {}, {}, storage});
+        found = std::prev(snapshots.end());
+    }
+    auto& state = *found;
+    if (kind == VK_DESCRIPTOR_TYPE_SAMPLER) {
+        if (!state.sampler) state.sampler = nodeDataTextureSampler(texture, *state.entry);
+        return state.sampler;
+    }
+    if (kind == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
+        if (!state.sampled) {
+            state.image = state.storage ? nodeStorageTextureImage(texture, *state.entry, true)
+                                        : nodeDataTextureImage(texture, *state.entry);
+            state.sampled = true;
+        }
+        return state.image;
+    }
+    if (kind == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && state.storage) {
+        if (!state.image) state.image = nodeStorageTextureImage(texture, *state.entry, false);
+        return state.image;
+    }
+    throw std::invalid_argument("Vulkan node texture does not match its reflected descriptor kind");
+}
+
 void drawNodeGraphics(const VulkanNodeRender::Draw& command) {
     if (!command.count || !command.instanceCount) return;
     if (rendering || recording || computing || disposing)
@@ -375,7 +520,7 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command) {
             throw std::invalid_argument("Duplicate node graphics storage binding");
     }
 
-    std::vector<std::pair<JSValue, TextureRef>> nodeImages;
+    std::vector<NodeTextureSnapshot> textureResources;
     const auto addTexture = [&](const VulkanNodeRender::TextureBinding& texture, TextureRef resource) {
         if (resource->target.get() == active.get())
             throw std::invalid_argument("A node cannot sample its active color attachment");
@@ -386,23 +531,14 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command) {
     const auto& sets = draw->gpu->layout->description().sets;
     for (const auto& texture : command.textures) {
         if (texture.texture.isHostObject("three.Texture")) continue;
-        if (!texture.texture.isObject() || !texture.texture.get("isDataTexture").strictEquals(true))
-            throw std::invalid_argument("Node Vulkan texture binding requires a 2D DataTexture");
         // Tint can remove a sampler when the graph only reads explicit texels.
         if (texture.set >= sets.size()) continue;
         const auto& bindings = sets[texture.set];
         const auto binding = std::ranges::find_if(bindings, [&](const auto& entry) { return entry.binding == texture.binding; });
         if (binding == bindings.end()) continue;
-        if (binding->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER) {
-            addTexture(texture, nodeDataTextureSampler(texture.texture, *nodeDataTexture(texture.texture)));
-        } else if (binding->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
-            const auto cached = std::ranges::find_if(nodeImages, [&](const auto& entry) {
-                return entry.first.strictEquals(texture.texture);
-            });
-            auto resource = cached != nodeImages.end() ? cached->second :
-                nodeImages.emplace_back(texture.texture, nodeDataTextureImage(texture.texture, *nodeDataTexture(texture.texture))).second;
-            addTexture(texture, std::move(resource));
-        } else throw std::invalid_argument("Node Vulkan DataTexture requires separate image and sampler bindings");
+        if (binding->descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER && binding->descriptorType != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
+            throw std::invalid_argument("Node Vulkan textures require separate image and sampler bindings");
+        addTexture(texture, nodeTextureBinding(texture.texture, binding->descriptorType, textureResources));
     }
     try {
         beginFrame(false, false, activeClearColor, activeClearAlpha, false, nullptr, !snapshot.storage.empty());
