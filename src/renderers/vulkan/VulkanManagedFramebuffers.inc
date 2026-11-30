@@ -427,7 +427,8 @@ static bool previousVolumeAttachmentSharesMip(std::span<const ManagedColorAttach
     });
 }
 
-void beginManagedFramebufferFrame(bool clearColor,bool clearDepth,const Color& color,HIGH_PRECISION alpha,bool srgb,bool storageAccess=false){
+void beginManagedFramebufferFrame(bool clearColor,bool clearDepth,const Color& color,HIGH_PRECISION alpha,bool srgb,
+                                  bool storageAccess=false,VkRenderPass renderPass=VK_NULL_HANDLE){
     activeDescriptorPool=0;
     for(auto pool:descriptorPools)check(api.vkResetDescriptorPool(device,pool,0),"vkResetDescriptorPool");
     check(api.vkResetCommandBuffer(commandBuffer,0),"vkResetCommandBuffer(native framebuffer)");
@@ -464,7 +465,7 @@ void beginManagedFramebufferFrame(bool clearColor,bool clearDepth,const Color& c
             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
             VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT);
     }
-    VkRenderPassBeginInfo pass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};pass.renderPass=activeRenderPass();pass.framebuffer=active->framebuffer;pass.renderArea.extent={width,height};
+    VkRenderPassBeginInfo pass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};pass.renderPass=renderPass?renderPass:activeRenderPass();pass.framebuffer=active->framebuffer;pass.renderArea.extent={width,height};
     api.vkCmdBeginRenderPass(commandBuffer,&pass,VK_SUBPASS_CONTENTS_INLINE);recording=true;++recordingEpoch;
     if(!initialColors.empty()){
         const VkClearRect rectangle{pass.renderArea,0,1};

@@ -41,18 +41,27 @@ JSValue readNodeRenderTargetPixelsAsync(const JSValue& target, std::uint32_t x, 
         });
         if (entry == nodeRenderTargets.end())
             throw std::invalid_argument("RenderTarget has no allocated Vulkan color attachments");
-        if (faceIndex)
-            throw JSRangeError("Vulkan 2D render target readback requires face index zero");
         if (textureIndex >= entry->images.size())
             throw JSRangeError("RenderTarget readback attachment index is out of range");
         const auto stored = entry->textures[textureIndex].lock();
         if (!stored || !stored->strictEquals(attachment))
             throw std::invalid_argument("RenderTarget attachment has changed since its last render");
+        const auto [binding, layers] = entry->colorShapes[textureIndex];
+        if (faceIndex >= layers)
+            throw JSRangeError("RenderTarget readback face or layer is out of range");
 
         VulkanTextureCommands::ReadPixels read;
         read.readBuffer = 0x8ce0 + textureIndex; // COLOR_ATTACHMENT0
         // readRenderTargetPixelsAsync always copies from mip level zero.
         read.read = managedTextureCommands->framebufferStorage(entry->framebuffer);
+        if (faceIndex) {
+            const auto image = managedTextureCommands->storage(entry->images[textureIndex]);
+            auto view = std::make_shared<ManagedFramebufferStorage>(lifecycle);
+            constexpr std::uint32_t texCube = 0x8513, firstCubeFace = 0x8515;
+            view->texture(read.readBuffer, image, binding == texCube ? firstCubeFace + faceIndex : binding,
+                          0, int(faceIndex));
+            read.read = std::move(view);
+        }
         if (!read.read) throw std::invalid_argument("RenderTarget framebuffer is unavailable");
         const auto color = managedReadColor(read.read, read.readBuffer);
         if (!color.image) throw std::invalid_argument("RenderTarget color attachment is unavailable");

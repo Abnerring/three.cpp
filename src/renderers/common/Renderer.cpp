@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -172,6 +173,8 @@ struct Renderer::State {
     JSWeakMap readbackTargets;
     JSValue initPromise;
     std::vector<JSValue> renderLists;
+    // Three.js RenderContexts shares the background clear value for compatible passes.
+    std::map<std::string, std::array<double, 4>> renderContextClearColors;
     std::size_t renderDepth = 0;
     JSValue fallbackScene;
 
@@ -425,30 +428,38 @@ struct Renderer::State {
         const auto background = sceneRef.get("background");
         const bool backgroundColor = background.isObject() && background.get("isColor").strictEquals(true);
         target.bind(*backend);
-        if (renderer.get("autoClear").strictEquals(true) || backgroundColor) {
-            const auto previous = backend->getClearColor();
-            const auto previousAlpha = backend->getClearAlpha();
-            if (backgroundColor) backend->setClearColor(Color(background.get("r").toNumber(), background.get("g").toNumber(),
-                                                             background.get("b").toNumber()), 1);
-            try {
-                VulkanNodeRender::clear(*backend, renderer.get("autoClearColor").toBoolean(),
-                    renderer.get("autoClearDepth").toBoolean(), renderer.get("autoClearStencil").toBoolean(),
-                    target.mrt);
-            } catch (...) {
-                if (backgroundColor) backend->setClearColor(previous, previousAlpha);
-                throw;
-            }
-            if (backgroundColor) backend->setClearColor(previous, previousAlpha);
+        const bool autoClear = renderer.get("autoClear").strictEquals(true) || backgroundColor;
+        const auto& currentClearColor = backend->getClearColor();
+        std::array<double, 4> clearColor{currentClearColor.r, currentClearColor.g, currentClearColor.b,
+                                         backend->getClearAlpha()};
+        if (backgroundColor) {
+            clearColor = {background.get("r").toNumber(), background.get("g").toNumber(),
+                          background.get("b").toNumber(), 1};
         }
-        const auto lights = list.get("lightsNode");
+        if (target.target.isObject() && target.target.get("samples").toNumber() >= 4) {
+            const auto texture = target.target.get("texture");
+            const auto key = target.target.get("textures").get("length").toString() + ":" +
+                texture.get("format").toString() + ":" + texture.get("type").toString() + ":" +
+                target.target.get("samples").toString() + ":" + target.target.get("depthBuffer").toString() + ":" +
+                target.target.get("stencilBuffer").toString() + "-" +
+                (target.mrt.isObject() ? target.mrt.get("id").toString() : "default") + "-" + std::to_string(depth);
+            auto& saved = renderContextClearColors.try_emplace(key, std::array<double, 4>{0, 0, 0, 1}).first->second;
+            if (autoClear) saved = clearColor;
+            clearColor = saved;
+        }
         VulkanNodeRender::PassState pass;
+        VulkanNodeRender::begin(*backend, pass, autoClear && renderer.get("autoClearColor").toBoolean(),
+            autoClear && renderer.get("autoClearDepth").toBoolean(),
+            autoClear && renderer.get("autoClearStencil").toBoolean(), target.mrt, clearColor);
+        const auto lights = list.get("lightsNode");
         for (const auto* bucket : {"opaque", "transparent"}) {
             if (!renderer.get(bucket).strictEquals(true)) continue;
             forEach(list.get(bucket), [&](const JSValue& item) {
                 drawObject(renderer, sceneRef, camera, item, lights, target, pass);
             });
         }
-        VulkanNodeRender::finish(*backend, target.target);
+        target.bind(*backend);
+        VulkanNodeRender::finish(*backend, target.target, pass);
         frame.renderId = restore.renderId;
         call(sceneRef, "onAfterRender", {renderer, scene, camera, target.target});
         call(inspector, "finishRender", {timestamp});

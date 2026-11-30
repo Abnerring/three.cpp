@@ -111,6 +111,9 @@ TextureRef createManagedTextureResource(const TextureConfig& config,const Manage
         if(texture->sampler)api.vkDestroySampler(device,texture->sampler,nullptr);
         destroyImage(texture->image);delete texture;--info.textureImages;
     });++info.textureImages;result->config=config;result->samples=samples;
+    result->config.viewType=shape.view();
+    result->config.arrayLayers=shape.layers();
+    result->config.imageDepth=shape.mipDepth(0);
     auto& image=result->image;
     VkImageCreateInfo create{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     create.flags=shape.target==0x8513?VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT:0;

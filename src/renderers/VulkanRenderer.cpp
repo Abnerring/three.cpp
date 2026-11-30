@@ -2943,8 +2943,8 @@ struct VulkanRenderer::Impl {
         return renderPassFor(std::span<const VkFormat>(&colorFormat, 1), attachmentDepth, samples);
     }
     VkRenderPass renderPassFor(std::span<const VkFormat> colorFormats, VkFormat attachmentDepth,
-                               VkSampleCountFlagBits samples) {
-        std::vector<std::uint32_t> passKey{std::uint32_t(attachmentDepth), std::uint32_t(samples)};
+                               VkSampleCountFlagBits samples, VkImageAspectFlags discard = 0) {
+        std::vector<std::uint32_t> passKey{std::uint32_t(attachmentDepth), std::uint32_t(samples), discard};
         for (const auto format : colorFormats) passKey.push_back(std::uint32_t(format));
         if (const auto found = targetRenderPasses.find(passKey); found != targetRenderPasses.end()) return found->second;
 
@@ -2959,7 +2959,8 @@ struct VulkanRenderer::Impl {
             attachment.format = format;
             attachment.samples = samples;
             attachment.loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
-            attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            attachment.storeOp = (discard & VK_IMAGE_ASPECT_COLOR_BIT) == 0 ?
+                VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
             attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
             attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
             attachment.initialLayout = attachment.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -2974,9 +2975,11 @@ struct VulkanRenderer::Impl {
             attachment.format = attachmentDepth;
             attachment.samples = samples;
             attachment.loadOp = depthAspects & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-            attachment.storeOp = depthAspects & VK_IMAGE_ASPECT_DEPTH_BIT ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            attachment.storeOp = (depthAspects & ~discard) & VK_IMAGE_ASPECT_DEPTH_BIT ?
+                VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
             attachment.stencilLoadOp = depthAspects & VK_IMAGE_ASPECT_STENCIL_BIT ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-            attachment.stencilStoreOp = depthAspects & VK_IMAGE_ASPECT_STENCIL_BIT ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            attachment.stencilStoreOp = (depthAspects & ~discard) & VK_IMAGE_ASPECT_STENCIL_BIT ?
+                VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
             attachment.initialLayout = attachment.finalLayout = depthReference.layout;
             attachments.push_back(attachment);
         }
@@ -3677,16 +3680,13 @@ void VulkanNodeRender::setRenderTarget(VulkanRenderer& renderer, const JSValue& 
     renderer.impl->setNodeRenderTarget(target, face, mip);
 }
 
-void VulkanNodeRender::finish(VulkanRenderer& renderer, const JSValue& target) {
-    renderer.impl->finishNodeRenderTarget(target);
+void VulkanNodeRender::finish(VulkanRenderer& renderer, const JSValue& target, const PassState& pass) {
+    renderer.impl->finishNodeRenderTarget(target, pass);
 }
 
-void VulkanNodeRender::clear(VulkanRenderer& renderer, bool color, bool depth, bool stencil, const JSValue& mrt) {
-    if (renderer.impl->nodeRenderFramebuffer.isNull() && !stencil) {
-        renderer.clear(color, depth);
-        return;
-    }
-    renderer.impl->clearNodeRenderTarget(color, depth, stencil, mrt);
+void VulkanNodeRender::begin(VulkanRenderer& renderer, PassState& pass, bool color, bool depth, bool stencil,
+                            const JSValue& mrt, const std::array<double, 4>& clearColor) {
+    renderer.impl->beginNodeRenderPass(pass, color, depth, stencil, mrt, clearColor);
 }
 
 JSValue VulkanNodeRender::readRenderTargetPixelsAsync(VulkanRenderer& renderer, const JSValue& target,

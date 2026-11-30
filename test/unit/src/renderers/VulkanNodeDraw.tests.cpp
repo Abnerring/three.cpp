@@ -4,6 +4,7 @@
 #include "core/RenderTarget.h"
 #include "geometries/PlaneGeometry.h"
 #include "materials/nodes/MeshBasicNodeMaterial.h"
+#include "nodes/accessors/CubeTextureNode.h"
 #include "nodes/accessors/Position.h"
 #include "nodes/accessors/StorageBufferNode.h"
 #include "nodes/accessors/StorageTexture3DNode.h"
@@ -18,6 +19,7 @@
 #include "nodes/tsl/TSLBase.h"
 #include "objects/Mesh.h"
 #include "renderers/common/BlendMode.h"
+#include "renderers/common/CubeRenderTarget.h"
 #include "renderers/common/Storage3DTexture.h"
 #include "renderers/common/StorageArrayTexture.h"
 #include "renderers/common/StorageBufferAttribute.h"
@@ -1114,6 +1116,146 @@ void runMultisampledRenderTargetDepthTexture(WebGPURenderer& renderer) {
     expectPixel(pixels, 36, 24, {255, 64, 0}, "MSAA sample 0 from cleared depth and a fixed written texel", 1);
 }
 
+void runMultisampledRenderTargetStore(WebGPURenderer& renderer) {
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
+    call(camera.get("position"), "set", {.1, 0, 4});
+    const auto vec4 = nativeTSLBase().get("vec4");
+    const auto geometry = nativePlaneGeometryConstructor().construct({2, 2});
+    const auto nearScene = nativeSceneConstructor().construct();
+    const auto farScene = nativeSceneConstructor().construct();
+    const auto emptyScene = nativeSceneConstructor().construct();
+    call(nearScene, "add", {quad(geometry, vec4.call({}, {1, 0, 0, 1}), .1, 2, 0)});
+    call(farScene, "add", {quad(geometry, vec4.call({}, {0, 0, 1, 1}), .1, 0, 0)});
+
+    auto options = JSValue::object();
+    options.set("samples", 4);
+    options.set("stencilBuffer", true);
+    auto target = nativeRenderTargetConstructor().construct({16, 12, options});
+    const auto expectColor = [&](RGB expected, const char* message) {
+        const auto bytes = await(renderer.readRenderTargetPixelsAsync(target, 8, 6, 1, 1));
+        require(bytes.get("length").strictEquals(4), "Unexpected MSAA store test readback length");
+        for (std::size_t channel = 0; channel < expected.size(); ++channel)
+            require(bytes.get(JSValue(channel)).strictEquals(expected[channel]), message);
+        require(bytes.get("3").strictEquals(255), "The MSAA resolve lost the alpha channel");
+    };
+
+    auto& backend = renderer.vulkanBackend();
+    const auto clearColor = backend.getClearColor();
+    const auto clearAlpha = backend.getClearAlpha();
+    backend.setClearColor(Color(0.0, 1.0, 0.0), 1);
+    renderer.setRenderTarget(target);
+    renderer.render(nearScene, camera);
+    renderer.object().set("autoClear", false);
+    renderer.render(farScene, camera);
+    expectColor(red, "Stored depth should occlude the next render");
+
+    target.set("storeMultisampledDepthBuffer", false);
+    renderer.render(farScene, camera);
+    expectColor(blue, "Discarded depth should clear before the next render");
+
+    target.set("storeMultisampledDepthBuffer", true);
+    renderer.render(nearScene, camera);
+    renderer.render(emptyScene, camera);
+    expectColor(red, "Stored color should survive the next render");
+
+    target.set("storeMultisampledColorBuffer", false);
+    target.set("storeMultisampledStencilBuffer", false);
+    backend.setClearColor(clearColor, clearAlpha);
+    renderer.render(emptyScene, camera);
+    expectColor(green, "Discarded color should use the previous render context clear color");
+    renderer.render(nearScene, camera);
+    expectColor(red, "Discarded color should resolve drawn pixels before discarding the attachment");
+
+    target.set("samples", 0);
+    target.set("storeMultisampledDepthBuffer", false);
+    renderer.object().set("autoClear", true);
+    renderer.setRenderTarget(target);
+    renderer.render(nearScene, camera);
+    renderer.object().set("autoClear", false);
+    renderer.render(farScene, camera);
+    expectColor(red, "Multisampled store flags should not affect a single-sample target");
+    renderer.object().set("autoClear", true);
+    renderer.setRenderTarget(nullptr);
+}
+
+void runLayeredRenderTargets(WebGPURenderer& renderer, const JSValue& camera) {
+    const auto tsl = nativeTSLBase();
+    const auto geometry = nativePlaneGeometryConstructor().construct({2, 2});
+    const auto makeScene = [&](RGB color, double z = 0) {
+        const auto scene = nativeSceneConstructor().construct();
+        const auto fragment = tsl.get("vec4").call({}, {color[0] / 255.0, color[1] / 255.0, color[2] / 255.0, 1});
+        call(scene, "add", {quad(geometry, fragment, .1, z, 0)});
+        return scene;
+    };
+    const auto redScene = makeScene(red);
+    const auto blueScene = makeScene(blue);
+    const auto greenScene = makeScene(green);
+    const auto draw = [&](const JSValue& target, std::uint32_t layer, std::uint32_t mip, const JSValue& scene) {
+        renderer.setRenderTarget(target, layer, mip);
+        renderer.render(scene, camera);
+    };
+    const auto expectLayer = [&](const JSValue& target, std::uint32_t layer, RGB color, const char* message) {
+        const auto pixel = await(renderer.readRenderTargetPixelsAsync(target, 4, 4, 1, 1, 0, layer));
+        require(pixel.get("length").strictEquals(4), "Unexpected array or cube readback length");
+        for (std::size_t channel = 0; channel < color.size(); ++channel)
+            require(pixel.get(JSValue(channel)).strictEquals(color[channel]), message);
+    };
+    const auto expectSample = [&](JSValue sample, RGB color, const char* message) {
+        renderer.setRenderTarget(nullptr);
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        material.set("fragmentNode", sample);
+        renderer.render(textureScene(material), camera);
+        expectPixel(renderer.vulkanBackend().readPixels(), 24, color, message);
+    };
+
+    auto options = JSValue::object();
+    options.set("depth", 3);
+    options.set("generateMipmaps", true);
+    options.set("mipmapsAutoUpdate", false);
+    options.set("minFilter", NearestMipmapNearestFilter);
+    options.set("magFilter", NearestFilter);
+    const auto array = nativeRenderTargetConstructor().construct({16, 12, options});
+    draw(array, 0, 0, redScene);
+    draw(array, 2, 0, blueScene);
+    draw(array, 2, 1, greenScene);
+    expectLayer(array, 0, red, "Array layer 0 was changed by another layer");
+    expectLayer(array, 2, blue, "Array readback should still read mip 0");
+    const auto uv = tsl.get("vec2").call({}, {.5, .5});
+    const auto level = nativeTextureNodeBinding("textureLevel");
+    const auto arrayMip = call(level.call({}, {array.get("texture"), uv, 1}), "depth", {2});
+    expectSample(arrayMip, green, "Sampling array layer 2 at mip 1");
+
+    const auto nearScene = makeScene(red, .5);
+    for (const bool perLayerDepth : {false, true}) {
+        auto depthOptions = JSValue::object();
+        depthOptions.set("depth", 3);
+        depthOptions.set("useArrayDepthTexture", perLayerDepth);
+        const auto layeredDepth = nativeRenderTargetConstructor().construct({16, 12, depthOptions});
+        draw(layeredDepth, 2, 0, blueScene);
+        draw(layeredDepth, 0, 0, nearScene);
+        renderer.object().set("autoClear", false);
+        draw(layeredDepth, 2, 0, greenScene);
+        renderer.object().set("autoClear", true);
+        expectLayer(layeredDepth, 2, perLayerDepth ? green : blue, "Array depth did not respect useArrayDepthTexture");
+    }
+
+    auto cubeOptions = JSValue::object();
+    cubeOptions.set("minFilter", NearestFilter);
+    cubeOptions.set("magFilter", NearestFilter);
+    const auto cube = nativeCubeRenderTargetConstructor().construct({16, cubeOptions});
+    draw(cube, 0, 0, redScene);
+    draw(cube, 5, 0, blueScene);
+    expectLayer(cube, 0, red, "Cube face +X was changed by another face");
+    expectLayer(cube, 5, blue, "Reading cube face -Z");
+    const auto sampleCube = nativeCubeTextureNodeBinding("cubeTexture");
+    const auto vec3 = tsl.get("vec3");
+    // CubeTextureNode flips the X component for the WebGPU coordinate system.
+    expectSample(sampleCube.call({}, {cube.get("texture"), vec3.call({}, {-1, 0, 0})}), red,
+                 "WebGPU cube direction -X samples the rendered +X face");
+    expectSample(sampleCube.call({}, {cube.get("texture"), vec3.call({}, {0, 0, -1})}), blue,
+                 "Sampling the rendered -Z cube face");
+}
+
 void runTextureGather(WebGPURenderer& renderer) {
     const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
     call(camera.get("position"), "set", {.1, 0, 4});
@@ -1249,6 +1391,8 @@ void run(bool validation) {
     runRenderTargetMipLevel(renderer, camera);
     runRenderTargetDepthTexture(renderer);
     runMultisampledRenderTargetDepthTexture(renderer);
+    runLayeredRenderTargets(renderer, camera);
+    runMultisampledRenderTargetStore(renderer);
     runTextureGather(renderer);
     runSrgbTextureNode(renderer, camera);
     runGraphicsStorageTextures(renderer, camera);

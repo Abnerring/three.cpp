@@ -46,7 +46,7 @@ bool isStorage(std::string_view type) {
 }
 
 bool isTexture(std::string_view type) {
-    return type == "texture" || type == "texture3D" || type == "storageTexture";
+    return type == "texture" || type == "texture3D" || type == "cubeTexture" || type == "storageTexture";
 }
 
 bool isDepthTexture(const JSValue& texture) {
@@ -80,9 +80,10 @@ bool usesTextureLoad(const JSValue& builder, const JSValue& texture) {
         texture.get("magFilter").strictEquals(NearestFilter);
 }
 
-enum class TextureDimension { TwoD, TwoDArray, ThreeD };
+enum class TextureDimension { TwoD, TwoDArray, ThreeD, Cube };
 
 TextureDimension textureDimension(const JSValue& texture) {
+    if (texture.get("isCubeTexture").toBoolean()) return TextureDimension::Cube;
     if (texture.get("is3DTexture").toBoolean() || texture.get("isData3DTexture").toBoolean())
         return TextureDimension::ThreeD;
     if (texture.get("isArrayTexture").toBoolean() || texture.get("isDataArrayTexture").toBoolean())
@@ -95,13 +96,13 @@ const char* textureDimensionName(TextureDimension dimension) {
         case TextureDimension::TwoD: return "2d";
         case TextureDimension::TwoDArray: return "2d_array";
         case TextureDimension::ThreeD: return "3d";
+        case TextureDimension::Cube: return "cube";
     }
     throw std::logic_error("WGSLNodeBuilder: unknown texture dimension");
 }
 
 std::string_view requireTexture(const JSValue& texture, bool storageBinding = false) {
     if (!texture.isObject() || !texture.get("isTexture").strictEquals(true) ||
-        texture.get("isCubeTexture").toBoolean() ||
         texture.get("isCompressedTexture").toBoolean())
         throw std::invalid_argument("WGSLNodeBuilder: unsupported texture type");
     if (texture.get("isStorageTexture").strictEquals(true))
@@ -113,9 +114,12 @@ std::string_view requireTexture(const JSValue& texture, bool storageBinding = fa
             throw std::invalid_argument("WGSLNodeBuilder: expected a 2D DepthTexture");
         return {};
     }
-    if (textureDimension(texture) != TextureDimension::TwoD ||
+    const auto dimension = textureDimension(texture);
+    const bool layeredTarget = (dimension == TextureDimension::TwoDArray || dimension == TextureDimension::Cube) &&
+        texture.get("isRenderTargetTexture").strictEquals(true);
+    if ((dimension != TextureDimension::TwoD && !layeredTarget) ||
         !texture.get("type").strictEquals(UnsignedByteType) || !texture.get("format").strictEquals(RGBAFormat))
-        throw std::invalid_argument("WGSLNodeBuilder: expected a 2D RGBA8 texture");
+        throw std::invalid_argument("WGSLNodeBuilder: expected RGBA8 for a sampled color texture");
     return {};
 }
 
@@ -319,7 +323,7 @@ std::string getBindings(const JSValue& builder, std::initializer_list<const char
             std::optional<std::uint32_t> sampler;
             bool comparison = false;
             const auto gather = builder.get("_textureGatherSamplers").get(name);
-            if (!storageImage && (gather.toBoolean() || !usesTextureLoad(builder, texture))) {
+            if (!storageImage && (dimension == "cube" || gather.toBoolean() || !usesTextureLoad(builder, texture))) {
                 comparison = gather.strictEquals("comparison") ||
                     (gather.isUndefined() && supportsTextureComparison(builder, texture) && call(node, "isSampleCompare").toBoolean());
                 sampler = group.nextBinding++;
@@ -511,6 +515,8 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
         }
 
         if (method == "generateTextureLoad") {
+            if (dimension == TextureDimension::Cube)
+                throw std::invalid_argument("WGSLNodeBuilder: cube textures require a sample direction");
             const auto level = arg(args, 3, nullptr), depth = arg(args, 4), offset = arg(args, 5);
             const auto layer = textureLayer(dimension, depth);
             return textureLoad(property, offset.toBoolean() ? coord + " + " + offset.toString() : coord,
@@ -538,6 +544,14 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
         const bool load = usesTextureLoad(builder, a);
         if ((method == "generateTextureBias" || method == "generateTextureGrad") && (!fragment || load || isDepthTexture(a)))
             throw std::invalid_argument("WGSLNodeBuilder: texture bias and gradient require filterable color textures in the fragment stage");
+        if (dimension == TextureDimension::Cube && load) {
+            // WGSL cube textures require a sampler even when both filters are nearest.
+            const auto direction = offset.toBoolean() ? coord + " + vec3<f32>(" + offset.toString() + ")" : coord;
+            return "textureSampleLevel( " + property + ", " + property + "_sampler, " +
+                direction + ", f32( " + level + " ) )";
+        }
+        if (dimension == TextureDimension::Cube && offset.toBoolean())
+            throw std::invalid_argument("WGSLNodeBuilder: a cube sample does not support a texel offset");
         if (load) return nearestTextureSample(a, property, coord, level, layer, offset);
         if (method == "generateTextureGrad" && dimension == TextureDimension::ThreeD)
             throw std::invalid_argument("WGSLNodeBuilder: 3D textures require three-component gradients");

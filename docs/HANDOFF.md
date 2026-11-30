@@ -1,3 +1,9 @@
+# 2026-12-01 现代 Vulkan 数组与立方体目标及 MSAA 附件丢弃
+
+- 单采样数组和立方体颜色目标按层或面及 mip 选择帧缓冲。读取和采样使用同一 Vulkan 图像，异步读取固定取 mip 0。默认在同一 mip 的各层间共享隐式深度，设置 useArrayDepthTexture 时按层保留各自的深度。
+- 二维 MSAA 目标按三个 storeMultisampled 标志清除附件。绘制结束后先解析颜色，再丢弃选中的附件。关闭 autoClear 时，强制颜色清除沿用当前渲染上下文的清除值。
+- Windows Vulkan 绘制和计算同步验证、三项定向 CTest 和 1,251 项移植审计通过。显式深度的非零 mip、分层深度纹理、分层 MSAA 与多视图待移植。
+
 # 2026-12-01 现代 Vulkan 纹理 gather
 
 - Vulkan 图形与计算路径接通 TSL 的普通 gather 和深度比较 gather。最近邻纹理的 gather 保留采样器。多采样深度按上游的四分量顺序钳制坐标，并读取样本 0。
