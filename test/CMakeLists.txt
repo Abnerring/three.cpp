@@ -3855,6 +3855,11 @@ if(TARGET threecpp_vulkan AND THREECPP_NATIVE_ESSL)
     target_link_libraries(VulkanManagedEnvironmentTests PRIVATE threecpp::vulkan)
     add_test(NAME threecpp.vulkan-managed-environment COMMAND VulkanManagedEnvironmentTests)
     set_tests_properties(threecpp.vulkan-managed-environment PROPERTIES LABELS "Vulkan;GPU" TIMEOUT 300)
+
+    add_executable(VulkanManagedPMREMTests unit/src/renderers/VulkanManagedPMREMTests.cpp)
+    target_link_libraries(VulkanManagedPMREMTests PRIVATE threecpp::vulkan)
+    add_test(NAME threecpp.vulkan-managed-pmrem COMMAND VulkanManagedPMREMTests)
+    set_tests_properties(threecpp.vulkan-managed-pmrem PROPERTIES LABELS "Vulkan;GPU" TIMEOUT 300)
 endif()
 
 add_executable(CubeDepthRenderTargetParityProbe unit/utils/parity/CubeDepthRenderTargetParityProbe.cpp)
@@ -3864,4 +3869,12 @@ if(THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)
         COMMAND "${THREECPP_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/unit/utils/parity/compare-cube-depth-render-target.mjs"
             "${THREEJS_SOURCE_DIR}" "$<TARGET_FILE:CubeDepthRenderTargetParityProbe>"
             "${CMAKE_CURRENT_BINARY_DIR}/cube-depth-render-target-source-parity")
+endif()
+
+add_executable(ClassicPMREMParityProbe unit/utils/parity/ClassicPMREMParityProbe.cpp)
+target_link_libraries(ClassicPMREMParityProbe PRIVATE threecpp::threecpp)
+if(THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)
+    add_test(NAME threecpp.threejs-classic-pmrem-parity
+        COMMAND "${THREECPP_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/unit/utils/parity/compare-classic-pmrem.mjs"
+            "${THREEJS_SOURCE_DIR}" "$<TARGET_FILE:ClassicPMREMParityProbe>")
 endif()

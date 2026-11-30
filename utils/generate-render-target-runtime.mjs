@@ -7,7 +7,7 @@ import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 
 const [upstreamArg, ...selected] = process.argv.slice(2);
-if (!upstreamArg) throw new Error('Usage: generate-render-target-runtime.mjs pinned-threejs [RenderTarget|WebGLRenderTarget|CubeDepthTexture|WebGLCubeRenderTarget]');
+if (!upstreamArg) throw new Error('Usage: generate-render-target-runtime.mjs pinned-threejs [RenderTarget|WebGLRenderTarget|CubeDepthTexture|WebGLCubeRenderTarget|PMREMGenerator]');
 const upstream = path.resolve(upstreamArg), repo = path.resolve(import.meta.dirname, '..');
 const lock = JSON.parse(fs.readFileSync(path.join(repo, 'upstream.json')));
 if (execFileSync('git', ['-C', upstream, 'rev-parse', 'HEAD'], {encoding:'utf8'}).trim() !== lock.commit)
@@ -15,7 +15,7 @@ if (execFileSync('git', ['-C', upstream, 'rev-parse', 'HEAD'], {encoding:'utf8'}
 const {parse} = createRequire(path.join(upstream, 'package.json'))('acorn');
 const q = JSON.stringify;
 const names=selected.length?selected:['RenderTarget','WebGLRenderTarget'];
-const modules={RenderTarget:'core/RenderTarget',WebGLRenderTarget:'renderers/WebGLRenderTarget',CubeDepthTexture:'textures/CubeDepthTexture',WebGLCubeRenderTarget:'renderers/WebGLCubeRenderTarget'};
+const modules={RenderTarget:'core/RenderTarget',WebGLRenderTarget:'renderers/WebGLRenderTarget',CubeDepthTexture:'textures/CubeDepthTexture',WebGLCubeRenderTarget:'renderers/WebGLCubeRenderTarget',PMREMGenerator:'extras/PMREMGenerator'};
 const knownImports = {
     EventDispatcher:['core/EventDispatcher.h','EventDispatcher::runtimeConstructor()'],
     RenderTarget:['core/RenderTarget.h','nativeRenderTargetConstructor()'],
@@ -29,7 +29,12 @@ const knownImports = {
     BoxGeometry:['geometries/BoxGeometry.h','nativeBoxGeometryConstructor()'],
     ShaderMaterial:['materials/ShaderMaterial.h','nativeShaderMaterialConstructor()'],
     CubeCamera:['cameras/CubeCamera.h','nativeCubeCameraConstructor()'],
-    cloneUniforms:['renderers/shaders/UniformsUtils.h','nativeCloneUniforms()']
+    cloneUniforms:['renderers/shaders/UniformsUtils.h','nativeCloneUniforms()'],
+    WebGLCubeRenderTarget:['renderers/WebGLCubeRenderTarget.h','nativeWebGLCubeRenderTargetConstructor()'],
+    Color:['math/Color.h','nativeColorConstructor()'],
+    Vector3:['math/Vector3.h','nativeVector3Constructor()'],
+    floorPowerOfTwo:['math/MathUtils.h','nativeMathUtilsBinding("floorPowerOfTwo")'],
+    ShaderChunk:['renderers/shaders/ShaderChunk.h','nativeShaderChunk()']
 };
 
 for (const name of names) {
@@ -110,7 +115,13 @@ for (const name of names) {
         case 'CallExpression':return call(n);
         case 'NewExpression':return call(n,true);
         case 'BinaryExpression': {
-            const a=temp(),b=temp();return iife(`const auto ${a}=${expr(n.left)};const auto ${b}=${expr(n.right)};`,`binary(${q(n.operator)},${a},${b})`);
+            const a=temp(),b=temp();
+            const operands=`const auto ${a}=${expr(n.left)};const auto ${b}=${expr(n.right)};`;
+            if (n.operator==='>>') {
+                const left=temp(),right=temp();
+                return iife(operands+`const auto ${left}=JSOperators::int32(${a});const auto ${right}=JSOperators::int32(${b});`,`JSValue(${left} >> (${right} & 31))`);
+            }
+            return iife(operands,`binary(${q(n.operator)},${a},${b})`);
         }
         case 'LogicalExpression': {
             const a=temp();return iife(`const auto ${a}=${expr(n.left)};if(${n.operator==='&&'?'!'+a+'.toBoolean()':n.operator==='||'?a+'.toBoolean()':`!${a}.isNull()&&!${a}.isUndefined()`})return ${a};`,expr(n.right));
@@ -215,6 +226,7 @@ for (const name of names) {
         includes.add(info[0]);importLines.push(`bindImport(env,${q(s.local.name)},${info[1]});`);
     }
     const classText=slice(cls),className=cls.id.name;
+    const nativeName=name==='PMREMGenerator'?'ClassicPMREMGenerator':className;
     const ctor=cls.body.body.find(n=>n.kind==='constructor');const ctorRecord=makeFunction(ctor.value,'constructor');
     const methodLines=[];
     for(const m of cls.body.body.filter(n=>n.kind!=='constructor')) {
@@ -224,19 +236,25 @@ for (const name of names) {
     }
     const top=ast.body.filter(n=>n.type==='VariableDeclaration'||n.type==='FunctionDeclaration');
     let declarations=prelude(top),initializers=top.map(n=>stmt(n)).join('');
-    const namespace=className+'ManagedGenerated';
+    const namespace=nativeName+'ManagedGenerated';
+    function sourceDefinition(key, value) {
+        if (name !== 'PMREMGenerator' || value.length < 7000) return `inline constexpr char ${key}[]=${q(value)};`;
+        const parts=[];
+        for (let offset=0;offset<value.length;offset+=4000) parts.push(q(value.slice(offset,offset+4000)));
+        return `inline const std::string ${key}=std::string(${parts.shift()})+${parts.join('+')};`;
+    }
     const output=`// BEGIN GENERATED RENDER TARGET RUNTIME\n#ifdef _MSC_VER\n#pragma warning(push)\n#pragma warning(disable:4456)\n#endif\n`+[...includes].map(i=>'#include "'+i+'"').join('\n')+`\nnamespace ${namespace}{using namespace GeometryRuntime;\n`+
-        sources.map(([k,v])=>`inline constexpr char ${k}[]=${q(v)};`).join('\n')+'\n'+
+        sources.map(([k,v])=>sourceDefinition(k,v)).join('\n')+'\n'+
         functions.map(f=>`JSValue ${f.id}(const JSValue&,const Args&,const Args&);`).join('\n')+'\n'+
         functions.map(f=>`JSValue ${f.id}(const JSValue& receiver,const Args& args,const Args& captures){${f.body}}`).join('\n')+`\n}\n`+
-        `JSValue native${className}Module(){using namespace ${namespace};static thread_local JSWeakValue weak;if(const auto value=weak.lock();value&&value->isObject())return *value;static thread_local bool initializing=false;JSModuleInitializationScope guard(initializing,${q(className)});auto env=scope();JSValue home;${importLines.join('')}declare(env,${q(className)},false);${declarations}auto constructor=JSValue::builtinConstructor(${ctorRecord.id},{env},${q(className)},${ctorRecord.length});constructor.setFunctionSourceText(${classText});${cls.superClass?`constructor.setPrototype(read(env,${q(cls.superClass.name)}));`:""}auto prototype=constructor.get("prototype");${cls.superClass?`prototype.setPrototype(constructor.getPrototype().get("prototype"));`:""}home=constructor;initialize(env,${q(className)},constructor);${initializers}${methodLines.join('')}auto facade=JSValue::object();own(facade,${q(className)},constructor);facade.retainForHeapLifetime();weak=JSWeakValue(facade);return facade;}\n`+
-        `JSValue native${className}Binding(const std::string& name){return native${className}Module().get(name);}\nJSValue native${className}Constructor(){return native${className}Binding(${q(className)});}\n// END GENERATED RENDER TARGET RUNTIME\n#ifdef _MSC_VER\n#pragma warning(pop)\n#endif\n`;
+        `JSValue native${nativeName}Module(){using namespace ${namespace};static thread_local JSWeakValue weak;if(const auto value=weak.lock();value&&value->isObject())return *value;static thread_local bool initializing=false;JSModuleInitializationScope guard(initializing,${q(className)});auto env=scope();JSValue home;${importLines.join('')}declare(env,${q(className)},false);${declarations}auto constructor=JSValue::builtinConstructor(${ctorRecord.id},{env},${q(className)},${ctorRecord.length});constructor.setFunctionSourceText(${classText});${cls.superClass?`constructor.setPrototype(read(env,${q(cls.superClass.name)}));`:""}auto prototype=constructor.get("prototype");${cls.superClass?`prototype.setPrototype(constructor.getPrototype().get("prototype"));`:""}home=constructor;initialize(env,${q(className)},constructor);${initializers}${methodLines.join('')}auto facade=JSValue::object();own(facade,${q(className)},constructor);facade.retainForHeapLifetime();weak=JSWeakValue(facade);return facade;}\n`+
+        `JSValue native${nativeName}Binding(const std::string& name){return native${nativeName}Module().get(name);}\nJSValue native${nativeName}Constructor(){return native${nativeName}Binding(${q(className)});}\n// END GENERATED RENDER TARGET RUNTIME\n#ifdef _MSC_VER\n#pragma warning(pop)\n#endif\n`;
     // Constructor callbacks need their actual home constructor without hiding a
     // JSValue in a native closure. The environment binding resolves it after init.
     const fixed=output.replace('auto env=scope(captures[0]);auto home=captures[1];declare(env,"$this",false);declare(env,"$newTarget",false);initialize(env,"$newTarget",receiver);',`auto env=scope(captures[0]);auto home=read(env,${q(className)});declare(env,"$this",false);declare(env,"$newTarget",false);initialize(env,"$newTarget",receiver);`);
     const file=path.join(repo,'src',name==='RenderTarget'?'core/RenderTargetRuntime.cpp':modules[name]+'.cpp');
     // CubeDepthTexture keeps its independent typed facade above this boundary.
-    const prefix=name==='CubeDepthTexture'?fs.readFileSync(file,'utf8').split('// Generated by utils/generate-render-target-runtime.mjs.')[0].trimEnd()+'\n\n':'';
+    const prefix=['CubeDepthTexture','PMREMGenerator'].includes(name)?fs.readFileSync(file,'utf8').split('// Generated by utils/generate-render-target-runtime.mjs.')[0].trimEnd()+'\n\n':'';
     const generated = prefix+'// Generated by utils/generate-render-target-runtime.mjs.\n// Pinned '+modules[name]+'.js SHA-256: '+createHash('sha256').update(source).digest('hex')+'\n'+fixed;
     if (!fs.existsSync(file)||fs.readFileSync(file,'utf8') !== generated) fs.writeFileSync(file,generated);
     console.log(name,functions.length,'native functions',createHash('sha256').update(source).digest('hex'));

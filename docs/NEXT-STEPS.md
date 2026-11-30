@@ -1,4 +1,4 @@
-# NEXT-STEPS — 接手指南（由多轮移植沉淀，最后更新：2026-11-06）
+# NEXT-STEPS — 接手指南（由多轮移植沉淀，最后更新：2026-12-01）
 
 本文件是**精简接手入口**。完整历史在 `docs/HANDOFF.md`（>1MB，按时间从新到旧），
 进度真源是 `docs/port-status.json`（由 `utils/port-audit.mjs` 生成，勿手改）。
@@ -43,7 +43,7 @@
 
 ## 5. 首批目标（按杠杆排序）
 
-1. **传统 Vulkan 渲染路径** — managed 场景已连接源码遍历/排序/材质/纹理和实际 Vulkan draw；canonical RenderTarget/WebGLRenderTarget、源码目标切换、RGBA8/R8/RG8、深度 renderbuffer、非零 mip 和回调重入已有实际 GPU 证据。下一步先做 DepthTexture/比较采样、canonical CubeDepthTexture/WebGLCubeRenderTarget 和 WebGLShadowMap，再补完整阴影/环境/传输、MRT/MSAA/stencil、复制/读回、完整 public API、后处理及窗口呈现。
+1. **传统 Vulkan 渲染路径** — managed 场景已连接源码遍历/排序/材质/纹理和实际 Vulkan draw；canonical RenderTarget/WebGLRenderTarget、源码目标切换、RGBA8/R8/RG8、深度 renderbuffer、非零 mip 和回调重入已有实际 GPU 证据。深度比较采样、PCF/VSM、全景背景、传统 PMREM 和环境照明已通过定向验证。继续物理材质透射、MRT/MSAA/stencil、复制与读回、完整 public API、后处理和窗口呈现。
 2. **现代 Vulkan 执行链** — 已有原生节点图及真实 GLSL 编译器；继续 Renderer/NodeBuilder/TSL 到同一 Vulkan 后端的完整绘制、计算与存储资源闭环，以及 WGSL/Tint 接入。CPU 节点图通过不代表现代 GPU 执行完成。
 3. **普通 src 的行为验收与宿主缺口** — ObjectLoader、NodeObjectLoader、BufferGeometryLoader 已有原生动态管线；canonical curves/extras 已采用源码算法。继续 URL 图像/异步、typed facade、未覆盖的 managed 资源与宿主路径验收。所有模块仍须按完整行为验收，不能以存在文件或选中测试通过宣告完成。
 4. **examples 与宿主适配** — 尚缺 322 个模块；补齐原生平台依赖并逐项差分，最后验收 Windows/Linux/macOS。AST、Linker、TranspilerUtils 已有实现，勿重复创建。

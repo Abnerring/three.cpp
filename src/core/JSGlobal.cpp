@@ -94,6 +94,7 @@ JSValue initialMathObject(){
     JSPropertyDescriptor atan2Property;atan2Property.value=atan2;atan2Property.writable=atan2Property.configurable=true;math.defineProperty("atan2",atan2Property);
     // Exact binary64 Math.PI; the omitted descriptor attributes default to false.
     JSPropertyDescriptor pi;pi.value=0x1.921fb54442d18p+1;math.defineProperty("PI",pi);
+    JSPropertyDescriptor sqrt2;sqrt2.value=0x1.6a09e667f3bcdp+0;math.defineProperty("SQRT2",sqrt2);
     auto maximum=JSValue::function(+[](const JSValue&,const std::vector<JSValue>& args,const std::vector<JSValue>&)->JSValue{
         // Conversion of later arguments is observable even after an earlier NaN.
         std::vector<double> numbers;numbers.reserve(args.size());for(const auto& value:args)numbers.push_back(value.toNumber());

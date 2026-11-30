@@ -1,3 +1,11 @@
+# 2026-12-01 传统环境贴图和 PMREM
+
+- 全景背景 Vulkan 读回 5 次通过。覆盖两个相机方向、源版本变更后的缓存复用和源销毁后的重建。
+- 传统 PMREM 与固定上游差分 6 场景通过。验证预编译、目标与面和 mip 顺序、GGX 与积分参数、模糊、资源释放及异常状态。
+- 传统 PMREM Vulkan 覆盖全景输入 42 次源码渲染与 36 个样本，场景捕获与立方体输入合计 72 个样本，并读取模糊背景与金属环境照明的屏幕像素各 2 次。
+- WebGLRendererScene 的 76 个源码差分场景通过。审计维持 1,251 个模块，0 个 AST 解析错误。
+- Windows 定向验证使用当前改动对象和已有静态库的快照。完整核心重建仍在运行，Vulkan 验证层未启用。
+
 # 2026-11-06: canonical render targets and native Vulkan framebuffer execution
 
 Pinned source `11738a9d55e502fb484cefffcea3a66dc44e9fe9`; parent commit `c2c23698`.

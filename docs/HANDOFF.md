@@ -1,3 +1,13 @@
+# 2026-12-01 传统 Vulkan 全景背景和 PMREM
+
+固定上游 `11738a9d55e502fb484cefffcea3a66dc44e9fe9`。全景背景在 `56d8479c` 接通原版 WebGLEnvironments 和 WebGLCubeRenderTarget，五次 GPU 像素读回覆盖方向、缓存及销毁重建。
+
+传统 PMREM 的 24 个原生函数保留场景捕获、全景及立方体转换、两遍球面模糊、GGX 和粗糙级积分。WebGLEnvironments 默认使用此构造器。原版 WebGLRenderer.compile 和 prepareMaterial 与 render 共用源码状态。补齐 Math.SQRT2 供传统与现代 PMREM 计算球面模糊半径。
+
+传统 PMREM 源码差分 6 场景通过，WebGLRendererScene 回归 76 场景通过。Windows Vulkan 通过 108 个立方体样本与 4 次屏幕读回，覆盖六面六级 HDR、模糊背景、场景环境材质、fromScene 正 sigma 和 fromCubemap。完整 CMake 核心构建仍在运行，定向验证重新编译改动对象并链接已有库的快照。验证层未启用。
+
+旧 typed PMREMGenerator 类尚需接入原生路径。接续先推进物理材质透射及其多重采样 resolve，再继续渲染目标和后处理。
+
 # 当前接续：`WebGLCubeRenderTarget` / `WebGLShadowMap` 端口 + Vulkan 深度/VSM 阴影落地（补接线并全量验证），2026-11-06
 
 目标保持 active：固定 three.js 11738a9d55e502fb484cefffcea3a66dc44e9fe9 全部模块原生 C++ 实现，Vulkan 后端；禁止 CEF/生产 JS 引擎/桥接。阶段本地 Git 提交，不推送。

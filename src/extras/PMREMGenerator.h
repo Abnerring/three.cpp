@@ -3,12 +3,17 @@
 #include "math/Vector3.h"
 #include <cstdint>
 #include <memory>
+#include <string>
 #include <vector>
 
 class CubeCamera;
 class Mesh;
 class RenderTarget;
 class Texture;
+
+JSValue nativeClassicPMREMGeneratorConstructor();
+JSValue nativeClassicPMREMGeneratorModule();
+JSValue nativeClassicPMREMGeneratorBinding(const std::string& name);
 
 // Upstream PMREMGenerator (r187). The size derivation and the prefiltered mip
 // chain layout are portable and implemented here; every entry point that needs

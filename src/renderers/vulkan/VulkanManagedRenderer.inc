@@ -164,7 +164,7 @@ void initializeManagedRenderer() {
     managedScenePipeline = nativeWebGLRendererScenePipeline(bindings);
     managedViewport=managedCell("_viewport");
     managedCell("_scratchFramebuffer",managedCall(managedGL,"createFramebuffer")({}));
-    for(const auto* name:{"setRenderTarget","getRenderTarget","getActiveCubeFace","getActiveMipmapLevel",
+    for(const auto* name:{"compile","setRenderTarget","getRenderTarget","getActiveCubeFace","getActiveMipmapLevel",
         "setViewport","getViewport","getCurrentViewport","setScissor","getScissor","setScissorTest","getScissorTest",
         "getPixelRatio","getSize","getDrawingBufferSize"})
         managedOwn(managedRenderer,name,managedScenePipeline.get(name));

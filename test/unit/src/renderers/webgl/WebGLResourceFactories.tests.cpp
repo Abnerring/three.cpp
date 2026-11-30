@@ -50,8 +50,7 @@ TEST_CASE("Original environment factory preserves texture identities and waits f
     texture.set("mapping", EquirectangularReflectionMapping);
     REQUIRE(call(environments.object(), "get", {texture}).isNull());
     REQUIRE(call(environments.object(), "get", {texture, true}).isNull());
-    texture.set("image", object({{"height", 2}}));
-    REQUIRE_THROWS_AS(call(environments.object(), "get", {texture, true}), std::logic_error);
+    texture.set("image", object({{"width", 4}, {"height", 2}}));
     texture.set("isPMREMTexture", true);
     REQUIRE(call(environments.object(), "get", {texture, true}).sameValue(texture));
     REQUIRE(call(environments.object(), "dispose").isUndefined());
