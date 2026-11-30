@@ -1,3 +1,9 @@
+# 2026-12-01 现代 Vulkan 二维渲染目标深度纹理
+
+- 单采样二维目标在 mip 0 使用显式 DepthTexture。按纹理身份、版本、格式及尺寸复用图像。共享深度纹理由其所属目标管理尺寸。改变深度附件时保留兼容的颜色图像。
+- 普通深度采样使用 nearest。比较采样按 WGSL 绑定和 compareFunction 设置独立的 Vulkan 采样器。Vulkan 禁止在绘制中采样当前深度附件。
+- Windows GPU 验证浮点深度普通采样、LessEqualCompare 通过和失败、等值比较、调整尺寸及更换附件后保留颜色。Khronos Vulkan 同步验证通过。显式深度纹理的 MSAA、非零 mip、数组与立方体目标仍待移植。
+
 # 2026-12-01 现代 Vulkan 二维渲染目标 mip
 
 - 根据固定版 three.js 的 generateMipmaps 和 mipmaps 数组分配颜色图像，通过每级独立的帧缓冲和内部深度附件绘制。异步读回固定使用 mip 0。

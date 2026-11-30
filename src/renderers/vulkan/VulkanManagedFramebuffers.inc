@@ -407,6 +407,13 @@ static ManagedColorType managedColorType(VkFormat format){
     }
 }
 void managedFramebufferBarrier(VkImage image,VkImageAspectFlags aspect,VkImageLayout before,VkImageLayout after,VkAccessFlags source,VkAccessFlags destination,VkPipelineStageFlags sourceStage,VkPipelineStageFlags destinationStage,std::uint32_t mip=0,std::uint32_t layer=0,VkCommandBuffer commands=VK_NULL_HANDLE,std::uint32_t layerCount=1){
+    // A depth texture can be read by compute between framebuffer draws, copies and resolves.
+    if (aspect & VK_IMAGE_ASPECT_DEPTH_BIT) {
+        if (before == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            sourceStage |= nodeTextureShaderStages();
+        if (after == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+            destinationStage |= nodeTextureShaderStages();
+    }
     VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};barrier.srcAccessMask=source;barrier.dstAccessMask=destination;
     barrier.oldLayout=before;barrier.newLayout=after;barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
     barrier.image=image;barrier.subresourceRange={aspect,mip,1,layer,layerCount};

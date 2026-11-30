@@ -2043,13 +2043,16 @@ struct VulkanRenderer::Impl {
         }
         return result;
     }
-    VkSampler createTextureSampler(const TextureConfig& config, float maxLod) {
+    VkSampler createTextureSampler(const TextureConfig& config, float maxLod,
+                                   std::optional<VkCompareOp> comparison = std::nullopt) {
         VkSamplerCreateInfo sampler{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
         sampler.magFilter = config.mag; sampler.minFilter = config.min; sampler.mipmapMode = config.mipmapMode;
         sampler.addressModeU = config.wrapS; sampler.addressModeV = config.wrapT;
         sampler.addressModeW = config.wrapR;
         sampler.anisotropyEnable = config.anisotropy > 1; sampler.maxAnisotropy = config.anisotropy;
         sampler.maxLod = maxLod;
+        sampler.compareEnable = comparison.has_value();
+        sampler.compareOp = comparison.value_or(VK_COMPARE_OP_ALWAYS);
         VkSampler result = VK_NULL_HANDLE;
         check(api.vkCreateSampler(device, &sampler, nullptr, &result), "vkCreateSampler");
         return result;

@@ -1,3 +1,8 @@
+# 2026-12-01 现代 Vulkan 二维渲染目标深度纹理
+
+- Windows Vulkan 像素验证单采样二维目标在 mip 0 写入显式 DepthTexture，TSL 普通采样和 LessEqualCompare 的通过、失败、等值比较均与预期相符。
+- 验证目标调整尺寸后使用新深度，并在关闭自动清除时更换深度附件后保留已有颜色。Khronos Vulkan 同步验证、另外 5 项定向 CTest 和 1,251 项移植审计通过。
+
 # 2026-12-01 现代 Vulkan 二维渲染目标 mip
 
 - Windows GPU 像素验证单采样非零 mip 绘制、视口缩放、深度遮挡和 TSL 采样。异步像素读回固定使用 mip 0。

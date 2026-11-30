@@ -20,6 +20,7 @@ struct VulkanNodeRender {
         std::uint32_t binding;
         JSValue texture;
         std::uint32_t mipLevel = 0;
+        bool comparisonSampler = false;
     };
     // One renderer pass can span multiple Vulkan command buffers.
     struct PassState {

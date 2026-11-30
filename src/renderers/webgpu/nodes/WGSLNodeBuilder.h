@@ -38,6 +38,7 @@ struct WGSLTextureBinding {
     std::optional<std::uint32_t> samplerBinding;
     JSValue node;
     std::uint32_t mipLevel = 0;
+    bool comparisonSampler = false;
 };
 
 struct WGSLComputeProgram {

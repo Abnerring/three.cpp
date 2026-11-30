@@ -25,6 +25,7 @@
 #include "renderers/webgpu/WebGPURenderer.h"
 #include "scenes/Scene.h"
 #include "textures/DataTexture.h"
+#include "textures/DepthTexture.h"
 
 #include <array>
 #include <chrono>
@@ -1019,6 +1020,69 @@ void runRenderTargetMipLevel(WebGPURenderer& renderer, const JSValue& camera) {
     expectPixel(renderer.vulkanBackend().readPixels(), 9, 2, red, "Regeneration filled the whole mip from level zero");
 }
 
+void runRenderTargetDepthTexture(WebGPURenderer& renderer) {
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
+    call(camera.get("position"), "set", {.1, 0, 4});
+    auto depthTexture = nativeDepthTextureConstructor().construct({16, 12, FloatType});
+    depthTexture.set("compareFunction", LessEqualCompare);
+    auto options = JSValue::object();
+    options.set("depthTexture", depthTexture);
+    auto target = nativeRenderTargetConstructor().construct({16, 12, options});
+
+    const auto vec4 = nativeTSLBase().get("vec4");
+    const auto geometry = nativePlaneGeometryConstructor().construct({.9, 1.8});
+    const auto fragment = vec4.call({}, {1, 1, 1, 1});
+    const auto left = quad(geometry, fragment, -.4, 2, 0);
+    const auto right = quad(geometry, fragment, .6, 0, 1);
+    const auto scene = nativeSceneConstructor().construct();
+    call(scene, "add", {left, right});
+
+    const auto writeDepth = [&] {
+        renderer.setRenderTarget(target);
+        renderer.render(scene, camera);
+        renderer.setRenderTarget(nullptr);
+    };
+    writeDepth();
+
+    const auto texture = nativeTextureNodeBinding("texture");
+    auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+    material.set("fragmentNode", vec4.call({}, {texture.call({}, {depthTexture}), 0, 0, 1}));
+    renderer.render(textureScene(material), camera);
+    auto pixels = renderer.vulkanBackend().readPixels();
+    expectPixel(pixels, 12, 24, {64, 0, 0}, "Direct depth sample at .25", 1);
+    expectPixel(pixels, 36, 24, {191, 0, 0}, "Direct depth sample at .75", 1);
+
+    auto reference = nativeUniformFactory().call({}, {.5, "float"});
+    const auto comparison = call(texture.call({}, {depthTexture}), "compare", {reference});
+    auto compareMaterial = nativeMeshBasicNodeMaterialConstructor().construct();
+    compareMaterial.set("fragmentNode", vec4.call({}, {0, comparison, 0, 1}));
+    const auto compareScene = textureScene(compareMaterial);
+    renderer.render(compareScene, camera);
+    pixels = renderer.vulkanBackend().readPixels();
+    expectPixel(pixels, 12, black, "LessEqualCompare fails when the reference is farther away");
+    expectPixel(pixels, 36, green, "LessEqualCompare passes when the reference is closer");
+
+    call(target, "setSize", {10, 8});
+    left.get("position").set("z", 2.5);
+    right.get("position").set("z", 2);
+    writeDepth();
+    reference.set("value", .25);
+    renderer.render(compareScene, camera);
+    pixels = renderer.vulkanBackend().readPixels();
+    expectPixel(pixels, 12, black, "LessEqualCompare sampled the new depth after resize");
+    expectPixel(pixels, 36, green, "LessEqualCompare passes at equal depth after resize");
+
+    const auto replacement = nativeDepthTextureConstructor().construct({10, 8, FloatType});
+    target.set("depthTexture", replacement);
+    renderer.object().set("autoClear", false);
+    renderer.setRenderTarget(target);
+    renderer.render(nativeSceneConstructor().construct(), camera);
+    renderer.setRenderTarget(nullptr);
+    renderer.object().set("autoClear", true);
+    const auto preserved = await(renderer.readRenderTargetPixelsAsync(target, 2, 4, 1, 1));
+    require(preserved.get("0").strictEquals(255), "Replacing the depth attachment lost rendered color");
+}
+
 void runSrgbTextureNode(WebGPURenderer& renderer, const JSValue& camera) {
     const auto bytes = nativeGlobalBinding("Uint8Array").construct({4});
     setTexel(bytes, 0, {128, 64, 192});
@@ -1079,6 +1143,7 @@ void run(bool validation) {
     runMultipleRenderTargetBlending(renderer, camera);
     runMultipleRenderTargetBlendConstants(renderer, camera);
     runRenderTargetMipLevel(renderer, camera);
+    runRenderTargetDepthTexture(renderer);
     runSrgbTextureNode(renderer, camera);
     runGraphicsStorageTextures(renderer, camera);
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);

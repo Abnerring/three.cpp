@@ -47,13 +47,27 @@ bool isTexture(std::string_view type) {
     return type == "texture" || type == "texture3D" || type == "storageTexture";
 }
 
+bool isDepthTexture(const JSValue& texture) {
+    return texture.get("isDepthTexture").strictEquals(true);
+}
+
+bool supportsTextureComparison(const JSValue& builder, const JSValue& texture) {
+    if (!isDepthTexture(texture) || texture.get("compareFunction").isNull()) return false;
+    const auto renderer = builder.get("renderer");
+    const auto compatibility = renderer.get("hasCompatibility");
+    return compatibility.isCallable() &&
+        compatibility.call(renderer, {nativeConstantsBinding("Compatibility").get("TEXTURE_COMPARE")}).toBoolean();
+}
+
 bool usesTextureLoad(const JSValue& builder, const JSValue& texture) {
     if (!call(builder, "getComponentTypeFromTexture", {texture}).strictEquals("float"))
         return true;
     // The backend does not expose WebGPU's optional float32-filterable feature.
-    if (texture.get("isStorageTexture").strictEquals(true) && texture.get("type").strictEquals(FloatType))
+    const bool comparison = supportsTextureComparison(builder, texture);
+    if (texture.get("type").strictEquals(FloatType) &&
+        (texture.get("isStorageTexture").strictEquals(true) || (isDepthTexture(texture) && !comparison)))
         return true;
-    return texture.get("minFilter").strictEquals(NearestFilter) &&
+    return !comparison && texture.get("minFilter").strictEquals(NearestFilter) &&
         texture.get("magFilter").strictEquals(NearestFilter);
 }
 
@@ -78,13 +92,18 @@ const char* textureDimensionName(TextureDimension dimension) {
 
 std::string_view requireTexture(const JSValue& texture, bool storageBinding = false) {
     if (!texture.isObject() || !texture.get("isTexture").strictEquals(true) ||
-        texture.get("isDepthTexture").toBoolean() || texture.get("isCubeTexture").toBoolean() ||
+        texture.get("isCubeTexture").toBoolean() ||
         texture.get("isCompressedTexture").toBoolean())
         throw std::invalid_argument("WGSLNodeBuilder: unsupported texture type");
     if (texture.get("isStorageTexture").strictEquals(true))
         return webGPUStorageTextureFormat(texture).name;
     if (storageBinding)
         throw std::invalid_argument("WGSLNodeBuilder: storage binding requires a StorageTexture");
+    if (isDepthTexture(texture)) {
+        if (textureDimension(texture) != TextureDimension::TwoD)
+            throw std::invalid_argument("WGSLNodeBuilder: expected a 2D DepthTexture");
+        return {};
+    }
     if (textureDimension(texture) != TextureDimension::TwoD ||
         !texture.get("type").strictEquals(UnsignedByteType) || !texture.get("format").strictEquals(RGBAFormat))
         throw std::invalid_argument("WGSLNodeBuilder: expected a 2D RGBA8 texture");
@@ -271,16 +290,20 @@ std::string getBindings(const JSValue& builder, std::initializer_list<const char
                 mipLevel = static_cast<std::uint32_t>(level);
             }
             std::optional<std::uint32_t> sampler;
+            const bool comparison = !storageImage && supportsTextureComparison(builder, texture) &&
+                call(node, "isSampleCompare").toBoolean();
             if (!storageImage && !usesTextureLoad(builder, texture)) {
                 sampler = group.nextBinding++;
-                declarations += bindingDeclaration(groupIndex, *sampler) + " var " + name + "_sampler : sampler;\n";
+                const auto samplerType = comparison ? "sampler_comparison" : "sampler";
+                declarations += bindingDeclaration(groupIndex, *sampler) + " var " + name + "_sampler : " + samplerType + ";\n";
             }
             const auto image = group.nextBinding++;
             const auto type = storageImage ?
                 "texture_storage_" + dimension + "<" + std::string(storageFormat) + ", " + storageTextureAccess(node, stage) + ">" :
+                isDepthTexture(texture) ? "texture_depth_2d" :
                 "texture_" + dimension + "<" + typeName(call(builder, "getComponentTypeFromTexture", {texture}).toString()) + ">";
             declarations += bindingDeclaration(groupIndex, image) + " var " + name + " : " + type + ";\n";
-            textureBindings->push_back({groupIndex, image, sampler, node, mipLevel});
+            textureBindings->push_back({groupIndex, image, sampler, node, mipLevel, comparison});
         } else if (isStorage(inputType)) {
             if (!storageBindings)
                 throw std::invalid_argument("WGSLNodeBuilder: storage bindings are not supported for graphics yet");
@@ -412,7 +435,7 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
         if (offset.toBoolean()) coord += " + " + offset.toString();
         return "textureLoad( " + property + ", " + coord + layer + " )";
     }
-    if (method == "generateTexture" || method == "generateTextureLevel" ||
+    if (method == "generateTexture" || method == "generateTextureCompare" || method == "generateTextureLevel" ||
         method == "generateTextureBias" || method == "generateTextureGrad" ||
         method == "generateTextureSize" || method == "generateTextureLoad") {
         requireTexture(a);
@@ -436,17 +459,27 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
         const auto depth = arg(args, basicSample ? 3 : 4);
         const auto offset = arg(args, basicSample ? 4 : 5);
         const auto layer = textureLayer(dimension, depth);
-        const auto level = method == "generateTextureLevel" ? arg(args, 3).toString() : "0";
         const bool fragment = builder.get("shaderStage").strictEquals("fragment");
+        if (method == "generateTextureCompare") {
+            if (!supportsTextureComparison(builder, a))
+                throw std::invalid_argument("WGSLNodeBuilder: depth comparison requires a DepthTexture with a comparison function");
+            if (!fragment)
+                throw std::invalid_argument("WGSLNodeBuilder: depth comparison requires the fragment stage");
+            const auto compare = arg(args, 3).toString();
+            const auto extra = offset.toBoolean() ? ", " + offset.toString() : std::string{};
+            return "textureSampleCompare( " + property + ", " + property + "_sampler, " + coord + ", " + compare + extra + " )";
+        }
+
+        const auto level = method == "generateTextureLevel" ? arg(args, 3).toString() : "0";
         const bool load = usesTextureLoad(builder, a);
-        if ((method == "generateTextureBias" || method == "generateTextureGrad") && (!fragment || load))
-            throw std::invalid_argument("WGSLNodeBuilder: texture bias and gradient require filterable fragment textures");
+        if ((method == "generateTextureBias" || method == "generateTextureGrad") && (!fragment || load || isDepthTexture(a)))
+            throw std::invalid_argument("WGSLNodeBuilder: texture bias and gradient require filterable color textures in the fragment stage");
         if (load) return nearestTextureSample(a, property, coord, level, layer, offset);
         if (method == "generateTextureGrad" && dimension == TextureDimension::ThreeD)
             throw std::invalid_argument("WGSLNodeBuilder: 3D textures require three-component gradients");
 
         std::string operation = "textureSampleLevel";
-        std::string extra = ", " + level;
+        std::string extra = isDepthTexture(a) ? ", u32( " + level + " )" : ", " + level;
         if (fragment && basicSample) {
             operation = "textureSample";
             extra.clear();
@@ -558,7 +591,7 @@ JSValue createBuilder(const JSValue& object, const JSValue& renderer) {
          "hasBuiltin", "getUniformFromNode", "getPropertyName", "generateArrayDeclaration", "getVar", "getVars",
          "generateConstStatement", "generateLetStatement", "getBitcastMethod", "getTernary", "getScopedArray",
          "buildFunctionCode", "getMethod", "getVertexIndex", "getFragCoord", "getFragDepth", "getFrontFacing", "getOutputStructName", "isFlipY",
-         "generateTexture", "generateTextureLevel", "generateTextureBias", "generateTextureGrad",
+         "generateTexture", "generateTextureCompare", "generateTextureLevel", "generateTextureBias", "generateTextureGrad",
          "generateTextureSize", "generateTextureLoad", "generateStorageTextureLoad", "generateTextureStore"}) {
         prototype.set(name, JSValue::function(dispatch, {name, base.get("prototype")}, name, 0));
     }

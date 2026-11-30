@@ -314,7 +314,7 @@ struct Renderer::State {
                 const auto texture = binding.node.get("value");
                 textures.push_back({binding.group, binding.imageBinding, texture, binding.mipLevel});
                 if (binding.samplerBinding)
-                    textures.push_back({binding.group, *binding.samplerBinding, texture});
+                    textures.push_back({binding.group, *binding.samplerBinding, texture, 0, binding.comparisonSampler});
             }
 
             std::vector<JSValue> attachmentBlendModes;
@@ -746,7 +746,7 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     const auto weak = std::make_shared<State::Token>(state_);
     const auto token = JSValue::hostObject(weak, weak.get(), State::tokenType);
     for (const auto* name : {"init", "render", "compute", "computeAsync", "getArrayBufferAsync",
-                             "setRenderTarget", "getRenderTarget", "getActiveCubeFace", "getActiveMipmapLevel",
+                             "setRenderTarget", "getRenderTarget", "getActiveCubeFace", "getActiveMipmapLevel", "hasCompatibility",
                              "setMRT", "getMRT", "readRenderTargetPixelsAsync"}) {
         object_.set(name, JSValue::function(+[](const JSValue& renderer, const Args& args, const Args& c) -> JSValue {
             const auto method = c[1];
@@ -761,6 +761,11 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
             if (method.strictEquals("getRenderTarget")) return renderer.get("_renderTarget");
             if (method.strictEquals("getActiveCubeFace")) return renderer.get("_activeCubeFace");
             if (method.strictEquals("getActiveMipmapLevel")) return renderer.get("_activeMipmapLevel");
+            if (method.strictEquals("hasCompatibility")) {
+                if (!renderer.get("_initialized").strictEquals(true))
+                    throw JSTypeError("Call await renderer.init() before hasCompatibility()");
+                return argument(args, 0).strictEquals(Compatibility::TEXTURE_COMPARE);
+            }
             if (method.strictEquals("setRenderTarget")) {
                 auto receiver = renderer;
                 receiver.set("_renderTarget", argument(args, 0));
