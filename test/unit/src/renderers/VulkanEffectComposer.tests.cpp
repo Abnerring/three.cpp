@@ -1,20 +1,26 @@
 #include "cameras/OrthographicCamera.h"
+#include "cameras/PerspectiveCamera.h"
 #include "geometries/PlaneGeometry.h"
 #include "materials/MeshBasicMaterial.h"
 #include "objects/Mesh.h"
 #include "core/JSGlobal.h"
 #include "postprocessing/AfterimagePass.h"
 #include "postprocessing/BloomPass.h"
+#include "postprocessing/BokehPass.h"
 #include "postprocessing/HalftonePass.h"
 #include "postprocessing/RenderTransitionPass.h"
 #include "postprocessing/ClearPass.h"
+#include "postprocessing/CubeTexturePass.h"
 #include "postprocessing/DotScreenPass.h"
 #include "postprocessing/EffectComposer.h"
 #include "postprocessing/FXAAPass.h"
 #include "postprocessing/FilmPass.h"
+#include "postprocessing/GlitchPass.h"
+#include "postprocessing/LUTPass.h"
 #include "postprocessing/MaskPass.h"
 #include "postprocessing/OutputPass.h"
 #include "postprocessing/RenderPass.h"
+#include "postprocessing/RenderPixelatedPass.h"
 #include "postprocessing/SavePass.h"
 #include "postprocessing/ShaderPass.h"
 #include "postprocessing/TexturePass.h"
@@ -22,6 +28,9 @@
 #include "renderers/WebGLRenderTarget.h"
 #include "scenes/Scene.h"
 #include "shaders/CopyShader.h"
+#include "textures/CubeTexture.h"
+#include "textures/Data3DTexture.h"
+#include "textures/DataTexture.h"
 
 #include <array>
 #include <cmath>
@@ -350,6 +359,168 @@ void renderTransition(bool validation) {
     call(composer, "dispose");
     for (const auto& message : gpu.getValidationMessages()) throw std::runtime_error(message);
 }
+void renderLut(bool validation) {
+    VulkanRenderer gpu({size, size, validation});
+    auto renderer = gpu.object();
+    renderer.set("outputColorSpace", LinearSRGBColorSpace);
+    const auto composer = nativeEffectComposerConstructor().construct({renderer});
+    auto textureBytes = nativeGlobalBinding("Uint8Array").construct({32});
+    for (int texel = 0; texel < 8; ++texel) {
+        // The cube maps (r, g, b) to (1 - r, b, g).
+        textureBytes.set(JSValue(4 * texel + 0), (texel & 1) ? 0 : 255);
+        textureBytes.set(JSValue(4 * texel + 1), (texel & 4) ? 255 : 0);
+        textureBytes.set(JSValue(4 * texel + 2), (texel & 2) ? 255 : 0);
+        textureBytes.set(JSValue(4 * texel + 3), 255);
+    }
+    auto texture = nativeData3DTextureConstructor().construct({textureBytes, 2, 2, 2});
+    texture.set("magFilter", LinearFilter);
+    texture.set("minFilter", LinearFilter);
+    texture.set("needsUpdate", true);
+    auto lut = nativeLUTPassConstructor().construct({fields({{"lut", texture}, {"intensity", 0.5}})});
+    const auto input = nativeShaderPassConstructor().construct({fields({
+        {"uniforms", fields({})},
+        {"vertexShader", "void main() { gl_Position = vec4(position, 1.0); }"},
+        {"fragmentShader", "void main() { gl_FragColor = vec4(0.25, 0.5, 0.75, 0.5); }"}
+    })});
+    call(composer, "addPass", {input});
+    call(composer, "addPass", {lut});
+    call(composer, "render", {0.25});
+    expectPixel(gpu.readPixels(), size / 2, {128, 159, 159, 128});
+
+    lut.set("intensity", 0);
+    call(composer, "render", {0.25});
+    expectPixel(gpu.readPixels(), size / 2, {64, 128, 191, 128});
+    const auto gl = call(renderer, "getContext");
+    require(call(gl, "getError").strictEquals(0), "LUTPass reported a GL error");
+    for (const auto& resource : {lut, input, composer, texture}) call(resource, "dispose");
+    for (const auto& message : gpu.getValidationMessages()) throw std::runtime_error(message);
+}
+
+void renderBokeh(bool validation) {
+    VulkanRenderer gpu({size, size, validation});
+    auto renderer = gpu.object();
+    renderer.set("outputColorSpace", LinearSRGBColorSpace);
+    const auto scene = makePlane(0xff0000, true);
+    auto backdrop = nativeMeshConstructor().construct({
+        nativePlaneGeometryConstructor().construct({2, 2}),
+        nativeMeshBasicMaterialConstructor().construct({fields({{"color", 0x0000ff}, {"toneMapped", false}})})
+    });
+    backdrop.get("position").set("z", -0.1);
+    scene.get("children").get(JSValue(0)).get("material").set("depthTest", true);
+    scene.get("children").get(JSValue(0)).get("material").set("depthWrite", true);
+    call(scene, "add", {backdrop});
+    const auto camera = nativePerspectiveCameraConstructor().construct({35, 1, 2.5, 10});
+    camera.get("position").set("z", 3);
+    const auto composer = nativeEffectComposerConstructor().construct({renderer});
+    auto bokeh = nativeBokehPassConstructor().construct({scene, camera, fields({
+        {"focus", 3}, {"aperture", 1}, {"maxblur", 0.2}
+    })});
+    call(composer, "addPass", {nativeRenderPassConstructor().construct({scene, camera})});
+    call(composer, "addPass", {bokeh});
+
+    call(composer, "render", {0.25});
+    expectPixel(gpu.readPixels(), size / 2 - 1, {255, 0, 0, 255});
+
+    bokeh.get("uniforms").get("focus").set("value", 20);
+    call(composer, "render", {0.25});
+    const auto defocused = gpu.readPixels();
+    const auto offset = (size / 2 * size + size / 2 - 1) * 4;
+    require(defocused.at(offset) < 250 && defocused.at(offset + 2) > 5,
+        "Bokeh defocus blends both sides of the color boundary");
+    require(scene.get("overrideMaterial").isNull(), "Bokeh restores the scene material");
+    require(call(call(renderer, "getContext"), "getError").strictEquals(0), "Bokeh reported a GL error");
+    for (const auto& resource : {bokeh, composer}) call(resource, "dispose");
+    for (const auto& message : gpu.getValidationMessages()) throw std::runtime_error(message);
+}
+
+void renderPixelation(bool validation) {
+    VulkanRenderer gpu({size, size, validation});
+    auto renderer = gpu.object();
+    renderer.set("outputColorSpace", LinearSRGBColorSpace);
+    call(renderer, "setClearColor", {0, 1});
+    const auto scene = makePlane(0xff0000, true);
+    auto material = scene.get("children").get(JSValue(0)).get("material");
+    material.set("depthTest", true);
+    material.set("depthWrite", true);
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+    camera.get("position").set("z", 3);
+    const auto composer = nativeEffectComposerConstructor().construct({renderer});
+    auto pixelated = nativeRenderPixelatedPassConstructor().construct({4, scene, camera});
+    pixelated.set("normalEdgeStrength", 0);
+    call(composer, "addPass", {pixelated});
+    call(composer, "render", {0.25});
+    const auto pixels = gpu.readPixels();
+    expectPixel(pixels, 7, {255, 0, 0, 255});
+    expectPixel(pixels, 8, {153, 0, 0, 153});
+    expectPixel(pixels, 11, {153, 0, 0, 153});
+    expectPixel(pixels, 12, {0, 0, 0, 255});
+    require(call(call(renderer, "getContext"), "getError").strictEquals(0), "RenderPixelatedPass reported a GL error");
+    for (const auto& resource : {pixelated, composer}) call(resource, "dispose");
+    for (const auto& message : gpu.getValidationMessages()) throw std::runtime_error(message);
+}
+
+void renderGlitch(bool validation) {
+    VulkanRenderer gpu({size, size, validation});
+    auto renderer = gpu.object();
+    renderer.set("outputColorSpace", LinearSRGBColorSpace);
+    const auto composer = nativeEffectComposerConstructor().construct({renderer});
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+    camera.get("position").set("z", 3);
+    auto glitch = nativeGlitchPassConstructor().construct({4});
+    call(composer, "addPass", {nativeRenderPassConstructor().construct({makePlane(0xff0000), camera})});
+    call(composer, "addPass", {glitch});
+    auto math = nativeGlobalBinding("Math");
+    const auto originalRandom = math.get("random");
+    math.set("random", JSValue::function(+[](const JSValue&, const std::vector<JSValue>&,
+            const std::vector<JSValue>&) -> JSValue { return 0.5; }));
+    call(composer, "render", {0.25});
+    math.set("random", originalRandom);
+    const auto active = gpu.readPixels();
+    bool hasNoise = false;
+    for (std::size_t i = 1; i < active.size(); i += 4) hasNoise = hasNoise || active[i] > 10;
+    require(hasNoise, "GlitchPass draws noise during the active trigger");
+
+    glitch.set("_curF", 100);
+    glitch.set("_randX", 180);
+    call(composer, "render", {0.25});
+    expectPixel(gpu.readPixels(), size / 2, {255, 0, 0, 255});
+    require(call(call(renderer, "getContext"), "getError").strictEquals(0), "GlitchPass reported a GL error");
+    for (const auto& resource : {glitch, composer}) call(resource, "dispose");
+    for (const auto& message : gpu.getValidationMessages()) throw std::runtime_error(message);
+}
+
+void renderCubeTexture(bool validation) {
+    VulkanRenderer gpu({size, size, validation});
+    auto renderer = gpu.object();
+    renderer.set("outputColorSpace", LinearSRGBColorSpace);
+    const auto composer = nativeEffectComposerConstructor().construct({renderer});
+    auto faces = JSValue::array();
+    for (int face = 0; face < 6; ++face) {
+        auto bytes = nativeGlobalBinding("Uint8Array").construct({4});
+        bytes.set(JSValue(0), face == 4 ? 255 : 0);
+        bytes.set(JSValue(1), face == 5 ? 255 : 0);
+        bytes.set(JSValue(3), 255);
+        faces.set(JSValue(face), nativeDataTextureConstructor().construct({bytes, 1, 1}));
+    }
+    auto texture = nativeCubeTextureConstructor().construct({faces});
+    texture.set("magFilter", NearestFilter);
+    texture.set("minFilter", NearestFilter);
+    texture.set("generateMipmaps", false);
+    texture.set("needsUpdate", true);
+    auto camera = nativePerspectiveCameraConstructor().construct({50, 1, 0.1, 10});
+    const auto cube = nativeCubeTexturePassConstructor().construct({camera, texture});
+    call(composer, "addPass", {cube});
+    call(composer, "render", {0.25});
+    expectPixel(gpu.readPixels(), size / 2, green);
+    camera.get("rotation").set("y", std::acos(-1.0));
+    call(camera, "updateMatrixWorld");
+    call(composer, "render", {0.25});
+    expectPixel(gpu.readPixels(), size / 2, {255, 0, 0, 255});
+    require(call(call(renderer, "getContext"), "getError").strictEquals(0), "CubeTexturePass reported a GL error");
+    for (const auto& resource : {cube, composer, texture}) call(resource, "dispose");
+    for (const auto& message : gpu.getValidationMessages()) throw std::runtime_error(message);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -364,6 +535,11 @@ int main(int argc, char** argv) {
         renderAfterimage(validation);
         renderHalftone(validation);
         renderTransition(validation);
+        renderLut(validation);
+        renderBokeh(validation);
+        renderPixelation(validation);
+        renderGlitch(validation);
+        renderCubeTexture(validation);
         std::cout << "Vulkan EffectComposer scenarios passed\n";
     } catch (const std::exception& error) {
         std::cerr << "Vulkan EffectComposer failed: " << error.what() << '\n';

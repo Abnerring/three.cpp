@@ -34,6 +34,8 @@ const [BloomPass, AfterimagePass, HalftonePass, RenderTransitionPass] = await Pr
     ['BloomPass', 'AfterimagePass', 'HalftonePass', 'RenderTransitionPass'].map(load)
 );
 
+const LUTPass = await load('LUTPass');
+
 const rows = [];
 const write = new THREE.WebGLRenderTarget(2, 3);
 const read = new THREE.WebGLRenderTarget(16, 8);
@@ -237,6 +239,211 @@ transition.renderToScreen = true;
 transition.render(renderer, write);
 for (const [resource, label] of [[transition.material, 'material'], [a, 'a'], [b, 'b']]) track(resource, label);
 transition.dispose();
+
+renderer.label = 'lut';
+const lut = new LUTPass();
+const getLutSize = () => lut.material.uniforms.lutSize.value;
+const pushLut = (label, expected) => rows.push(['lut', label, lut.lut === expected, getLutSize(), lut.intensity]);
+pushLut('default', null);
+const lutTexture = new THREE.Data3DTexture(null, 8, 8, 8);
+const lutOptions = Object.create({ intensity: 0 });
+lutOptions.lut = lutTexture;
+const suppliedLut = new LUTPass(lutOptions);
+rows.push(['lut', 'options', suppliedLut.lut === lutTexture, suppliedLut.uniforms.lutSize.value, suppliedLut.intensity,
+    suppliedLut instanceof LUTPass, suppliedLut.material.name]);
+lut.lut = lutTexture;
+lutTexture.image.width = 16;
+lut.lut = lutTexture;
+pushLut('same texture', lutTexture);
+lut.lut = null;
+lut.intensity = 0.25;
+pushLut('cleared', null);
+lut.lut = lutTexture;
+pushLut('rebound', lutTexture);
+renderer.render = mesh => rows.push(['lut', 'draw', mesh.material.uniforms.tDiffuse.value.name,
+    mesh.material.uniforms.lutSize.value]);
+lut.clear = true;
+lut.render(renderer, write, read);
+lut.renderToScreen = true;
+lut.render(renderer, write, read);
+trackDispose(lut, 'lut');
+suppliedLut.dispose();
+
+{
+    const BokehPass = await load('BokehPass');
+    renderer.label = 'bokeh';
+    const bokehScene = { overrideMaterial: {} };
+    const bokehCamera = { aspect: 3, near: 0.125, far: 32 };
+    let missingParams;
+    try { new BokehPass(bokehScene, bokehCamera); }
+    catch (error) { missingParams = error.name; }
+    rows.push(['bokeh', 'missing params', missingParams]);
+    const bokeh = new BokehPass(bokehScene, bokehCamera, { focus: 0, aperture: 0.5 });
+    const bokehTarget = bokeh._renderTargetDepth;
+    const bokehUniforms = bokeh.uniforms;
+    rows.push(['bokeh', 'initial', bokeh.needsSwap,
+        bokehTarget.width, bokehTarget.height, bokehTarget.texture.type,
+        bokehTarget.texture.minFilter, bokehTarget.texture.magFilter, bokehTarget.depthBuffer,
+        bokeh._materialDepth.depthPacking, bokeh._materialDepth.blending,
+        bokehUniforms === bokeh.materialBokeh.uniforms,
+        bokehUniforms.tDepth.value === bokehTarget.texture,
+        bokehUniforms.focus.value, bokehUniforms.aperture.value, bokehUniforms.maxblur.value,
+        bokehUniforms.aspect.value, bokehUniforms.nearClip.value, bokehUniforms.farClip.value]);
+    bokeh.setSize(16, 8);
+    rows.push(['bokeh', 'size', bokehTarget.width, bokehTarget.height, bokehUniforms.aspect.value]);
+    renderer.autoClear = true;
+    renderer.setClearAlpha = function (alpha) {
+        this.clearAlpha = alpha;
+        rows.push([this.label, 'set alpha', alpha]);
+    };
+    renderer.render = (object, camera) => {
+        if (object === bokehScene) rows.push(['bokeh', 'depth', camera === bokehCamera,
+            object.overrideMaterial === bokeh._materialDepth, renderer.autoClear]);
+        else rows.push(['bokeh', 'draw', object.material === bokeh.materialBokeh,
+            bokehUniforms.tColor.value.name, bokehUniforms.nearClip.value, bokehUniforms.farClip.value]);
+    };
+    bokehCamera.near = 0.25;
+    bokehCamera.far = 64;
+    bokeh.render(renderer, write, read);
+    rows.push(['bokeh', 'restored', bokehScene.overrideMaterial === null, renderer.autoClear,
+        rgba(renderer.clearColor), renderer.clearAlpha]);
+    bokeh.renderToScreen = true;
+    bokeh.render(renderer, write, read);
+    for (const [resource, label] of [[bokehTarget, 'target'], [bokeh._materialDepth, 'depth material'],
+        [bokeh.materialBokeh, 'bokeh material']]) track(resource, label);
+    const originalBokehDispose = bokeh._fsQuad.dispose;
+    bokeh._fsQuad.dispose = function () {
+        rows.push(['bokeh', 'dispose', 'quad']);
+        return originalBokehDispose.call(this);
+    };
+    bokeh.dispose();
+}
+
+{
+    const RenderPixelatedPass = await load('RenderPixelatedPass');
+    renderer.label = 'pixelated';
+    const previousOverride = { id: 'previous' };
+    const scene = { overrideMaterial: previousOverride };
+    const camera = {};
+    const pass = new RenderPixelatedPass(3, scene, camera, { normalEdgeStrength: 0, depthEdgeStrength: 0.625 });
+    const beauty = pass._beautyRenderTarget, normal = pass._normalRenderTarget;
+    beauty.texture.name = 'beauty';
+    normal.texture.name = 'normal';
+    rows.push(['pixelated', 'initial', pass.isPass, pass.needsSwap, pass.pixelSize, pass.scene === scene,
+        pass.camera === camera, pass.normalEdgeStrength, pass.depthEdgeStrength,
+        beauty.texture.minFilter, beauty.texture.magFilter, beauty.texture.type, beauty.depthTexture.isDepthTexture,
+        normal.texture.minFilter, normal.texture.magFilter, normal.texture.type, normal.depthTexture,
+        pass._normalMaterial.isMeshNormalMaterial, pass._fsQuad.material === pass.pixelatedMaterial]);
+    const resolution = () => {
+        const { x, y, z, w } = pass.pixelatedMaterial.uniforms.resolution.value;
+        rows.push(['pixelated', 'size', pass.pixelSize, pass._resolution.x, pass._resolution.y,
+            beauty.width, beauty.height, normal.width, normal.height, x, y, z, w]);
+    };
+    pass.setSize(13, 7);
+    resolution();
+    pass.setPixelSize(4);
+    resolution();
+    pass.setPixelSize(0);
+    const empty = pass.pixelatedMaterial.uniforms.resolution.value;
+    rows.push(['pixelated', 'zero pixel size', empty.x, empty.y, empty.z === Infinity, empty.w === Infinity]);
+    pass.setPixelSize(4);
+    renderer.render = (object, usedCamera) => {
+        if (object === scene) {
+            rows.push(['pixelated', 'scene', object.overrideMaterial === previousOverride,
+                object.overrideMaterial === pass._normalMaterial, usedCamera === camera]);
+        } else {
+            const u = object.material.uniforms;
+            rows.push(['pixelated', 'draw', u.tDiffuse.value.name, u.tDepth.value === beauty.depthTexture,
+                u.tNormal.value.name, u.normalEdgeStrength.value, u.depthEdgeStrength.value]);
+        }
+    };
+    pass.clear = true;
+    pass.render(renderer, write, read);
+    rows.push(['pixelated', 'restored', scene.overrideMaterial === previousOverride]);
+    pass.renderToScreen = true;
+    pass.normalEdgeStrength = 0.125;
+    pass.depthEdgeStrength = 0;
+    pass.render(renderer, write, read);
+    rows.push(['pixelated', 'restored', scene.overrideMaterial === previousOverride]);
+
+    for (const [resource, name] of [[beauty, 'beauty'], [normal, 'normal'],
+        [pass.pixelatedMaterial, 'pixelated material'], [pass._normalMaterial, 'normal material']]) track(resource, name);
+    const quad = pass._fsQuad;
+    const original = quad.dispose;
+    quad.dispose = function () {
+        rows.push(['pixelated', 'dispose', 'quad']);
+        return original.call(this);
+    };
+    pass.dispose();
+}
+
+{
+    const [GlitchPass, CubeTexturePass] = await Promise.all(['GlitchPass', 'CubeTexturePass'].map(load));
+    renderer.label = 'glitch';
+    const restoreRandom = Math.random;
+    let cursor = 0;
+    Math.random = () => (++cursor % 64) / 64;
+    const quantize = value => Math.round(value * 1e8);
+    try {
+        const glitch = new GlitchPass(2);
+        const texture = glitch._heightMap, image = texture.image;
+        rows.push(['glitch', 'initial', glitch.needsSwap, glitch.goWild, glitch._curF, glitch._randX,
+            texture.format, texture.type, texture.version, image.width, image.height,
+            texture === glitch.uniforms.tDisp.value, Array.from(image.data, quantize), cursor]);
+        renderer.render = mesh => {
+            const uniforms = mesh.material.uniforms;
+            rows.push(['glitch', 'draw', uniforms.tDiffuse.value.name, uniforms.byp.value,
+                ...['seed','amount','angle','seed_x','seed_y','distortion_x','distortion_y']
+                    .map(name => quantize(uniforms[name].value)), glitch._curF, glitch._randX, cursor]);
+        };
+        glitch.clear = true;
+        glitch.render(renderer, write, read);
+        glitch.render(renderer, write, read);
+        glitch._curF = glitch._randX - 1;
+        glitch.renderToScreen = true;
+        glitch.render(renderer, write, read);
+        glitch.render(renderer, write, read);
+        glitch.goWild = 1;
+        glitch.render(renderer, write, read);
+        const quad = glitch._fsQuad;
+        const oldDispose = quad.dispose;
+        for (const [resource, label] of [[glitch.material, 'material'], [texture, 'texture']]) {
+            resource.addEventListener('dispose', () => rows.push(['glitch', 'dispose', label]));
+        }
+        quad.dispose = function() { rows.push(['glitch', 'dispose', 'quad']); return oldDispose.call(this); };
+        glitch.dispose();
+    } finally {
+        Math.random = restoreRandom;
+    }
+
+    renderer.label = 'cubetexture';
+    const camera = new THREE.PerspectiveCamera(64, 2, 0.5, 20);
+    camera.matrixWorld.makeRotationY(Math.PI);
+    const texture = new THREE.CubeTexture();
+    const cube = new CubeTexturePass(camera, texture, 0.5);
+    const mesh = cube._cubeMesh, material = mesh.material;
+    const descriptor = Object.getOwnPropertyDescriptor(material, 'envMap');
+    rows.push(['cubetexture', 'initial', cube.needsSwap, cube.opacity, material.depthTest, material.depthWrite,
+        material.side, cube._cubeScene.children[0] === mesh, descriptor.enumerable, descriptor.configurable,
+        material.envMap === material.uniforms.tCube.value]);
+    renderer.render = (scene, camera) => {
+        rows.push(['cubetexture', 'draw', scene === cube._cubeScene, camera === cube._cubeCamera,
+            renderer.autoClear, material.uniforms.tFlip.value, material.uniforms.opacity.value, material.transparent,
+            material.envMap === texture, camera.projectionMatrix.equals(cube.camera.projectionMatrix),
+            quantize(camera.quaternion.y), quantize(camera.quaternion.w)]);
+    };
+    cube.clear = true;
+    cube.render(renderer, write, read);
+    rows.push(['cubetexture', 'after', renderer.autoClear]);
+    texture.isRenderTargetTexture = true;
+    cube.opacity = 1;
+    cube.renderToScreen = true;
+    cube.render(renderer, write, read);
+    for (const [resource, label] of [[mesh.geometry, 'geometry'], [material, 'material']]) {
+        resource.addEventListener('dispose', () => rows.push(['cubetexture', 'dispose', label]));
+    }
+    cube.dispose();
+}
 
 if (probe === '--oracle-only') {
     console.log(JSON.stringify(rows));

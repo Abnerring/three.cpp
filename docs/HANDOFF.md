@@ -1,3 +1,9 @@
+# 2026-12-01 传统 Vulkan 的景深、立方体贴图、故障、LUT 和像素化
+
+移植 BokehPass、CubeTexturePass、GlitchPass、LUTPass 和 RenderPixelatedPass。保留上游着色器和渲染顺序。LUTPass 复用 ShaderPass，CubeTexturePass 复用 ShaderLib，GlitchPass 按上游顺序生成位移纹理和触发随机数。
+
+后处理差分共 230 条。五个 Pass 的像素场景通过 Windows Vulkan 验证层检查。9 项 CTest 通过。审计剩余 301 个缺失扩展，其中 9 个属于传统后处理。
+
 # 2026-12-01 传统 Vulkan 后处理的叠加、残影、半色调与过渡
 
 移植 BloomPass、AfterimagePass、HalftonePass 和 RenderTransitionPass，保留上游 GLSL 和 Pass 的渲染顺序、缓冲交换、uniform 更新及资源释放。AfterimagePass 通过原生宿主读取 window，缺少该绑定时与上游一样抛出 ReferenceError。

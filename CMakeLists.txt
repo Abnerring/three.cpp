@@ -707,16 +707,21 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/shaders/OutputShader.cpp
         examples/jsm/postprocessing/AfterimagePass.cpp
         examples/jsm/postprocessing/BloomPass.cpp
+        examples/jsm/postprocessing/BokehPass.cpp
         examples/jsm/postprocessing/ClearPass.cpp
+        examples/jsm/postprocessing/CubeTexturePass.cpp
         examples/jsm/postprocessing/DotScreenPass.cpp
         examples/jsm/postprocessing/EffectComposer.cpp
         examples/jsm/postprocessing/FilmPass.cpp
         examples/jsm/postprocessing/FXAAPass.cpp
+        examples/jsm/postprocessing/GlitchPass.cpp
         examples/jsm/postprocessing/HalftonePass.cpp
+        examples/jsm/postprocessing/LUTPass.cpp
         examples/jsm/postprocessing/MaskPass.cpp
         examples/jsm/postprocessing/OutputPass.cpp
         examples/jsm/postprocessing/Pass.cpp
         examples/jsm/postprocessing/RenderPass.cpp
+        examples/jsm/postprocessing/RenderPixelatedPass.cpp
         examples/jsm/postprocessing/RenderTransitionPass.cpp
         examples/jsm/postprocessing/SavePass.cpp
         examples/jsm/postprocessing/ShaderPass.cpp

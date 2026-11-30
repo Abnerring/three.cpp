@@ -1,19 +1,27 @@
+#include "cameras/PerspectiveCamera.h"
 #include "constants.h"
 #include "core/JSGlobal.h"
 #include "math/Color.h"
 #include "math/Vector2.h"
 #include "postprocessing/AfterimagePass.h"
 #include "postprocessing/BloomPass.h"
+#include "postprocessing/BokehPass.h"
 #include "postprocessing/ClearPass.h"
+#include "postprocessing/CubeTexturePass.h"
 #include "postprocessing/DotScreenPass.h"
 #include "postprocessing/FXAAPass.h"
 #include "postprocessing/FilmPass.h"
+#include "postprocessing/GlitchPass.h"
 #include "postprocessing/HalftonePass.h"
+#include "postprocessing/LUTPass.h"
 #include "postprocessing/OutputPass.h"
+#include "postprocessing/RenderPixelatedPass.h"
 #include "postprocessing/RenderTransitionPass.h"
 #include "postprocessing/SavePass.h"
 #include "postprocessing/TexturePass.h"
 #include "renderers/WebGLRenderTarget.h"
+#include "textures/CubeTexture.h"
+#include "textures/Data3DTexture.h"
 
 #include <cmath>
 #include <iostream>
@@ -258,6 +266,280 @@ void traceExtendedPasses(JSValue renderer, const JSValue& rows, const JSValue& w
     track(b, renderer, rows, "b");
     call(transition, "dispose");
 }
+void traceLut(JSValue renderer, const JSValue& rows, const JSValue& write, const JSValue& read) {
+    renderer.set("label", "lut");
+    auto lut = nativeLUTPassConstructor().construct();
+    const auto pushLut = [&](const char* label, const JSValue& expected) {
+        row(rows, {"lut", label, lut.get("lut").strictEquals(expected), uniform(lut, "lutSize"), lut.get("intensity")});
+    };
+    pushLut("default", nullptr);
+    const auto texture = nativeData3DTextureConstructor().construct({nullptr, 8, 8, 8});
+    auto optionsPrototype = JSValue::object();
+    optionsPrototype.set("intensity", 0);
+    auto options = JSValue::object();
+    options.setPrototype(optionsPrototype);
+    options.set("lut", texture);
+    const auto suppliedLut = nativeLUTPassConstructor().construct({options});
+    row(rows, {"lut", "options", suppliedLut.get("lut").strictEquals(texture), uniform(suppliedLut, "lutSize"),
+        suppliedLut.get("intensity"), suppliedLut.instanceOf(nativeLUTPassConstructor()), suppliedLut.get("material").get("name")});
+    lut.set("lut", texture);
+    texture.get("image").set("width", 16);
+    lut.set("lut", texture);
+    pushLut("same texture", texture);
+    lut.set("lut", nullptr);
+    lut.set("intensity", 0.25);
+    pushLut("cleared", nullptr);
+    lut.set("lut", texture);
+    pushLut("rebound", texture);
+
+    renderer.set("render", JSValue::function(+[](const JSValue&, const Args& args, const Args& captured) -> JSValue {
+        const auto material = args.at(0).get("material");
+        row(captured.at(0), {"lut", "draw", uniform(material, "tDiffuse").get("name"), uniform(material, "lutSize")});
+        return {};
+    }, {rows}));
+    lut.set("clear", true);
+    call(lut, "render", {renderer, write, read});
+    lut.set("renderToScreen", true);
+    call(lut, "render", {renderer, write, read});
+    trackDispose(lut, rows, "lut");
+    call(suppliedLut, "dispose");
+}
+void traceBokeh(JSValue renderer, const JSValue& rows, const JSValue& write, const JSValue& read) {
+    renderer.set("label", "bokeh");
+    auto bokehScene = JSValue::object();
+    bokehScene.set("overrideMaterial", JSValue::object());
+    auto bokehCamera = JSValue::object();
+    bokehCamera.set("aspect", 3);
+    bokehCamera.set("near", 0.125);
+    bokehCamera.set("far", 32);
+    JSValue missingParams;
+    try { nativeBokehPassConstructor().construct({bokehScene, bokehCamera}); }
+    catch (const JSTypeError&) { missingParams = "TypeError"; }
+    row(rows, {"bokeh", "missing params", missingParams});
+    auto bokehParams = JSValue::object();
+    bokehParams.set("focus", JSValue(0));
+    bokehParams.set("aperture", 0.5);
+    auto bokeh = nativeBokehPassConstructor().construct({bokehScene, bokehCamera, bokehParams});
+    const auto bokehTarget = bokeh.get("_renderTargetDepth");
+    const auto bokehDepthTexture = bokehTarget.get("texture");
+    const auto bokehDepthMaterial = bokeh.get("_materialDepth");
+    const auto bokehMaterial = bokeh.get("materialBokeh");
+    row(rows, {"bokeh", "initial", bokeh.get("needsSwap"),
+        bokehTarget.get("width"), bokehTarget.get("height"), bokehDepthTexture.get("type"),
+        bokehDepthTexture.get("minFilter"), bokehDepthTexture.get("magFilter"), bokehTarget.get("depthBuffer"),
+        bokehDepthMaterial.get("depthPacking"), bokehDepthMaterial.get("blending"),
+        bokeh.get("uniforms").strictEquals(bokehMaterial.get("uniforms")),
+        uniform(bokeh, "tDepth").strictEquals(bokehDepthTexture),
+        uniform(bokeh, "focus"), uniform(bokeh, "aperture"), uniform(bokeh, "maxblur"),
+        uniform(bokeh, "aspect"), uniform(bokeh, "nearClip"), uniform(bokeh, "farClip")});
+    call(bokeh, "setSize", {16, 8});
+    row(rows, {"bokeh", "size", bokehTarget.get("width"), bokehTarget.get("height"), uniform(bokeh, "aspect")});
+    renderer.set("autoClear", true);
+    renderer.set("setClearAlpha", JSValue::function(+[](const JSValue& self, const Args& args, const Args& captured) -> JSValue {
+        auto receiver = self;
+        receiver.set("clearAlpha", args.at(0));
+        row(captured[0], {self.get("label"), "set alpha", args.at(0)});
+        return {};
+    }, {rows}));
+    renderer.set("render", JSValue::function(+[](const JSValue& self, const Args& args, const Args& captured) -> JSValue {
+        const auto object = args.at(0);
+        const auto pass = captured[3];
+        if (object.strictEquals(captured[1]))
+            row(captured[0], {"bokeh", "depth", args.at(1).strictEquals(captured[2]),
+                object.get("overrideMaterial").strictEquals(pass.get("_materialDepth")), self.get("autoClear")});
+        else
+            row(captured[0], {"bokeh", "draw", object.get("material").strictEquals(pass.get("materialBokeh")),
+                uniform(pass, "tColor").get("name"), uniform(pass, "nearClip"), uniform(pass, "farClip")});
+        return {};
+    }, {rows, bokehScene, bokehCamera, bokeh}));
+    bokehCamera.set("near", 0.25);
+    bokehCamera.set("far", 64);
+    call(bokeh, "render", {renderer, write, read});
+    row(rows, {"bokeh", "restored", bokehScene.get("overrideMaterial").isNull(), renderer.get("autoClear"),
+        rgb(renderer.get("clearColor")), renderer.get("clearAlpha")});
+    bokeh.set("renderToScreen", true);
+    call(bokeh, "render", {renderer, write, read});
+    track(bokehTarget, renderer, rows, "target");
+    track(bokehDepthMaterial, renderer, rows, "depth material");
+    track(bokehMaterial, renderer, rows, "bokeh material");
+    auto bokehQuad = bokeh.get("_fsQuad");
+    bokehQuad.set("dispose", JSValue::function(+[](const JSValue& self, const Args&, const Args& captured) {
+        row(captured[0], {"bokeh", "dispose", "quad"});
+        return captured[1].call(self);
+    }, {rows, bokehQuad.get("dispose")}));
+    call(bokeh, "dispose");
+}
+
+void traceRenderPixelatedPass(JSValue renderer, const JSValue& rows, const JSValue& write, const JSValue& read) {
+    renderer.set("label", "pixelated");
+    const auto previousOverride = JSValue::object();
+    auto scene = JSValue::object();
+    scene.set("overrideMaterial", previousOverride);
+    const auto camera = JSValue::object();
+    auto options = JSValue::object();
+    options.set("normalEdgeStrength", JSValue(0));
+    options.set("depthEdgeStrength", 0.625);
+    auto pass = nativeRenderPixelatedPassConstructor().construct({3, scene, camera, options});
+    const auto beauty = pass.get("_beautyRenderTarget"), normal = pass.get("_normalRenderTarget");
+    const auto beautyTexture = beauty.get("texture"), normalTexture = normal.get("texture");
+    beauty.get("texture").set("name", "beauty");
+    normal.get("texture").set("name", "normal");
+    const auto normalMaterial = pass.get("_normalMaterial");
+    const auto material = pass.get("pixelatedMaterial");
+    row(rows, {"pixelated", "initial", pass.get("isPass"), pass.get("needsSwap"), pass.get("pixelSize"),
+        pass.get("scene").strictEquals(scene), pass.get("camera").strictEquals(camera),
+        pass.get("normalEdgeStrength"), pass.get("depthEdgeStrength"), beautyTexture.get("minFilter"),
+        beautyTexture.get("magFilter"), beautyTexture.get("type"), beauty.get("depthTexture").get("isDepthTexture"),
+        normalTexture.get("minFilter"), normalTexture.get("magFilter"), normalTexture.get("type"), normal.get("depthTexture"),
+        normalMaterial.get("isMeshNormalMaterial"), pass.get("_fsQuad").get("material").strictEquals(material)});
+    const auto resolution = [&] {
+        const auto vector = uniform(material, "resolution");
+        const auto full = pass.get("_resolution");
+        row(rows, {"pixelated", "size", pass.get("pixelSize"), full.get("x"), full.get("y"),
+            beauty.get("width"), beauty.get("height"), normal.get("width"), normal.get("height"),
+            vector.get("x"), vector.get("y"), vector.get("z"), vector.get("w")});
+    };
+    call(pass, "setSize", {13, 7});
+    resolution();
+    call(pass, "setPixelSize", {4});
+    resolution();
+    call(pass, "setPixelSize", {JSValue(0)});
+    const auto empty = uniform(material, "resolution");
+    row(rows, {"pixelated", "zero pixel size", empty.get("x"), empty.get("y"),
+        std::isinf(empty.get("z").toNumber()) && empty.get("z").toNumber() > 0,
+        std::isinf(empty.get("w").toNumber()) && empty.get("w").toNumber() > 0});
+    call(pass, "setPixelSize", {4});
+
+    renderer.set("render", JSValue::function(+[](const JSValue&, const Args& args, const Args& captured) -> JSValue {
+        const auto object = args.at(0);
+        if (object.strictEquals(captured[1])) {
+            const auto overrideMaterial = object.get("overrideMaterial");
+            row(captured[0], {"pixelated", "scene", overrideMaterial.strictEquals(captured[2]),
+                overrideMaterial.strictEquals(captured[3]), args.at(1).strictEquals(captured[4])});
+        } else {
+            const auto material = object.get("material");
+            row(captured[0], {"pixelated", "draw", uniform(material, "tDiffuse").get("name"),
+                uniform(material, "tDepth").strictEquals(captured[5].get("depthTexture")),
+                uniform(material, "tNormal").get("name"), uniform(material, "normalEdgeStrength"),
+                uniform(material, "depthEdgeStrength")});
+        }
+        return {};
+    }, {rows, scene, previousOverride, normalMaterial, camera, beauty}));
+    pass.set("clear", true);
+    call(pass, "render", {renderer, write, read});
+    row(rows, {"pixelated", "restored", scene.get("overrideMaterial").strictEquals(previousOverride)});
+    pass.set("renderToScreen", true);
+    pass.set("normalEdgeStrength", 0.125);
+    pass.set("depthEdgeStrength", JSValue(0));
+    call(pass, "render", {renderer, write, read});
+    row(rows, {"pixelated", "restored", scene.get("overrideMaterial").strictEquals(previousOverride)});
+
+    track(beauty, renderer, rows, "beauty");
+    track(normal, renderer, rows, "normal");
+    track(material, renderer, rows, "pixelated material");
+    track(normalMaterial, renderer, rows, "normal material");
+    auto quad = pass.get("_fsQuad");
+    quad.set("dispose", JSValue::function(+[](const JSValue& self, const Args&, const Args& captured) {
+        row(captured[0], {"pixelated", "dispose", "quad"});
+        return captured[1].call(self);
+    }, {rows, quad.get("dispose")}));
+    call(pass, "dispose");
+}
+
+void traceGlitchAndCube(JSValue renderer, const JSValue& rows, const JSValue& write, const JSValue& read) {
+    const Args draw{renderer, write, read};
+    const auto quantize = [](const JSValue& value) { return std::round(value.toNumber() * 1e8); };
+    renderer.set("label", "glitch");
+    auto math = nativeGlobalBinding("Math");
+    const auto restoreRandom = math.getOwnPropertyDescriptor("random");
+    auto counter = JSValue::object();
+    counter.set("cursor", 0);
+    math.set("random", JSValue::function(+[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+        auto state = captures[0];
+        const int cursor = static_cast<int>(state.get("cursor").toNumber()) + 1;
+        state.set("cursor", cursor);
+        return (cursor % 64) / 64.0;
+    }, {counter}));
+    try {
+        auto glitch = nativeGlitchPassConstructor().construct({2});
+        const auto texture = glitch.get("_heightMap");
+        const auto image = texture.get("image");
+        const auto data = image.get("data");
+        Args texels;
+        for (int i = 0; i < data.get("length").toNumber(); ++i) texels.emplace_back(quantize(data.get(JSValue(i))));
+        row(rows, {"glitch", "initial", glitch.get("needsSwap"), glitch.get("goWild"), glitch.get("_curF"),
+            glitch.get("_randX"), texture.get("format"), texture.get("type"), texture.get("version"),
+            image.get("width"), image.get("height"), texture.strictEquals(uniform(glitch, "tDisp")),
+            array(texels), counter.get("cursor")});
+        renderer.set("render", JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+            const auto material = args.at(0).get("material");
+            Args trace{"glitch", "draw", uniform(material, "tDiffuse").get("name"), uniform(material, "byp")};
+            for (const auto* name : {"seed", "amount", "angle", "seed_x", "seed_y", "distortion_x", "distortion_y"}) {
+                trace.emplace_back(std::round(uniform(material, name).toNumber() * 1e8));
+            }
+            const auto& glitch = captures[1];
+            trace.insert(trace.end(), {glitch.get("_curF"), glitch.get("_randX"), captures[2].get("cursor")});
+            row(captures[0], trace);
+            return {};
+        }, {rows, glitch, counter}));
+        glitch.set("clear", true);
+        call(glitch, "render", draw);
+        call(glitch, "render", draw);
+        glitch.set("_curF", glitch.get("_randX").toNumber() - 1);
+        glitch.set("renderToScreen", true);
+        call(glitch, "render", draw);
+        call(glitch, "render", draw);
+        glitch.set("goWild", 1);
+        call(glitch, "render", draw);
+        track(glitch.get("material"), renderer, rows, "material");
+        track(texture, renderer, rows, "texture");
+        auto quad = glitch.get("_fsQuad");
+        quad.set("dispose", JSValue::function(+[](const JSValue& self, const Args&, const Args& captures) -> JSValue {
+            row(captures[0], {"glitch", "dispose", "quad"});
+            return captures[1].call(self);
+        }, {rows, quad.get("dispose")}));
+        call(glitch, "dispose");
+    } catch (...) {
+        math.defineProperty("random", *restoreRandom);
+        throw;
+    }
+    math.defineProperty("random", *restoreRandom);
+
+    renderer.set("label", "cubetexture");
+    const auto camera = nativePerspectiveCameraConstructor().construct({64, 2, 0.5, 20});
+    call(camera.get("matrixWorld"), "makeRotationY", {math.get("PI")});
+    auto texture = nativeCubeTextureConstructor().construct();
+    auto cube = nativeCubeTexturePassConstructor().construct({camera, texture, 0.5});
+    const auto mesh = cube.get("_cubeMesh");
+    const auto material = mesh.get("material");
+    const auto descriptor = material.getOwnPropertyDescriptor("envMap");
+    row(rows, {"cubetexture", "initial", cube.get("needsSwap"), cube.get("opacity"), material.get("depthTest"),
+        material.get("depthWrite"), material.get("side"), cube.get("_cubeScene").get("children").get("0").strictEquals(mesh),
+        descriptor->enumerable.value_or(false), descriptor->configurable.value_or(false),
+        material.get("envMap").strictEquals(uniform(material, "tCube"))});
+    renderer.set("render", JSValue::function(+[](const JSValue& self, const Args& args, const Args& captures) -> JSValue {
+        const auto& cube = captures[1];
+        const auto material = cube.get("_cubeMesh").get("material");
+        const auto camera = args.at(1);
+        const auto rotor = camera.get("quaternion");
+        row(captures[0], {"cubetexture", "draw", args.at(0).strictEquals(cube.get("_cubeScene")),
+            camera.strictEquals(cube.get("_cubeCamera")), self.get("autoClear"), uniform(material, "tFlip"),
+            uniform(material, "opacity"), material.get("transparent"), material.get("envMap").strictEquals(captures[2]),
+            call(camera.get("projectionMatrix"), "equals", {cube.get("camera").get("projectionMatrix")}),
+            std::round(rotor.get("y").toNumber() * 1e8), std::round(rotor.get("w").toNumber() * 1e8)});
+        return {};
+    }, {rows, cube, texture}));
+    cube.set("clear", true);
+    call(cube, "render", draw);
+    row(rows, {"cubetexture", "after", renderer.get("autoClear")});
+    texture.set("isRenderTargetTexture", true);
+    cube.set("opacity", 1);
+    cube.set("renderToScreen", true);
+    call(cube, "render", draw);
+    track(mesh.get("geometry"), renderer, rows, "geometry");
+    track(material, renderer, rows, "material");
+    call(cube, "dispose");
+}
 } // namespace
 
 int main() {
@@ -357,6 +639,10 @@ int main() {
         trackDispose(dot, rows, "dot");
 
         traceExtendedPasses(renderer, rows, write, read);
+        traceLut(renderer, rows, write, read);
+        traceBokeh(renderer, rows, write, read);
+        traceRenderPixelatedPass(renderer, rows, write, read);
+        traceGlitchAndCube(renderer, rows, write, read);
         std::cout << call(nativeGlobalBinding("JSON"), "stringify", {rows}).string() << '\n';
     } catch (const std::exception& error) {
         std::cerr << "Postprocessing parity probe failed: " << error.what() << '\n';

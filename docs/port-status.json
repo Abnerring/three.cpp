@@ -201,9 +201,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 635,
+    "partial-unverified": 640,
     "vulkan-port-pending": 290,
-    "missing": 306,
+    "missing": 301,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -217,8 +217,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 306,
-        "partial-unverified": 170,
+        "missing": 301,
+        "partial-unverified": 175,
         "dependency-unverified": 20
       }
     }
@@ -543,7 +543,7 @@
       "path": "examples/jsm/postprocessing",
       "upstreamFiles": 30,
       "moduleCount": 30,
-      "modulesWithCppFiles": 16,
+      "modulesWithCppFiles": 21,
       "verifiedComplete": 0
     },
     {
@@ -30819,11 +30819,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "83f5b2e2d88299de7421a2d45ba2e1161de030e3e3cda952dede955a5df1ea57",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/BokehPass.h",
+      "implementation": "examples/jsm/postprocessing/BokehPass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/BokehPass.h",
       "expectedImplementation": "examples/jsm/postprocessing/BokehPass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "partial-static",
       "verification": {
@@ -30873,11 +30873,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "dc9a1c29017c0676329065bc7a98e202e4bf0249deea50049e890f2742b500f4",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/CubeTexturePass.h",
+      "implementation": "examples/jsm/postprocessing/CubeTexturePass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/CubeTexturePass.h",
       "expectedImplementation": "examples/jsm/postprocessing/CubeTexturePass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "partial-static",
       "verification": {
@@ -31037,11 +31037,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "35a05d79cf84537eb4c68cbbadf575a8195650579384c8b65aeed9349898c25f",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/GlitchPass.h",
+      "implementation": "examples/jsm/postprocessing/GlitchPass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/GlitchPass.h",
       "expectedImplementation": "examples/jsm/postprocessing/GlitchPass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -31091,11 +31091,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "6d9e03e8d9f481880c1f557fcd0ffb5099a56ac659bd7163168dc0c792c73d34",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/LUTPass.h",
+      "implementation": "examples/jsm/postprocessing/LUTPass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/LUTPass.h",
       "expectedImplementation": "examples/jsm/postprocessing/LUTPass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -31253,11 +31253,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "9e7fb11fa5a274b1c50bb501de8f4a8e657216e723321b7b891d155662e7ab38",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/RenderPixelatedPass.h",
+      "implementation": "examples/jsm/postprocessing/RenderPixelatedPass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/RenderPixelatedPass.h",
       "expectedImplementation": "examples/jsm/postprocessing/RenderPixelatedPass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {

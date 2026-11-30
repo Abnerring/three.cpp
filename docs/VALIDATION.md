@@ -1,3 +1,9 @@
+# 2026-12-01 传统 Vulkan 的景深、立方体贴图、故障、LUT 和像素化
+
+- 230 条后处理差分记录与固定版 three.js 一致，本轮新增 93 条。覆盖深度和法线覆盖材质、LUT 的纹理身份缓存、故障随机数顺序、立方体贴图的相机朝向、目标尺寸及资源释放。
+- Windows Vulkan 像素检查覆盖 Bokeh 合焦和离焦、旋转相机选择相反的立方体面、Glitch 强效果和旁路、3D LUT 插值和透明度保留、低分辨率块及深度边缘。Bokeh 测试把近裁剪面放在更靠近焦平面的位置，以减小上游半浮点深度附件的量化误差。
+- 9 项 CTest 和 Khronos Vulkan 验证层检查通过。审计共 1,251 项，扩展缺失 301 项，AST 解析错误为 0。日志位于 D:/Temp/surui/threecpp-postprocessing-depth-ctest.log 和 threecpp-postprocessing-depth-vvl-final.log。
+
 # 2026-12-01 传统 Vulkan 的叠加、残影、半色调与过渡
 
 - 137 条后处理差分记录与固定版 three.js 一致，本轮新增 56 条。
