@@ -1,3 +1,9 @@
+# 2026-12-01 传统 Vulkan 多采样深度和模板解析
+
+- Windows CMake 构建通过。新增 GPU 测试覆盖四倍 MSAA 目标的深度纹理采样、单采样模板清除和比较，以及打包深度和模板 renderbuffer 的四倍解析后模板比较。八组已有回归通过。此次 GPU 测试未启用 Vulkan 验证层。
+- 上一轮透射提交的完整核心 CTest 已通过。固定上游审计及五项审计测试通过，清单维持 1,251 个模块。
+- 构建和回归日志位于 D:/Temp/surui/threecpp-depthresolve-{build-c,gpu-final,regression}.log。
+
 # 2026-12-01 传统 Vulkan 多重采样与透射
 
 - Windows CMake 构建通过。七组 GPU CTest 通过，覆盖单面和双面透射、两次解析间的纹理采样、四倍颜色解析、默认帧缓冲像素读回，以及光照、渲染目标、深度纹理、VSM、环境背景和 PMREM 回归。

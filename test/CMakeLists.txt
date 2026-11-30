@@ -3865,6 +3865,11 @@ if(TARGET threecpp_vulkan AND THREECPP_NATIVE_ESSL)
     target_link_libraries(VulkanManagedTransmissionTests PRIVATE threecpp::vulkan)
     add_test(NAME threecpp.vulkan-managed-transmission COMMAND VulkanManagedTransmissionTests)
     set_tests_properties(threecpp.vulkan-managed-transmission PROPERTIES LABELS "Vulkan;GPU" TIMEOUT 300)
+
+    add_executable(VulkanManagedDepthResolveTests unit/src/renderers/VulkanManagedDepthResolve.tests.cpp)
+    target_link_libraries(VulkanManagedDepthResolveTests PRIVATE threecpp::vulkan)
+    add_test(NAME threecpp.vulkan-managed-depth-resolve COMMAND VulkanManagedDepthResolveTests)
+    set_tests_properties(threecpp.vulkan-managed-depth-resolve PROPERTIES LABELS "Vulkan;GPU" TIMEOUT 300)
 endif()
 
 add_executable(CubeDepthRenderTargetParityProbe unit/utils/parity/CubeDepthRenderTargetParityProbe.cpp)

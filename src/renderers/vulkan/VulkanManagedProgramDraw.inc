@@ -186,6 +186,25 @@ static VkFormat managedFloatVertexFormat(unsigned components) {
     default: throw std::invalid_argument("Invalid managed floating vertex shape");
     }
 }
+static VkStencilOp managedStencilOperation(std::uint32_t operation) {
+    switch (operation) {
+    case 0: return VK_STENCIL_OP_ZERO;
+    case 0x1e00: return VK_STENCIL_OP_KEEP;
+    case 0x1e01: return VK_STENCIL_OP_REPLACE;
+    case 0x1e02: return VK_STENCIL_OP_INCREMENT_AND_CLAMP;
+    case 0x1e03: return VK_STENCIL_OP_DECREMENT_AND_CLAMP;
+    case 0x150a: return VK_STENCIL_OP_INVERT;
+    case 0x8507: return VK_STENCIL_OP_INCREMENT_AND_WRAP;
+    case 0x8508: return VK_STENCIL_OP_DECREMENT_AND_WRAP;
+    default: throw std::logic_error("Invalid managed stencil operation");
+    }
+}
+static VkStencilOpState managedStencilFace(const NativeStencilState& state) {
+    return {managedStencilOperation(state.fail), managedStencilOperation(state.pass),
+        managedStencilOperation(state.depthFail), managedTextureCompare(state.func),
+        state.compareMask & 0xffu, state.writeMask & 0xffu,
+        std::uint32_t(std::clamp(state.reference, 0, 255))};
+}
 VkPipeline managedProgramPipeline(const ManagedProgramDrawSnapshot& draw, ManagedProgramGpu& gpu,
         std::uint32_t mode, const std::vector<VkVertexInputBindingDescription>& bindings,
         const std::vector<VkVertexInputAttributeDescription>& attributes) {
@@ -198,7 +217,9 @@ VkPipeline managedProgramPipeline(const ManagedProgramDrawSnapshot& draw, Manage
     raster.depthBiasConstantFactor = float(state.polygonOffsetUnits);
     raster.depthBiasSlopeFactor = float(state.polygonOffsetFactor);
     VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    depth.depthTestEnable = state.depthTest; depth.depthWriteEnable = state.depthWrite;
+    const bool hasDepth = !active->managedAttachment || (active->managedDepthAttachments & VK_IMAGE_ASPECT_DEPTH_BIT);
+    depth.depthTestEnable = hasDepth && state.depthTest;
+    depth.depthWriteEnable = hasDepth && state.depthWrite;
     VkPipelineColorBlendAttachmentState blend{};
     VkPipelineColorBlendStateCreateInfo color{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
     color.attachmentCount = 1; color.pAttachments = &blend;
@@ -217,6 +238,11 @@ VkPipeline managedProgramPipeline(const ManagedProgramDrawSnapshot& draw, Manage
             VK_COMPARE_OP_LESS_OR_EQUAL, VK_COMPARE_OP_GREATER, VK_COMPARE_OP_NOT_EQUAL,
             VK_COMPARE_OP_GREATER_OR_EQUAL, VK_COMPARE_OP_ALWAYS};
         depth.depthCompareOp = compare[state.nativeDepthFunc - 0x0200];
+        if (state.nativeStencilTest && (active->managedDepthAttachments & VK_IMAGE_ASPECT_STENCIL_BIT)) {
+            depth.stencilTestEnable = VK_TRUE;
+            depth.front = managedStencilFace(state.nativeStencilFront);
+            depth.back = managedStencilFace(state.nativeStencilBack);
+        }
         blend.colorWriteMask = state.nativeColorMask & 15;
         blend.blendEnable = state.nativeBlend;
         blend.colorBlendOp = managedBlendEquation(state.nativeEquationRGB);
@@ -258,6 +284,13 @@ VkPipeline managedProgramPipeline(const ManagedProgramDrawSnapshot& draw, Manage
     add(mode); add(active->colorFormat); add(activeRenderPass()); add(raster.cullMode); add(raster.frontFace); add(raster.depthBiasEnable);
     add(raster.depthBiasConstantFactor); add(raster.depthBiasSlopeFactor); add(depth.depthTestEnable);
     add(depth.depthWriteEnable); add(depth.depthCompareOp); add(blend.colorWriteMask); add(blend.blendEnable);
+    add(depth.stencilTestEnable);
+    if (depth.stencilTestEnable) {
+        for (const auto& stencil : {depth.front, depth.back}) {
+            add(stencil.failOp); add(stencil.passOp); add(stencil.depthFailOp); add(stencil.compareOp);
+            add(stencil.compareMask); add(stencil.writeMask); add(stencil.reference);
+        }
+    }
     add(blend.colorBlendOp); add(blend.alphaBlendOp); add(blend.srcColorBlendFactor); add(blend.dstColorBlendFactor);
     add(blend.srcAlphaBlendFactor); add(blend.dstAlphaBlendFactor);
     for (const auto value : color.blendConstants) add(value);

@@ -153,7 +153,8 @@ void check(VkResult result, const char* operation) {
 #define INSTANCE_FUNCTIONS(X)                                                                      \
     X(vkDestroyInstance)                                                                           \
     X(vkEnumeratePhysicalDevices)                                                                  \
-    X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceMemoryProperties)                        \
+    X(vkGetPhysicalDeviceProperties) X(vkGetPhysicalDeviceProperties2)                             \
+    X(vkGetPhysicalDeviceMemoryProperties) X(vkEnumerateDeviceExtensionProperties)                  \
         X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceFormatProperties) X(vkGetPhysicalDeviceImageFormatProperties) X(vkGetPhysicalDeviceFeatures)         \
             X(vkCreateDevice) X(vkGetDeviceProcAddr)
 #define DEVICE_FUNCTIONS(X)                                                                        \
@@ -356,6 +357,25 @@ struct VulkanRenderer::Impl {
     VkQueue queue = VK_NULL_HANDLE;
     std::uint32_t queueFamily = 0;
     VkPhysicalDeviceMemoryProperties memoryProperties{};
+    PFN_vkCreateRenderPass2KHR vkCreateRenderPass2 = nullptr;
+    VkPhysicalDeviceDepthStencilResolveProperties depthStencilResolveProperties{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_STENCIL_RESOLVE_PROPERTIES};
+    static VkImageAspectFlags depthStencilAspects(VkFormat format) {
+        switch (format) {
+        case VK_FORMAT_D16_UNORM:
+        case VK_FORMAT_X8_D24_UNORM_PACK32:
+        case VK_FORMAT_D32_SFLOAT:
+            return VK_IMAGE_ASPECT_DEPTH_BIT;
+        case VK_FORMAT_S8_UINT:
+            return VK_IMAGE_ASPECT_STENCIL_BIT;
+        case VK_FORMAT_D16_UNORM_S8_UINT:
+        case VK_FORMAT_D24_UNORM_S8_UINT:
+        case VK_FORMAT_D32_SFLOAT_S8_UINT:
+            return VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT;
+        default:
+            return 0;
+        }
+    }
     VkFormat depthFormat = VK_FORMAT_UNDEFINED;
     VkRenderPass renderPass = VK_NULL_HANDLE;
     std::map<std::array<std::uint32_t, 3>, VkRenderPass> targetRenderPasses;
@@ -415,6 +435,9 @@ struct VulkanRenderer::Impl {
         bool managedDepthTexture = false;
         VkImageView managedDepthView = VK_NULL_HANDLE;
         std::uint32_t managedDepthMip = 0, managedDepthLayer = 0;
+        VkFormat managedDepthFormat = VK_FORMAT_UNDEFINED;
+        VkImageAspectFlags managedDepthAspects = 0;
+        VkImageAspectFlags managedDepthAttachments = 0;
         std::vector<std::shared_ptr<void>> attachmentOwners;
         std::weak_ptr<TextureResource> sampledTexture;
         VkSampler sampler = VK_NULL_HANDLE;
@@ -775,6 +798,11 @@ struct VulkanRenderer::Impl {
     };
     // Values consumed by pipeline creation, independent of any scene/material
     // representation. Callers sample them at the pipeline selection boundary.
+    struct NativeStencilState {
+        std::uint32_t func = 0x0207, compareMask = ~0u, writeMask = ~0u;
+        std::uint32_t fail = 0x1e00, depthFail = 0x1e00, pass = 0x1e00;
+        std::int32_t reference = 0;
+    };
     struct PipelineState {
         bool depthTest, depthWrite, colorWrite, transparent;
         int blending;
@@ -792,6 +820,8 @@ struct VulkanRenderer::Impl {
         bool nativeCull = true;
         std::uint32_t nativeFrontFace = 0x0901;
         std::uint32_t nativeDepthFunc = 0x0201;
+        bool nativeStencilTest = false;
+        NativeStencilState nativeStencilFront, nativeStencilBack;
         float nativeLineWidth = 1;
     };
     struct TextureUpload {
@@ -998,7 +1028,13 @@ struct VulkanRenderer::Impl {
         VkApplicationInfo application{VK_STRUCTURE_TYPE_APPLICATION_INFO};
         application.pApplicationName = "three.cpp";
         application.pEngineName = "three.cpp";
-        application.apiVersion = VK_API_VERSION_1_1;
+        const auto enumerateVersion = reinterpret_cast<PFN_vkEnumerateInstanceVersion>(
+            api.vkGetInstanceProcAddr(VK_NULL_HANDLE, "vkEnumerateInstanceVersion"));
+        std::uint32_t loaderVersion = VK_API_VERSION_1_0;
+        if (enumerateVersion) check(enumerateVersion(&loaderVersion), "vkEnumerateInstanceVersion");
+        if (loaderVersion < VK_API_VERSION_1_1)
+            throw std::runtime_error("Vulkan 1.1 loader is required");
+        application.apiVersion = std::min(loaderVersion, VK_API_VERSION_1_2);
         std::vector<const char*> layers, extensions;
         VkDebugUtilsMessengerCreateInfoEXT debug{
             VK_STRUCTURE_TYPE_DEBUG_UTILS_MESSENGER_CREATE_INFO_EXT};
@@ -1049,6 +1085,7 @@ struct VulkanRenderer::Impl {
         check(api.vkEnumeratePhysicalDevices(instance, &count, devices.data()),
               "vkEnumeratePhysicalDevices");
         int bestScore = -1;
+        std::uint32_t physicalDeviceVersion = 0;
         for (auto candidate : devices) {
             VkPhysicalDeviceProperties properties{};
             api.vkGetPhysicalDeviceProperties(candidate, &properties);
@@ -1069,6 +1106,7 @@ struct VulkanRenderer::Impl {
                 if (score > bestScore) {
                     bestScore = score;
                     physicalDevice = candidate;
+                    physicalDeviceVersion = properties.apiVersion;
                     queueFamily = i;
                     info.deviceName = properties.deviceName;
                     maxVertexStride = properties.limits.maxVertexInputBindingStride;
@@ -1094,13 +1132,44 @@ struct VulkanRenderer::Impl {
         enabled.largePoints = supported.largePoints;
         largePoints = supported.largePoints == VK_TRUE;
         samplerAnisotropy = supported.samplerAnisotropy == VK_TRUE;
+        const bool coreDepthResolve = application.apiVersion >= VK_API_VERSION_1_2 &&
+                                      physicalDeviceVersion >= VK_API_VERSION_1_2;
+        std::vector<const char*> deviceExtensions;
+        if (!coreDepthResolve) {
+            std::uint32_t extensionCount = 0;
+            check(api.vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extensionCount, nullptr),
+                  "vkEnumerateDeviceExtensionProperties");
+            std::vector<VkExtensionProperties> available(extensionCount);
+            check(api.vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extensionCount, available.data()),
+                  "vkEnumerateDeviceExtensionProperties");
+            const auto has = [&](const char* name) {
+                return std::ranges::any_of(available, [&](const auto& extension) {
+                    return std::strcmp(extension.extensionName, name) == 0;
+                });
+            };
+            if (has(VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME) &&
+                has(VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME)) {
+                deviceExtensions = {VK_KHR_CREATE_RENDERPASS_2_EXTENSION_NAME,
+                                    VK_KHR_DEPTH_STENCIL_RESOLVE_EXTENSION_NAME};
+            }
+        }
         VkDeviceCreateInfo deviceCreate{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
         deviceCreate.pEnabledFeatures = &enabled;
         deviceCreate.queueCreateInfoCount = 1;
         deviceCreate.pQueueCreateInfos = &queueCreate;
+        deviceCreate.enabledExtensionCount = std::uint32_t(deviceExtensions.size());
+        deviceCreate.ppEnabledExtensionNames = deviceExtensions.data();
         check(api.vkCreateDevice(physicalDevice, &deviceCreate, nullptr, &device),
               "vkCreateDevice");
         api.loadDevice(device);
+        if (coreDepthResolve || !deviceExtensions.empty()) {
+            vkCreateRenderPass2 = reinterpret_cast<PFN_vkCreateRenderPass2KHR>(api.vkGetDeviceProcAddr(
+                device, coreDepthResolve ? "vkCreateRenderPass2" : "vkCreateRenderPass2KHR"));
+            if (!vkCreateRenderPass2) throw std::runtime_error("Vulkan render pass 2 entry point is unavailable");
+            VkPhysicalDeviceProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+            properties.pNext = &depthStencilResolveProperties;
+            api.vkGetPhysicalDeviceProperties2(physicalDevice, &properties);
+        }
         api.vkGetDeviceQueue(device, queueFamily, 0, &queue);
         for (auto format : {VK_FORMAT_D32_SFLOAT, VK_FORMAT_D16_UNORM}) {
             VkFormatProperties properties{};
@@ -2639,6 +2708,15 @@ struct VulkanRenderer::Impl {
             VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         attachments[1] = attachments[0];
         attachments[1].format = attachmentDepth;
+        const auto depthAspects = depthStencilAspects(attachmentDepth);
+        if (!(depthAspects & VK_IMAGE_ASPECT_DEPTH_BIT)) {
+            attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            attachments[1].storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        }
+        if (depthAspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
+            attachments[1].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
+            attachments[1].stencilStoreOp = VK_ATTACHMENT_STORE_OP_STORE;
+        }
         attachments[1].initialLayout = attachments[1].finalLayout =
             VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         VkAttachmentReference colorReference{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
@@ -3187,7 +3265,8 @@ struct VulkanRenderer::Impl {
     }
     void clearAttachments(bool clearColorAttachment, bool clearDepthAttachment, const Color& color,
                           HIGH_PRECISION alpha, bool srgb, bool useScissor = true,
-                          std::optional<float> nativeDepthClear = {}) {
+                          std::optional<float> nativeDepthClear = {},
+                          std::optional<std::uint32_t> nativeStencilClear = {}) {
         // Ordinary render targets use working color space. An sRGB attachment
         // performs its transfer in the Vulkan format conversion, as GL storage does.
         srgb = srgb && !renderTarget && active->colorFormat != VK_FORMAT_R16G16B16A16_SFLOAT;
@@ -3204,10 +3283,15 @@ struct VulkanRenderer::Impl {
             attachment.clearValue.color.float32[3] = static_cast<float>(alpha);
             attachments.push_back(attachment);
         }
-        if (clearDepthAttachment && active->depth.image) {
+        const auto depthAspects = active->managedAttachment ? active->managedDepthAspects : depthStencilAspects(depthFormat);
+        const bool clearDepth = clearDepthAttachment && (depthAspects & VK_IMAGE_ASPECT_DEPTH_BIT);
+        const bool clearStencil = nativeStencilClear && (depthAspects & VK_IMAGE_ASPECT_STENCIL_BIT);
+        if (active->depth.image && (clearDepth || clearStencil)) {
             VkClearAttachment attachment{};
-            attachment.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+            if (clearDepth) attachment.aspectMask |= VK_IMAGE_ASPECT_DEPTH_BIT;
+            if (clearStencil) attachment.aspectMask |= VK_IMAGE_ASPECT_STENCIL_BIT;
             attachment.clearValue.depthStencil.depth = nativeDepthClear.value_or(reversedDepth ? 0.0f : 1.0f);
+            attachment.clearValue.depthStencil.stencil = nativeStencilClear.value_or(0);
             attachments.push_back(attachment);
         }
         VkClearRect rect{};

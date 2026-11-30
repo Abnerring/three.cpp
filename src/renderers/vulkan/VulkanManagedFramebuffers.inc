@@ -15,7 +15,7 @@ struct ManagedRenderbufferFormat {
     VkImageUsageFlags usage()const{
         if(aspect==VK_IMAGE_ASPECT_COLOR_BIT)
             return VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-        return VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        return VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     }
 };
 static ManagedRenderbufferFormat managedRenderbufferFormat(std::uint32_t format){
@@ -117,19 +117,14 @@ struct ManagedFramebufferStorage final:VulkanTextureCommands::FramebufferStorage
     }
     const Attachment* color()const{const auto found=attachments.find(0x8ce0);return found==attachments.end()?nullptr:&found->second;}
     const Attachment* depth()const{for(const auto point:{0x8d00u,0x821au})if(const auto found=attachments.find(point);found!=attachments.end())return &found->second;return nullptr;}
+    const Attachment* stencil()const{
+        const auto found=attachments.find(0x8d20);
+        return found==attachments.end()?nullptr:&found->second;
+    }
     std::uint32_t status(std::uint32_t)override{
         if(attachments.empty())return 0x8cd7;
         auto& renderer=owner();
         const auto mipExtent=[](std::uint32_t size,std::uint32_t level){return level<32?std::max(1u,size>>level):1u;};
-        const auto formatAspect=[](VkFormat format)->VkImageAspectFlags{
-            switch(format){
-            case VK_FORMAT_UNDEFINED:return 0;
-            case VK_FORMAT_D16_UNORM:case VK_FORMAT_X8_D24_UNORM_PACK32:case VK_FORMAT_D32_SFLOAT:return VK_IMAGE_ASPECT_DEPTH_BIT;
-            case VK_FORMAT_S8_UINT:return VK_IMAGE_ASPECT_STENCIL_BIT;
-            case VK_FORMAT_D16_UNORM_S8_UINT:case VK_FORMAT_D24_UNORM_S8_UINT:case VK_FORMAT_D32_SFLOAT_S8_UINT:return VK_IMAGE_ASPECT_DEPTH_BIT|VK_IMAGE_ASPECT_STENCIL_BIT;
-            default:return VK_IMAGE_ASPECT_COLOR_BIT;
-            }
-        };
         struct AttachedImage {const void* storage=nullptr;bool texture=false;std::uint32_t level=0,layer=0;};
         const auto sameImage=[](const AttachedImage& a,const AttachedImage& b){return a.storage==b.storage&&a.texture==b.texture&&a.level==b.level&&a.layer==b.layer;};
         AttachedImage depthImage,stencilImage;std::vector<AttachedImage> colorImages;
@@ -180,7 +175,9 @@ struct ManagedFramebufferStorage final:VulkanTextureCommands::FramebufferStorage
                 image={attachment.renderbuffer.get(),false,0,0};format=r.format;imageWidth=r.width;imageHeight=r.height;
                 imageSamples=r.glSamples;
             }else return 0x8cd6;
-            const auto aspect=formatAspect(format);VkFormatFeatureFlags required=0;
+            const auto depthStencilAspect=depthStencilAspects(format);
+            const auto aspect=depthStencilAspect?depthStencilAspect:format!=VK_FORMAT_UNDEFINED?VkImageAspectFlags(VK_IMAGE_ASPECT_COLOR_BIT):0u;
+            VkFormatFeatureFlags required=0;
             if(point>=0x8ce0&&point<0x8d00){
                 if(!(aspect&VK_IMAGE_ASPECT_COLOR_BIT))return 0x8cd6;
                 // These sized texture formats are not color-renderable in
@@ -213,15 +210,20 @@ struct ManagedFramebufferStorage final:VulkanTextureCommands::FramebufferStorage
     }
     std::shared_ptr<GpuTarget> target(){
         auto& r=owner();if(status(0x8d40)!=0x8cd5)throw std::invalid_argument("Native Vulkan framebuffer is incomplete");
-        if(attachments.contains(0x8d20))throw std::logic_error("Native Vulkan framebuffer stencil execution is not implemented");
         if(!color())throw std::logic_error("Native framebuffer rendering requires COLOR_ATTACHMENT0");
-        const auto& c=*color();const auto storage=c.texture;const auto d=depth();
+        const auto& c=*color();const auto storage=c.texture;
+        const auto depthAttachment=depth();
+        const auto stencilAttachment=stencil();
+        // WebGL completeness requires both attachment points to select the same
+        // image when depth and stencil are used together. Vulkan binds it once.
+        const auto d=depthAttachment?depthAttachment:stencilAttachment;
         const auto colorTexture=storage?storage->resource:TextureRef{};
         const auto colorRenderbuffer=c.renderbuffer?c.renderbuffer->image:std::shared_ptr<ManagedRenderbufferImage>{};
         const auto depthImage=d&&d->renderbuffer?d->renderbuffer->image:std::shared_ptr<ManagedRenderbufferImage>{};
         const auto depthTexture=d&&d->texture?d->texture->resource:TextureRef{};
         const auto depthFormat=depthTexture?d->texture->config.format:depthImage?depthImage->format:VK_FORMAT_UNDEFINED;
-        if(attachments.size()>(depthFormat!=VK_FORMAT_UNDEFINED?2u:1u))throw std::logic_error("Native multiple framebuffer color attachments are not implemented");
+        if(attachments.size()>1u+unsigned(bool(depthAttachment))+unsigned(bool(stencilAttachment)))
+            throw std::logic_error("Native multiple framebuffer color attachments are not implemented");
         if(cached&&cachedColor==colorTexture&&cachedColorRenderbuffer==colorRenderbuffer&&cachedDepth==depthImage&&cachedDepthTexture==depthTexture)return cached;
         if((storage&&storage->shape.target==0x806f)||(depthTexture&&d->texture->shape.target==0x806f))throw std::logic_error("Native 3D texture framebuffer slices are not implemented");
         auto result=std::shared_ptr<GpuTarget>(new GpuTarget{},[&r](auto* value){
@@ -231,6 +233,10 @@ struct ManagedFramebufferStorage final:VulkanTextureCommands::FramebufferStorage
             delete value;
         });
         result->managedAttachment=true;
+        result->managedDepthFormat=depthFormat;
+        result->managedDepthAspects=depthStencilAspects(depthFormat);
+        if(depthAttachment)result->managedDepthAttachments|=VK_IMAGE_ASPECT_DEPTH_BIT;
+        if(stencilAttachment)result->managedDepthAttachments|=VK_IMAGE_ASPECT_STENCIL_BIT;
         if(colorRenderbuffer){
             result->color=colorRenderbuffer->image;result->colorFormat=colorRenderbuffer->format;
             result->width=colorRenderbuffer->width;result->height=colorRenderbuffer->height;
@@ -251,8 +257,8 @@ struct ManagedFramebufferStorage final:VulkanTextureCommands::FramebufferStorage
             result->managedDepthMip=std::uint32_t(d->level);
             result->managedDepthLayer=d->texture->shape.target==0x8513?d->target-0x8515:d->texture->shape.target==0x8c1a?std::uint32_t(d->layer):0u;
             VkImageViewCreateInfo view{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};view.image=result->depth.image;view.viewType=VK_IMAGE_VIEW_TYPE_2D;view.format=depthFormat;
-            view.subresourceRange={VK_IMAGE_ASPECT_DEPTH_BIT,result->managedDepthMip,1,result->managedDepthLayer,1};
-            check(r.api.vkCreateImageView(r.device,&view,nullptr,&result->managedDepthView),"vkCreateImageView(native depth attachment)");
+            view.subresourceRange={result->managedDepthAspects,result->managedDepthMip,1,result->managedDepthLayer,1};
+            check(r.api.vkCreateImageView(r.device,&view,nullptr,&result->managedDepthView),"vkCreateImageView(native depth/stencil attachment)");
         }else if(depthImage){result->depth=depthImage->image;result->attachmentOwners.push_back(depthImage);}
         result->nativeRenderPass=r.renderPassFor(result->colorFormat,depthFormat,result->samples);
         const VkImageView views[]={colorRenderbuffer?colorRenderbuffer->image.view:result->faceView,
@@ -276,19 +282,23 @@ void requireTypedFramebuffer(){
 unsigned managedFramebufferDepthBits(){
     const auto handle=managedTextureCommands->boundFramebuffer(0x8ca9);
     if(handle.isNull()){
-        switch(depthFormat){case VK_FORMAT_D16_UNORM:return 16;case VK_FORMAT_X8_D24_UNORM_PACK32:case VK_FORMAT_D24_UNORM_S8_UINT:return 24;case VK_FORMAT_UNDEFINED:return 0;default:return 32;}
+        switch(depthFormat){case VK_FORMAT_D16_UNORM:case VK_FORMAT_D16_UNORM_S8_UINT:return 16;case VK_FORMAT_X8_D24_UNORM_PACK32:case VK_FORMAT_D24_UNORM_S8_UINT:return 24;case VK_FORMAT_UNDEFINED:case VK_FORMAT_S8_UINT:return 0;default:return 32;}
     }
     const auto fb=std::dynamic_pointer_cast<ManagedFramebufferStorage>(managedTextureCommands->framebufferStorage(handle));
     if(!fb)return 0;const auto depth=fb->depth();if(!depth)return 0;
     const auto format=depth->texture?depth->texture->config.format:depth->renderbuffer&&depth->renderbuffer->image?depth->renderbuffer->image->format:VK_FORMAT_UNDEFINED;
     if(format==VK_FORMAT_UNDEFINED)return 0;
-    switch(format){case VK_FORMAT_D16_UNORM:return 16;case VK_FORMAT_X8_D24_UNORM_PACK32:case VK_FORMAT_D24_UNORM_S8_UINT:return 24;default:return 32;}
+    switch(format){case VK_FORMAT_D16_UNORM:case VK_FORMAT_D16_UNORM_S8_UINT:return 16;case VK_FORMAT_X8_D24_UNORM_PACK32:case VK_FORMAT_D24_UNORM_S8_UINT:return 24;case VK_FORMAT_S8_UINT:return 0;default:return 32;}
 }
 unsigned managedFramebufferStencilBits(){
-    const auto handle=managedTextureCommands->boundFramebuffer(0x8ca9);if(handle.isNull())return 0;
+    const auto handle=managedTextureCommands->boundFramebuffer(0x8ca9);
+    if(handle.isNull())return depthStencilAspects(depthFormat)&VK_IMAGE_ASPECT_STENCIL_BIT?8:0;
     const auto fb=std::dynamic_pointer_cast<ManagedFramebufferStorage>(managedTextureCommands->framebufferStorage(handle));
-    if(!fb)return 0;const auto found=fb->attachments.find(0x8d20);if(found==fb->attachments.end())return 0;
-    const auto storage=found->second.renderbuffer;return storage&&storage->image&&(storage->image->aspect&VK_IMAGE_ASPECT_STENCIL_BIT)?8:0;
+    const auto stencil=fb?fb->stencil():nullptr;
+    if(!stencil)return 0;
+    const auto format=stencil->texture?stencil->texture->config.format:
+        stencil->renderbuffer&&stencil->renderbuffer->image?stencil->renderbuffer->image->format:VK_FORMAT_UNDEFINED;
+    return depthStencilAspects(format)&VK_IMAGE_ASPECT_STENCIL_BIT?8:0;
 }
 bool selectManagedFramebuffer(){
     const auto handle=managedTextureCommands->boundFramebuffer(0x8ca9);
@@ -318,6 +328,10 @@ static std::shared_ptr<ManagedRenderbufferImage> managedColorRenderbuffer(const 
     // A renderbuffer already owns the view for its sole subresource.
     if(!target.managedAttachment||target.faceView)return {};
     return std::static_pointer_cast<ManagedRenderbufferImage>(target.attachmentOwners.front());
+}
+static std::shared_ptr<ManagedRenderbufferImage> managedDepthRenderbuffer(const GpuTarget& target){
+    if(!target.managedAttachment||!target.depth.image||target.managedDepthTexture)return {};
+    return std::static_pointer_cast<ManagedRenderbufferImage>(target.attachmentOwners[1]);
 }
 enum class ManagedColorType { NonInteger, Signed, Unsigned };
 static ManagedColorType managedColorType(VkFormat format){
@@ -358,25 +372,36 @@ void beginManagedFramebufferFrame(bool clearColor,bool clearDepth,const Color& c
             VK_PIPELINE_STAGE_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,active->imageMip,active->imageLayer);
     bool initializeDepth=false;
     if(active->depth.image&&active->managedDepthTexture){
-        managedFramebufferBarrier(active->depth.image,VK_IMAGE_ASPECT_DEPTH_BIT,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        managedFramebufferBarrier(active->depth.image,active->managedDepthAspects,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
             VK_ACCESS_SHADER_READ_BIT,VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
             VK_PIPELINE_STAGE_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
             active->managedDepthMip,active->managedDepthLayer);
-    }else if(active->depth.image){
-        auto depth=std::static_pointer_cast<ManagedRenderbufferImage>(active->attachmentOwners[1]);initializeDepth=!depth->initialized;
+    }else if(const auto depth=managedDepthRenderbuffer(*active)){
+        initializeDepth=!depth->initialized;
         if(initializeDepth)managedFramebufferBarrier(depth->image.image,depth->aspect,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,0,
             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
             VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT);
     }
     VkRenderPassBeginInfo pass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};pass.renderPass=activeRenderPass();pass.framebuffer=active->framebuffer;pass.renderArea.extent={width,height};
     api.vkCmdBeginRenderPass(commandBuffer,&pass,VK_SUBPASS_CONTENTS_INLINE);recording=true;++recordingEpoch;
-    if(initializeColor||initializeDepth)clearAttachments(initializeColor,initializeDepth,Color(0,0,0),0,false,false);
+    if(initializeColor)clearAttachments(true,false,Color(0,0,0),0,false,false);
+    if(initializeDepth){
+        // Initialize both physical aspects of a packed renderbuffer. Later GL
+        // clears and depth/stencil tests only use the attached aspects.
+        VkClearAttachment clear{};
+        clear.aspectMask=active->managedDepthAspects;
+        clear.clearValue.depthStencil={reversedDepth?0.f:1.f,0};
+        VkClearRect rectangle{};
+        rectangle.rect=pass.renderArea;
+        rectangle.layerCount=1;
+        api.vkCmdClearAttachments(commandBuffer,1,&clear,1,&rectangle);
+    }
     clearAttachments(clearColor&&managedFramebufferColorOutput,clearDepth,color,alpha,srgb);applyViewportAndScissor();
 }
 void endManagedFramebufferFrame(){
     api.vkCmdEndRenderPass(commandBuffer);
     if(active->depth.image&&active->managedDepthTexture)
-        managedFramebufferBarrier(active->depth.image,VK_IMAGE_ASPECT_DEPTH_BIT,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        managedFramebufferBarrier(active->depth.image,active->managedDepthAspects,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT,
             VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,VK_PIPELINE_STAGE_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
             active->managedDepthMip,active->managedDepthLayer);
@@ -401,39 +426,51 @@ void endManagedFramebufferFrame(){
         std::memcpy(active->pixels.data(),mapped,active->pixels.size());api.vkUnmapMemory(device,readback.memory);
     }
     active->initialized=true;
-    if(active->depth.image&&!active->managedDepthTexture)std::static_pointer_cast<ManagedRenderbufferImage>(active->attachmentOwners[1])->initialized=true;
+    if(const auto depth=managedDepthRenderbuffer(*active))depth->initialized=true;
     collectRetiredTargets();
 }
+#include "renderers/vulkan/VulkanManagedDepthResolve.inc"
+
 std::uint32_t blitManagedFramebuffer(const VulkanTextureCommands::Blit& blit){
-    constexpr std::uint32_t invalidOperation=0x0502,colorBit=0x4000;
-    if(blit.mask!=colorBit)return invalidOperation;
-    if(std::none_of(blit.drawBuffers.begin(),blit.drawBuffers.end(),[](auto buffer){return buffer!=0;}))return 0;
-    if(blit.readBuffer!=(blit.read?0x8ce0u:0x0405u)||blit.drawBuffers.size()!=1||
-        blit.drawBuffers.front()!=(blit.draw?0x8ce0u:0x0405u))return invalidOperation;
+    constexpr std::uint32_t invalidOperation=0x0502,colorBit=0x4000,depthBit=0x0100,stencilBit=0x0400;
+    if(blit.mask&~(colorBit|depthBit|stencilBit))return invalidOperation;
+    const bool copyColor=(blit.mask&colorBit)&&
+        std::any_of(blit.drawBuffers.begin(),blit.drawBuffers.end(),[](auto buffer){return buffer!=0;});
+    VkImageAspectFlags resolveAspects=0;
+    if(blit.mask&depthBit)resolveAspects|=VK_IMAGE_ASPECT_DEPTH_BIT;
+    if(blit.mask&stencilBit)resolveAspects|=VK_IMAGE_ASPECT_STENCIL_BIT;
+    if(!copyColor&&!resolveAspects)return 0;
+    if(copyColor&&(blit.readBuffer!=(blit.read?0x8ce0u:0x0405u)||blit.drawBuffers.size()!=1||
+        blit.drawBuffers.front()!=(blit.draw?0x8ce0u:0x0405u)))return invalidOperation;
 
     if(!active)ensureBoundTarget();
     const auto screen=active->managedAttachment?managedScreenTarget:active;
     const auto targetFor=[&](const auto& storage)->std::shared_ptr<GpuTarget>{
         if(!storage)return screen;
         const auto fb=std::dynamic_pointer_cast<ManagedFramebufferStorage>(storage);
-        if(!fb||!fb->color()||fb->attachments.contains(0x8d20))return {};
+        if(!fb||!fb->color())return {};
         if(const auto& color=*fb->color();color.texture&&color.texture->shape.target==0x806f)return {};
         if(const auto* depth=fb->depth();depth&&depth->texture&&depth->texture->shape.target==0x806f)return {};
-        if(fb->attachments.size()>(fb->depth()?2u:1u))return {};
+        for(const auto& [point,attachment]:fb->attachments)
+            if(point!=0x8ce0&&point!=0x8d00&&point!=0x8d20)return {};
         return fb->target();
     };
     const auto source=targetFor(blit.read), destination=targetFor(blit.draw);
     if(!source||!destination||destination->samples!=VK_SAMPLE_COUNT_1_BIT)return invalidOperation;
-    if(source->color.image==destination->color.image&&source->imageMip==destination->imageMip&&source->imageLayer==destination->imageLayer)
+    if(copyColor&&source->color.image==destination->color.image&&source->imageMip==destination->imageMip&&source->imageLayer==destination->imageLayer)
         return invalidOperation;
 
     const bool resolve=source->samples!=VK_SAMPLE_COUNT_1_BIT;
     const bool linear=blit.filter==0x2601;
     const auto colorType=managedColorType(source->colorFormat);
-    if(colorType!=managedColorType(destination->colorFormat)||(linear&&colorType!=ManagedColorType::NonInteger))
+    if(copyColor&&(colorType!=managedColorType(destination->colorFormat)||(linear&&colorType!=ManagedColorType::NonInteger)))
         return invalidOperation;
-    if(resolve&&(linear||!blit.read||!blit.draw||source->colorFormat!=destination->colorFormat||blit.source!=blit.destination))
+    if(copyColor&&resolve&&(linear||!blit.read||!blit.draw||source->colorFormat!=destination->colorFormat||blit.source!=blit.destination))
         return invalidOperation;
+    if(resolveAspects&&(!resolve||linear||!blit.read||!blit.draw||blit.source!=blit.destination||
+        source->depth.image==destination->depth.image||
+        (resolveAspects&source->managedDepthAttachments)!=resolveAspects||
+        (resolveAspects&destination->managedDepthAttachments)!=resolveAspects))return invalidOperation;
     const auto coordinates=[](const std::array<int,4>& rect,const GpuTarget& target){
         if(target.managedAttachment)return rect;
         return std::array<int,4>{rect[0],int(target.height)-rect[1],rect[2],int(target.height)-rect[3]};
@@ -466,7 +503,7 @@ std::uint32_t blitManagedFramebuffer(const VulkanTextureCommands::Blit& blit){
     src=coordinates(src,*source);dst=coordinates(dst,*destination);
     const auto delta=[](const auto& rectangle,int axis){return rectangle[axis+2]-rectangle[axis];};
     const bool copy=source->colorFormat==destination->colorFormat&&delta(src,0)==delta(dst,0)&&delta(src,1)==delta(dst,1);
-    if(!copy&&!resolve){
+    if(copyColor&&!copy&&!resolve){
         VkFormatProperties sourceFeatures{},destinationFeatures{};
         api.vkGetPhysicalDeviceFormatProperties(physicalDevice,source->colorFormat,&sourceFeatures);
         api.vkGetPhysicalDeviceFormatProperties(physicalDevice,destination->colorFormat,&destinationFeatures);
@@ -476,13 +513,22 @@ std::uint32_t blitManagedFramebuffer(const VulkanTextureCommands::Blit& blit){
             !(destinationFeatures.optimalTilingFeatures&VK_FORMAT_FEATURE_BLIT_DST_BIT))return invalidOperation;
     }
 
+    std::shared_ptr<ManagedDepthResolvePass> depthResolve;
+    if(resolveAspects){
+        const auto attachment=[](const GpuTarget& target){
+            return ManagedDepthResolveAttachment{target.managedDepthTexture?target.managedDepthView:target.depth.view,
+                target.managedDepthFormat,target.samples,target.managedDepthAspects,{target.width,target.height}};
+        };
+        depthResolve=createManagedDepthResolve(attachment(*source),attachment(*destination),resolveAspects);
+        if(!depthResolve)return invalidOperation;
+    }
     if(recording)endFrame();
-    const auto sourceRenderbuffer=managedColorRenderbuffer(*source);
-    const auto destinationRenderbuffer=managedColorRenderbuffer(*destination);
+    const auto sourceRenderbuffer=copyColor?managedColorRenderbuffer(*source):nullptr;
+    const auto destinationRenderbuffer=copyColor?managedColorRenderbuffer(*destination):nullptr;
     Buffer screenReadback{};
     const auto releaseReadback=[this](Buffer* buffer){destroyBuffer(*buffer);};
     std::unique_ptr<Buffer,decltype(releaseReadback)> readbackGuard(&screenReadback,releaseReadback);
-    if(!blit.draw)screenReadback=createBuffer(screen->pixels.size(),VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    if(copyColor&&!blit.draw)screenReadback=createBuffer(screen->pixels.size(),VK_BUFFER_USAGE_TRANSFER_DST_BIT);
     const auto commandBufferForBlit=textureCommandBuffer;
     check(api.vkResetCommandBuffer(commandBufferForBlit,0),"vkResetCommandBuffer(framebuffer blit)");
     VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -515,6 +561,7 @@ std::uint32_t blitManagedFramebuffer(const VulkanTextureCommands::Blit& blit){
     constexpr auto attachmentStage=VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
     constexpr auto attachmentAccess=VK_ACCESS_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
     constexpr auto transferStage=VK_PIPELINE_STAGE_TRANSFER_BIT;
+    if(copyColor){
     const auto transfer=[&](const GpuTarget& target,const auto& renderbuffer,bool read){
         const auto layout=read?VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
         const auto access=read?VK_ACCESS_TRANSFER_READ_BIT:VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -569,6 +616,50 @@ std::uint32_t blitManagedFramebuffer(const VulkanTextureCommands::Blit& blit){
         api.vkCmdPipelineBarrier(commandBufferForBlit,transferStage,VK_PIPELINE_STAGE_HOST_BIT,0,1,&host,0,nullptr,0,nullptr);
         restore(*destination,destinationRenderbuffer,true);
     }else restore(*destination,destinationRenderbuffer,false);
+    }
+    const auto depthRenderbuffer=[](const GpuTarget& target){
+        return target.managedDepthTexture?std::shared_ptr<ManagedRenderbufferImage>{}:
+            std::static_pointer_cast<ManagedRenderbufferImage>(target.attachmentOwners[1]);
+    };
+    std::shared_ptr<ManagedRenderbufferImage> sourceDepthBuffer,destinationDepthBuffer;
+    if(depthResolve){
+        sourceDepthBuffer=depthRenderbuffer(*source);
+        destinationDepthBuffer=depthRenderbuffer(*destination);
+        constexpr auto depthLayout=VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        constexpr auto shaderLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        const auto depthBarrier=[&](const GpuTarget& target,VkImageLayout from,VkImageLayout to,
+            VkAccessFlags readAccess,VkAccessFlags writeAccess,VkPipelineStageFlags fromStage,VkPipelineStageFlags toStage){
+            managedFramebufferBarrier(target.depth.image,target.managedDepthAspects,from,to,readAccess,writeAccess,
+                fromStage,toStage,target.managedDepthMip,target.managedDepthLayer,commandBufferForBlit);
+        };
+        const auto prepareDepth=[&](const GpuTarget& target,const std::shared_ptr<ManagedRenderbufferImage>& renderbuffer){
+            if(!renderbuffer){
+                depthBarrier(target,shaderLayout,depthLayout,VK_ACCESS_SHADER_READ_BIT,
+                    managedDepthResolveReadAccess|managedDepthResolveWriteAccess,shaderStage,managedDepthResolveStages);
+            }else if(!renderbuffer->initialized){
+                constexpr auto transferLayout=VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+                depthBarrier(target,VK_IMAGE_LAYOUT_UNDEFINED,transferLayout,0,VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,transferStage);
+                const VkClearDepthStencilValue clear{reversedDepth?0.f:1.f,0};
+                const VkImageSubresourceRange range{target.managedDepthAspects,0,1,0,1};
+                api.vkCmdClearDepthStencilImage(commandBufferForBlit,target.depth.image,transferLayout,&clear,1,&range);
+                depthBarrier(target,transferLayout,depthLayout,VK_ACCESS_TRANSFER_WRITE_BIT,
+                    managedDepthResolveReadAccess|managedDepthResolveWriteAccess,transferStage,managedDepthResolveStages);
+            }
+        };
+        prepareDepth(*source,sourceDepthBuffer);
+        prepareDepth(*destination,destinationDepthBuffer);
+        const VkRect2D area{{std::min(dst[0],dst[2]),std::min(dst[1],dst[3])},
+            {std::uint32_t(std::abs(delta(dst,0))),std::uint32_t(std::abs(delta(dst,1)))}};
+        recordManagedDepthResolve(commandBufferForBlit,*depthResolve,area);
+        const auto restoreDepth=[&](const GpuTarget& target){
+            if(target.managedDepthTexture)
+                depthBarrier(target,depthLayout,shaderLayout,managedDepthResolveWriteAccess,
+                    VK_ACCESS_SHADER_READ_BIT,managedDepthResolveStages,shaderStage);
+        };
+        restoreDepth(*source);
+        restoreDepth(*destination);
+    }
     check(api.vkEndCommandBuffer(commandBufferForBlit),"vkEndCommandBuffer(framebuffer blit)");
     check(api.vkResetFences(device,1,&textureFence),"vkResetFences(framebuffer blit)");
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};submit.commandBufferCount=1;submit.pCommandBuffers=&commandBufferForBlit;
@@ -576,8 +667,10 @@ std::uint32_t blitManagedFramebuffer(const VulkanTextureCommands::Blit& blit){
     check(api.vkWaitForFences(device,1,&textureFence,VK_TRUE,UINT64_MAX),"vkWaitForFences(framebuffer blit)");
     if(sourceRenderbuffer)sourceRenderbuffer->initialized=true;
     if(destinationRenderbuffer)destinationRenderbuffer->initialized=true;
+    if(sourceDepthBuffer)sourceDepthBuffer->initialized=true;
+    if(destinationDepthBuffer)destinationDepthBuffer->initialized=true;
     if(initializeScreen){screen->initializedLayers|=1u;screen->initialized=true;}
-    if(!blit.draw){
+    if(copyColor&&!blit.draw){
         void* mapped=nullptr;
         check(api.vkMapMemory(device,screenReadback.memory,0,screenReadback.size,0,&mapped),"vkMapMemory(framebuffer blit)");
         std::memcpy(screen->pixels.data(),mapped,screen->pixels.size());

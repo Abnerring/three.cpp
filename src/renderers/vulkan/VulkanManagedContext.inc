@@ -30,6 +30,7 @@ std::unique_ptr<WebGLEnvironments> managedEnvironments;
 std::unique_ptr<WebGLMorphtargets> managedMorphtargets;
 PipelineState managedGLFixed{false,true,true,false,NoBlending,false,LessDepth,false,false,0,0};
 float managedGLClearDepth = 1;
+std::int32_t managedGLClearStencil = 0;
 std::uint32_t managedGLError = 0;
 std::unordered_map<std::uint32_t, bool> managedGLEnabled;
 
@@ -92,6 +93,26 @@ JSValue managedGLParameter(std::uint32_t name) {
         }
         case 0x0d57:return managedFramebufferStencilBits();
         case 0x0d56:return managedFramebufferDepthBits();
+        case 0x0b90:return managedGLFixed.nativeStencilTest;
+        case 0x0b91:return managedGLClearStencil;
+        case 0x0b92:return managedGLFixed.nativeStencilFront.func;
+        case 0x8800:return managedGLFixed.nativeStencilBack.func;
+        case 0x0b93:return managedGLFixed.nativeStencilFront.compareMask;
+        case 0x8ca4:return managedGLFixed.nativeStencilBack.compareMask;
+        case 0x0b94:return managedGLFixed.nativeStencilFront.fail;
+        case 0x8801:return managedGLFixed.nativeStencilBack.fail;
+        case 0x0b95:return managedGLFixed.nativeStencilFront.depthFail;
+        case 0x8802:return managedGLFixed.nativeStencilBack.depthFail;
+        case 0x0b96:return managedGLFixed.nativeStencilFront.pass;
+        case 0x8803:return managedGLFixed.nativeStencilBack.pass;
+        case 0x0b97:case 0x8ca3:{
+            const auto bits=managedFramebufferStencilBits();
+            const auto maxReference=(std::int64_t{1}<<bits)-1;
+            const auto& stencil=name==0x0b97?managedGLFixed.nativeStencilFront:managedGLFixed.nativeStencilBack;
+            return double(std::clamp<std::int64_t>(stencil.reference,0,maxReference));
+        }
+        case 0x0b98:return managedGLFixed.nativeStencilFront.writeMask;
+        case 0x8ca5:return managedGLFixed.nativeStencilBack.writeMask;
         case 0x0b72:return managedGLFixed.depthWrite;
         case 0x0b74:return double(managedGLFixed.nativeDepthFunc);
         case 0x0b45:return double(managedGLFixed.nativeCullFace);
@@ -158,12 +179,13 @@ JSValue managedNativeGL(const std::string& name,const std::vector<JSValue>& args
         if(name=="isEnabled")return managedGLEnabled[capability];
         switch(capability) {
             case 0x0b71:managedGLFixed.depthTest=enabled;break;
+            case 0x0b90:managedGLFixed.nativeStencilTest=enabled;break;
             case 0x0be2:managedGLFixed.nativeBlend=enabled;break;
             case 0x0b44:managedGLFixed.nativeCull=enabled;break;
             case 0x0c11:currentScissorTest=enabled;applyViewportAndScissor();break;
             case 0x8037:managedGLFixed.polygonOffset=enabled;break;
             case 0x0bd0:if(enabled)throw std::logic_error("Vulkan GL dithering is not implemented");break;
-            case 0x0b90:case 0x809e:case 0x80a0:case 0x8c89:
+            case 0x809e:case 0x80a0:case 0x8c89:
                 if(enabled)throw std::logic_error("This Vulkan GL capability is not implemented");break;
             default:managedNativeError(0x0500);return {};
         }
@@ -206,11 +228,66 @@ JSValue managedNativeGL(const std::string& name,const std::vector<JSValue>& args
         return {};
     }
     if(name=="clearDepth"){managedGLClearDepth=std::clamp(float(arg(0).toNumber()),0.0f,1.0f);return {};}
-    if(name=="clearStencil"){managedGLInt(arg(0));return {};}
-    // No stencil attachment exists on this framebuffer; masks/functions still
-    // accept native conversions and the source state cache owns their values.
-    if(name=="stencilMask"){uint(0);return {};}
-    if(name=="stencilFunc"||name=="stencilOp"){uint(0);uint(1);uint(2);return {};}
+    if(name=="clearStencil") {
+        if(args.empty())throw JSTypeError("clearStencil requires a value");
+        managedGLClearStencil=managedGLInt(arg(0));
+        return {};
+    }
+    if(name=="stencilMask"||name=="stencilMaskSeparate") {
+        const bool separate=name=="stencilMaskSeparate";
+        if(args.size()<1+std::size_t(separate))throw JSTypeError("Insufficient stencilMask arguments");
+        const auto face=separate?uint(0):0x0408u;
+        const auto writeMask=uint(separate?1:0);
+        if(face!=0x0404&&face!=0x0405&&face!=0x0408){managedNativeError(0x0500);return {};}
+        if(face!=0x0405)managedGLFixed.nativeStencilFront.writeMask=writeMask;
+        if(face!=0x0404)managedGLFixed.nativeStencilBack.writeMask=writeMask;
+        return {};
+    }
+    if(name=="stencilFunc"||name=="stencilFuncSeparate") {
+        const std::size_t offset=name=="stencilFuncSeparate"?1:0;
+        if(args.size()<3+offset)throw JSTypeError("Insufficient stencilFunc arguments");
+        const auto face=offset?uint(0):0x0408u;
+        const auto function=uint(offset);
+        const auto reference=managedGLInt(arg(offset+1));
+        const auto compareMask=uint(offset+2);
+        if((face!=0x0404&&face!=0x0405&&face!=0x0408)||function<0x0200||function>0x0207){
+            managedNativeError(0x0500);
+            return {};
+        }
+        const auto setFunction=[&](auto& stencil) {
+            stencil.func=function;
+            stencil.reference=reference;
+            stencil.compareMask=compareMask;
+        };
+        if(face!=0x0405)setFunction(managedGLFixed.nativeStencilFront);
+        if(face!=0x0404)setFunction(managedGLFixed.nativeStencilBack);
+        return {};
+    }
+    if(name=="stencilOp"||name=="stencilOpSeparate") {
+        const std::size_t offset=name=="stencilOpSeparate"?1:0;
+        if(args.size()<3+offset)throw JSTypeError("Insufficient stencilOp arguments");
+        const auto face=offset?uint(0):0x0408u;
+        const auto fail=uint(offset);
+        const auto depthFail=uint(offset+1);
+        const auto pass=uint(offset+2);
+        const auto isStencilOperation=[](std::uint32_t operation) {
+            return operation==0||operation==0x150a||
+                (operation>=0x1e00&&operation<=0x1e03)||operation==0x8507||operation==0x8508;
+        };
+        if((face!=0x0404&&face!=0x0405&&face!=0x0408)||
+           !isStencilOperation(fail)||!isStencilOperation(depthFail)||!isStencilOperation(pass)){
+            managedNativeError(0x0500);
+            return {};
+        }
+        const auto setOperations=[&](auto& stencil) {
+            stencil.fail=fail;
+            stencil.depthFail=depthFail;
+            stencil.pass=pass;
+        };
+        if(face!=0x0405)setOperations(managedGLFixed.nativeStencilFront);
+        if(face!=0x0404)setOperations(managedGLFixed.nativeStencilBack);
+        return {};
+    }
     if(name=="polygonOffset") {const auto factor=real(0),units=real(1);managedGLFixed.polygonOffsetFactor=factor;managedGLFixed.polygonOffsetUnits=units;return {};}
     if(name=="lineWidth") {
         const auto width=real(0);if(!(width>0)){managedNativeError(0x0501);return {};}
@@ -227,9 +304,18 @@ JSValue managedNativeGL(const std::string& name,const std::vector<JSValue>& args
         const auto mask=uint(0);if(mask&~0x4500u){managedNativeError(0x0501);return {};}
         const auto colorMask=managedGLFixed.nativeColorMask;
         if((mask&0x4000)&&colorMask&&colorMask!=15)throw std::logic_error("Vulkan clear with a partial color mask is not implemented");
+        std::optional<std::uint32_t> stencilClear;
+        if(mask&0x0400){
+            const auto bits=managedFramebufferStencilBits();
+            const auto availableMask=std::uint32_t((std::uint64_t{1}<<bits)-1);
+            const auto writeMask=managedGLFixed.nativeStencilFront.writeMask&availableMask;
+            if(writeMask&&writeMask!=availableMask)
+                throw std::logic_error("Vulkan clear with a partial stencil write mask is not implemented");
+            if(writeMask)stencilClear=std::uint32_t(managedGLClearStencil)&availableMask;
+        }
         if(!ensureManagedRecording())return {};
         clearAttachments((mask&0x4000)&&colorMask&&managedFramebufferColorOutput,(mask&0x0100)&&managedGLFixed.depthWrite,
-            activeClearColor,activeClearAlpha,false,true,managedGLClearDepth);
+            activeClearColor,activeClearAlpha,false,true,managedGLClearDepth,stencilClear);
         if(managedRenderDepth==0){endFrame();clearManagedProgramFrame();}
         return {};
     }
@@ -280,6 +366,13 @@ void initializeManagedContext() {
         {"LOW_FLOAT",0x8df0},{"MEDIUM_FLOAT",0x8df1},{"HIGH_FLOAT",0x8df2},
         {"LOW_INT",0x8df3},{"MEDIUM_INT",0x8df4},{"HIGH_INT",0x8df5},
         {"SAMPLES",0x80a9},{"SAMPLE_BUFFERS",0x80a8},{"STENCIL_BITS",0x0d57},{"DEPTH_BITS",0x0d56},
+        {"STENCIL_CLEAR_VALUE",0x0b91},{"STENCIL_FUNC",0x0b92},{"STENCIL_VALUE_MASK",0x0b93},
+        {"STENCIL_FAIL",0x0b94},{"STENCIL_PASS_DEPTH_FAIL",0x0b95},{"STENCIL_PASS_DEPTH_PASS",0x0b96},
+        {"STENCIL_REF",0x0b97},{"STENCIL_WRITEMASK",0x0b98},
+        {"STENCIL_BACK_FUNC",0x8800},{"STENCIL_BACK_FAIL",0x8801},{"STENCIL_BACK_PASS_DEPTH_FAIL",0x8802},
+        {"STENCIL_BACK_PASS_DEPTH_PASS",0x8803},{"STENCIL_BACK_REF",0x8ca3},
+        {"STENCIL_BACK_VALUE_MASK",0x8ca4},{"STENCIL_BACK_WRITEMASK",0x8ca5},
+        {"REPLACE",0x1e01},{"INCR",0x1e02},{"DECR",0x1e03},{"INVERT",0x150a},{"INCR_WRAP",0x8507},{"DECR_WRAP",0x8508},
         {"POINTS",0},{"LINES",1},{"LINE_LOOP",2},{"LINE_STRIP",3},{"TRIANGLES",4},{"TRIANGLE_STRIP",5},{"TRIANGLE_FAN",6}})
         managedOwn(managedGL,name,double(token));
     for(const auto& [name,arity]:std::initializer_list<std::pair<const char*,unsigned>>{
@@ -287,6 +380,7 @@ void initializeManagedContext() {
         {"enable",1},{"disable",1},{"isEnabled",1},{"depthMask",1},{"colorMask",4},{"depthFunc",1},{"frontFace",1},{"cullFace",1},
         {"blendEquation",1},{"blendEquationSeparate",2},{"blendFunc",2},{"blendFuncSeparate",4},{"blendColor",4},{"polygonOffset",2},{"lineWidth",1},
         {"clearColor",4},{"clearDepth",1},{"clearStencil",1},{"stencilMask",1},{"stencilFunc",3},{"stencilOp",3},{"viewport",4},{"scissor",4},{"clear",1},
+        {"stencilMaskSeparate",2},{"stencilFuncSeparate",4},{"stencilOpSeparate",4},
         {"drawArrays",3},{"drawArraysInstanced",4},{"drawElements",4},{"drawElementsInstanced",5},{"flush",0},{"finish",0}})
         managedOwn(managedGL,name,managedService((std::string("gl.")+name).c_str(),arity));
     managedGLCanvas=JSValue::object();managedOwn(managedGLCanvas,"width",width);managedOwn(managedGLCanvas,"height",height);
