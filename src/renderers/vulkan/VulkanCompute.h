@@ -17,13 +17,22 @@ struct VulkanCompute {
         std::uint32_t binding;
         JSValue attribute;
     };
+    struct UniformBinding {
+        std::uint32_t set;
+        std::uint32_t binding;
+        std::span<const std::byte> bytes;
+    };
 
     static void dispatch(VulkanRenderer& renderer, std::span<const std::uint32_t> spirv,
-                         std::span<const StorageBinding> bindings, std::array<std::uint32_t, 3> groups);
+                         std::span<const StorageBinding> bindings, std::array<std::uint32_t, 3> groups,
+                         std::span<const UniformBinding> uniforms = {});
     static void dispatchCount(VulkanRenderer& renderer, std::span<const std::uint32_t> spirv,
-                              std::span<const StorageBinding> bindings, std::uint64_t count);
+                              std::span<const StorageBinding> bindings, std::uint64_t count,
+                              std::span<const UniformBinding> uniforms = {});
     static void dispatchIndirect(VulkanRenderer& renderer, std::span<const std::uint32_t> spirv,
-                                 std::span<const StorageBinding> bindings, const JSValue& attribute);
+                                 std::span<const StorageBinding> bindings, const JSValue& attribute,
+                                 std::span<const UniformBinding> uniforms = {},
+                                 bool updateIndirectAttribute = false);
     static std::vector<std::byte> readStorage(VulkanRenderer& renderer, const JSValue& attribute,
                                               std::size_t offset = 0, std::size_t count = std::dynamic_extent);
 };

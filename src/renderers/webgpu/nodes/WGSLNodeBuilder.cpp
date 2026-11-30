@@ -1,0 +1,391 @@
+#include "renderers/webgpu/nodes/WGSLNodeBuilder.h"
+
+#include "nodes/core/NodeBuilder.h"
+#include "renderers/webgpu/nodes/WGSLNodeParser.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+#include <string_view>
+#include <utility>
+
+namespace {
+using Args = std::vector<JSValue>;
+
+JSValue arg(const Args& args, std::size_t index, JSValue fallback = {}) {
+    return index < args.size() && !args[index].isUndefined() ? args[index] : fallback;
+}
+
+JSValue call(const JSValue& object, const char* member, const Args& args = {}) {
+    return object.get(member).call(object, args);
+}
+
+std::string typeName(std::string_view type) {
+    static constexpr std::pair<std::string_view, std::string_view> types[] = {
+        {"float", "f32"}, {"int", "i32"}, {"uint", "u32"}, {"color", "vec3<f32>"},
+        {"vec2", "vec2<f32>"}, {"ivec2", "vec2<i32>"}, {"uvec2", "vec2<u32>"}, {"bvec2", "vec2<bool>"},
+        {"vec3", "vec3<f32>"}, {"ivec3", "vec3<i32>"}, {"uvec3", "vec3<u32>"}, {"bvec3", "vec3<bool>"},
+        {"vec4", "vec4<f32>"}, {"ivec4", "vec4<i32>"}, {"uvec4", "vec4<u32>"}, {"bvec4", "vec4<bool>"},
+        {"mat2", "mat2x2<f32>"}, {"mat3", "mat3x3<f32>"}, {"mat4", "mat4x4<f32>"}
+    };
+    for (const auto& [key, value] : types) {
+        if (key == type) return std::string(value);
+    }
+    return std::string(type);
+}
+
+bool isStorage(std::string_view type) {
+    return type == "storageBuffer" || type == "indirectStorageBuffer";
+}
+
+bool isCustomStruct(const JSValue& uniform) {
+    const auto node = uniform.get("node"), attribute = node.get("value");
+    if (node.get("structTypeNode").isNull()) return false;
+    if (!attribute.get("isBufferAttribute").toBoolean() && !attribute.get("isInstancedBufferAttribute").toBoolean()) return false;
+    const auto array = attribute.get("array");
+    return !array.toBoolean() || array.get("length").toNumber() <= attribute.get("itemSize").toNumber();
+}
+
+struct UniformLayout {
+    std::size_t rows;
+    std::size_t columns = 1;
+
+    std::size_t alignment() const { return rows == 3 ? 16 : 4 * rows; }
+    std::size_t columnStride() const { return columns == 1 ? 4 * rows : alignment(); }
+    std::size_t size() const { return columns * columnStride(); }
+};
+
+UniformLayout uniformLayout(std::string_view type) {
+    if (type == "uint" || type == "int" || type == "float") return {1};
+    if (type == "color") return {3};
+    for (std::size_t i = 2; i <= 4; ++i) {
+        const auto n = static_cast<char>('0' + i);
+        if ((type.starts_with("vec") || type.starts_with("uvec") || type.starts_with("ivec")) && type.back() == n)
+            return {i};
+        if (type.starts_with("mat") && type.back() == n) return {i, i};
+    }
+    throw std::invalid_argument("WGSLNodeBuilder: unsupported compute binding type " + std::string(type));
+}
+
+std::size_t alignTo(std::size_t size, std::size_t alignment) {
+    return (size + alignment - 1) / alignment * alignment;
+}
+
+std::uint32_t toUint32(double value) {
+    if (!std::isfinite(value)) return 0;
+    constexpr double modulus = 4294967296.0;
+    const auto reduced = std::fmod(std::trunc(value), modulus);
+    return static_cast<std::uint32_t>(reduced < 0 ? reduced + modulus : reduced);
+}
+
+std::array<std::uint32_t, 3> workgroupSize(const JSValue& node) {
+    const auto size = node.get("workgroupSize");
+    std::array<std::uint32_t, 3> result{1, 1, 1};
+    if (size.type() != JSValue::Type::Array || size.length() == 0 || size.length() > 3)
+        throw std::invalid_argument("WGSLNodeBuilder: workgroupSize must have one to three elements");
+    for (std::uint32_t i = 0; i < size.length(); ++i) {
+        const auto value = size.get(JSValue(i));
+        if (value.type() != JSValue::Type::Number || !(value.number() >= 1) ||
+            value.number() > std::numeric_limits<std::uint32_t>::max() || std::trunc(value.number()) != value.number())
+            throw std::invalid_argument("WGSLNodeBuilder: workgroupSize elements must be positive integers");
+        result[i] = static_cast<std::uint32_t>(value.number());
+    }
+    return result;
+}
+
+struct Group {
+    std::string name;
+    double order;
+    std::uint32_t nextBinding = 0;
+    std::size_t uniformIndex = std::numeric_limits<std::size_t>::max();
+    std::size_t uniformAlignment = 4;
+    std::string uniformMembers;
+};
+
+Group& findGroup(std::vector<Group>& groups, const JSValue& uniform) {
+    const auto name = uniform.get("groupNode").get("name").toString();
+    return *std::find_if(groups.begin(), groups.end(), [&](const Group& group) { return group.name == name; });
+}
+
+std::string bindingDeclaration(std::uint32_t group, std::uint32_t binding) {
+    return "@binding( " + std::to_string(binding) + " ) @group( " + std::to_string(group) + " )";
+}
+
+std::string structBinding(const std::string& name, const std::string& members, const std::string& access,
+                          std::uint32_t group, std::uint32_t binding) {
+    const auto type = name + "Struct";
+    return "struct " + type + " {\n" + members + "\n};\n" + bindingDeclaration(group, binding) +
+        " var<" + access + "> " + name + " : " + type + ";\n";
+}
+
+std::string getBindings(const JSValue& builder, WGSLComputeProgram& program) {
+    const auto uniforms = builder.get("uniforms").get("compute");
+    std::vector<Group> groups;
+    for (std::uint32_t i = 0; i < uniforms.length(); ++i) {
+        const auto node = uniforms.get(JSValue(i)).get("groupNode");
+        const auto name = node.get("name").toString();
+        if (std::none_of(groups.begin(), groups.end(), [&](const Group& group) { return group.name == name; }))
+            groups.push_back({name, node.get("order").toNumber()});
+    }
+    std::stable_sort(groups.begin(), groups.end(), [](const Group& a, const Group& b) { return a.order < b.order; });
+
+    std::string declarations;
+    for (std::uint32_t i = 0; i < uniforms.length(); ++i) {
+        const auto uniform = uniforms.get(JSValue(i));
+        const auto node = uniform.get("node");
+        const auto inputType = uniform.get("type").toString();
+        const auto name = uniform.get("name").toString();
+        auto& group = findGroup(groups, uniform);
+        const auto groupIndex = static_cast<std::uint32_t>(&group - groups.data());
+        if (isStorage(inputType)) {
+            const auto binding = group.nextBinding++;
+            const auto attribute = node.get("value");
+            const auto readOnly = node.get("access").strictEquals("readOnly");
+            const auto access = std::string(readOnly ? "storage, read" : "storage, read_write");
+            auto type = typeName(call(node, "getNodeType", {builder}).toString());
+            if (isCustomStruct(uniform)) {
+                declarations += bindingDeclaration(groupIndex, binding) + " var<" + access + "> " + name + " : " + type + ";\n";
+            } else {
+                if (node.get("isAtomic").strictEquals(true)) type = "atomic<" + type + ">";
+                declarations += structBinding(name, "\tvalue : array< " + type + " >", access, groupIndex, binding);
+            }
+            program.storageBindings.push_back({groupIndex, binding, attribute, readOnly});
+        } else {
+            const auto layout = uniformLayout(inputType);
+            if (group.uniformMembers.empty()) {
+                group.uniformIndex = program.uniformBindings.size();
+                program.uniformBindings.push_back({groupIndex, group.nextBinding++, 0, {}});
+            } else {
+                group.uniformMembers += ",\n";
+            }
+            auto& binding = program.uniformBindings[group.uniformIndex];
+            const auto offset = alignTo(binding.byteSize, layout.alignment());
+            binding.fields.push_back({node, inputType, offset});
+            binding.byteSize = offset + layout.size();
+            group.uniformAlignment = std::max(group.uniformAlignment, layout.alignment());
+            group.uniformMembers += "\t" + name + " : " + typeName(inputType);
+        }
+    }
+
+    for (const auto& group : groups) {
+        if (group.uniformMembers.empty()) continue;
+        auto& binding = program.uniformBindings[group.uniformIndex];
+        binding.byteSize = alignTo(binding.byteSize, group.uniformAlignment);
+        declarations += structBinding(group.name, group.uniformMembers, "uniform", binding.group, binding.binding);
+    }
+    return declarations;
+}
+
+std::string getStructs(const JSValue& builder) {
+    const auto structs = builder.get("structs").get("compute");
+    std::string code;
+    for (std::uint32_t i = 0; i < structs.length(); ++i) {
+        const auto entry = structs.get(JSValue(i));
+        code += "struct " + entry.get("name").toString() + " {\n";
+        const auto members = entry.get("members");
+        for (std::uint32_t j = 0; j < members.length(); ++j) {
+            const auto member = members.get(JSValue(j));
+            auto type = typeName(member.get("type").toString());
+            if (member.get("atomic").toBoolean()) type = "atomic<" + type + ">";
+            code += "\t" + member.get("name").toString() + " : " + type + ",\n";
+        }
+        code += "};\n";
+    }
+    return code;
+}
+
+std::string getVars(const JSValue& builder, const Args& args) {
+    const auto vars = builder.get("vars").get(arg(args, 0));
+    const auto global = arg(args, 1, false).toBoolean();
+    std::string code;
+    if (vars.isUndefined()) return code;
+    for (std::uint32_t i = 0; i < vars.length(); ++i) {
+        const auto variable = vars.get(JSValue(i));
+        if (!global) code += "\t";
+        code += call(builder, "getVar", {variable.get("type"), variable.get("name"), variable.get("count"),
+                                         global ? "<private>" : ""}).toString() + ";\n";
+    }
+    return code;
+}
+
+JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures) {
+    auto builder = receiver;
+    const auto& method = captures[0].string();
+    const auto a = arg(args, 0);
+    if (method == "getType") return typeName(a.toString());
+    if (method == "getInstanceIndex") return "instanceIndex";
+    if (method == "getInvocationLocalIndex") {
+        builder.set("_invocationLocalIndex", true);
+        return "invocationLocalIndex";
+    }
+    if (method == "isAvailable")
+        return a.strictEquals("storageBuffer") || a.strictEquals("indirectStorageBuffer") || a.strictEquals("instance");
+    if (method == "hasBuiltin") {
+        const auto name = a.toString();
+        return name == "globalId" || name == "localId" || name == "workgroupId" || name == "numWorkgroups";
+    }
+    if (method == "getUniformFromNode") {
+        auto uniform = captures[1].get("getUniformFromNode").call(builder, args);
+        const auto type = uniform.get("type").toString();
+        if (isStorage(type) || type == "buffer") {
+            const auto name = arg(args, 3, nullptr);
+            uniform.set("name", name.toBoolean() ? name : JSValue("NodeBuffer_" + uniform.get("id").toString()));
+        }
+        return uniform;
+    }
+    if (method == "getPropertyName") {
+        const auto name = a.get("name");
+        if (!a.get("isNodeUniform").toBoolean()) return name;
+        const auto type = a.get("type").toString();
+        if (isStorage(type) || type == "buffer") return isCustomStruct(a) ? name : JSValue(name.toString() + ".value");
+        return a.get("groupNode").get("name").toString() + "." + name.toString();
+    }
+    if (method == "generateArrayDeclaration") return "array< " + typeName(a.toString()) + ", " + arg(args, 1).toString() + " >";
+    if (method == "getVar") {
+        const auto count = arg(args, 2, nullptr);
+        const auto type = count.isNull() ? typeName(a.toString()) :
+            call(builder, "generateArrayDeclaration", {a, count}).toString();
+        return "var" + arg(args, 3, "").toString() + " " + arg(args, 1).toString() + " : " + type;
+    }
+    if (method == "getVars") return getVars(builder, args);
+    if (method == "generateConstStatement") return "const " + arg(args, 1).toString();
+    if (method == "generateLetStatement") return "let " + arg(args, 1).toString();
+    if (method == "getBitcastMethod") return "bitcast<" + typeName(a.toString()) + ">";
+    if (method == "getTernary") return "select( " + arg(args, 2).toString() + ", " + arg(args, 1).toString() + ", " + a.toString() + " )";
+    if (method == "getScopedArray") {
+        auto arrays = builder.get("_scopedArrays");
+        const auto name = a.toString();
+        if (!arrays.has(name)) {
+            auto type = typeName(arg(args, 2).toString());
+            if (arg(args, 4).toBoolean()) type = "atomic<" + type + ">";
+            arrays.set(name, "var<" + arg(args, 1).toString() + "> " + name +
+                      " : array< " + type + ", " + arg(args, 3).toString() + " >;\n");
+        }
+        return a;
+    }
+    if (method == "buildFunctionCode") {
+        const auto layout = a.get("layout");
+        const auto flow = call(builder, "flowShaderNode", {a});
+        auto code = "fn " + layout.get("name").toString() + "( ";
+        const auto inputs = layout.get("inputs");
+        for (std::uint32_t i = 0; i < inputs.length(); ++i) {
+            if (i != 0) code += ", ";
+            const auto input = inputs.get(JSValue(i));
+            code += input.get("name").toString() + " : " + typeName(input.get("type").toString());
+        }
+        code += " )";
+        const auto type = layout.get("type").toString();
+        if (type != "void") code += " -> " + typeName(type);
+        code += " {\n" + flow.get("vars").toString() + flow.get("code").toString();
+        if (type != "void" && flow.get("result").toBoolean()) code += "\treturn " + flow.get("result").toString() + ";\n";
+        return code + "}\n";
+    }
+    if (method == "getMethod") {
+        const auto name = a.toString();
+        static constexpr std::pair<std::string_view, std::string_view> names[] = {
+            {"dFdx", "dpdx"}, {"dFdy", "dpdy"}, {"inversesqrt", "inverseSqrt"},
+            {"faceforward", "faceForward"}, {"floatBitsToUint", "bitcast<u32>"},
+            {"intBitsToFloat", "bitcast<f32>"}, {"uintBitsToFloat", "bitcast<f32>"}
+        };
+        for (const auto& [from, to] : names) {
+            if (name == from) return std::string(to);
+        }
+        return a;
+    }
+    throw std::logic_error("WGSLNodeBuilder: unknown method " + method);
+}
+
+JSValue createBuilder(const JSValue& computeNode, const JSValue& renderer) {
+    const auto base = nativeNodeBuilderConstructor();
+    auto builder = base.construct({computeNode, renderer, nativeWGSLNodeParserConstructor().construct()});
+    auto prototype = JSValue::object(base.get("prototype"));
+    for (const auto* name : {"getType", "getInstanceIndex", "getInvocationLocalIndex", "isAvailable",
+         "hasBuiltin", "getUniformFromNode", "getPropertyName", "generateArrayDeclaration", "getVar", "getVars",
+         "generateConstStatement", "generateLetStatement", "getBitcastMethod", "getTernary", "getScopedArray",
+         "buildFunctionCode", "getMethod"}) {
+        prototype.set(name, JSValue::function(dispatch, {name, base.get("prototype")}, name, 0));
+    }
+    // Assembly runs after traversal so the C++ reflection layout and WGSL
+    // declarations are built from the same resources in the same order.
+    prototype.set("buildCode", JSValue::function(+[](const JSValue&, const Args&, const Args&) -> JSValue { return {}; }));
+    builder.setPrototype(prototype);
+    builder.set("compute", computeNode);
+    builder.set("allowEarlyReturns", true);
+    builder.set("_scopedArrays", JSValue::object(nullptr));
+    return builder;
+}
+} // namespace
+
+std::vector<std::byte> WGSLComputeUniformBinding::bytes() const {
+    std::vector<std::byte> result(byteSize);
+    for (const auto& field : fields) {
+        const auto value = field.node.get("value");
+        const auto layout = uniformLayout(field.type);
+        for (std::size_t column = 0; column < layout.columns; ++column) {
+            for (std::size_t row = 0; row < layout.rows; ++row) {
+                auto component = value;
+                if (layout.columns > 1) {
+                    component = value.get("elements").get(JSValue(static_cast<unsigned>(column * layout.rows + row)));
+                } else if (layout.rows > 1) {
+                    component = value.get(field.type == "color" ? std::string("rgb").substr(row, 1) :
+                                                               std::string("xyzw").substr(row, 1));
+                }
+                const auto number = component.toNumber();
+                auto* destination = result.data() + field.offset + column * layout.columnStride() + row * 4;
+                if (field.type == "uint" || field.type == "int" || field.type.starts_with("uvec") || field.type.starts_with("ivec")) {
+                    const auto word = toUint32(number);
+                    std::memcpy(destination, &word, sizeof(word));
+                } else {
+                    const auto word = static_cast<float>(number);
+                    std::memcpy(destination, &word, sizeof(word));
+                }
+            }
+        }
+    }
+    return result;
+}
+
+WGSLComputeProgram buildWGSLComputeProgram(const JSValue& computeNode, const JSValue& renderer) {
+    if (!computeNode.isObject() || !computeNode.get("isComputeNode").strictEquals(true))
+        throw std::invalid_argument("WGSLNodeBuilder: compute() requires a TSL ComputeNode");
+    WGSLComputeProgram result{};
+    result.workgroupSize = workgroupSize(computeNode);
+    auto builder = createBuilder(computeNode, renderer);
+    const auto onNodeBuilderCreated = renderer.get("debug").get("onNodeBuilderCreated");
+    if (!onNodeBuilderCreated.isNull() && !onNodeBuilderCreated.isUndefined())
+        onNodeBuilderCreated.call({}, {builder, computeNode});
+    call(builder, "build");
+    builder.set("shaderStage", "compute");
+    const auto groups = getBindings(builder, result);
+    const auto& [x, y, z] = result.workgroupSize;
+    const auto sx = std::to_string(x), sy = std::to_string(y), sz = std::to_string(z);
+    auto source = call(builder, "getSignature").toString() + "\nvar<private> instanceIndex : u32;\n";
+    const auto arrays = builder.get("_scopedArrays");
+    for (const auto& key : arrays.ownPropertyNames()) source += arrays.get(key).toString();
+    source += getStructs(builder) + groups;
+    source += call(builder, "getVars", {"compute", true}).toString();
+    source += call(builder, "getCodes", {"compute"}).toString();
+    source += "\n@compute @workgroup_size( " + sx + ", " + sy + ", " + sz + " )\n"
+        "fn main( @builtin(global_invocation_id) globalId : vec3<u32>,\n"
+        "\t@builtin(workgroup_id) workgroupId : vec3<u32>,\n"
+        "\t@builtin(local_invocation_id) localId : vec3<u32>,\n"
+        "\t@builtin(num_workgroups) numWorkgroups : vec3<u32>";
+    if (builder.get("_invocationLocalIndex").toBoolean())
+        source += ",\n\t@builtin(local_invocation_index) invocationLocalIndex : u32";
+    source += " ) {\n\tinstanceIndex = globalId.x\n"
+              "\t\t+ globalId.y * ( " + sx + " * numWorkgroups.x )\n"
+              "\t\t+ globalId.z * ( " + sx + " * numWorkgroups.x ) * ( " + sy + " * numWorkgroups.y );\n";
+    source += builder.get("flowCode").get("compute").toString();
+    const auto flows = builder.get("flowNodes").get("compute");
+    for (std::uint32_t i = 0; i < flows.length(); ++i) {
+        const auto node = flows.get(JSValue(i));
+        source += call(builder, "getFlowData", {node}).get("code").toString();
+    }
+    result.source = std::move(source) + "}\n";
+    result.updateNodes = builder.get("updateNodes");
+    result.updateBeforeNodes = builder.get("updateBeforeNodes");
+    result.updateAfterNodes = builder.get("updateAfterNodes");
+    return result;
+}

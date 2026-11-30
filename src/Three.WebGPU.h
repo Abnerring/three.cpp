@@ -2,19 +2,21 @@
 
 #include "Three.Core.h"
 #include "materials/nodes/NodeMaterials.h"
+#ifdef THREECPP_HAS_VULKAN
+#include "renderers/webgpu/WebGPURenderer.h"
+#endif
 
 // Aggregator port of src/Three.WebGPU.js from the pinned three.js revision (see upstream.json).
 //
 // The pinned file re-exports the core surface, the node materials aggregator and the WebGPU renderer
-// stack. As with Three.WebGPU.Nodes.js only the core aggregator has a C++ counterpart today; the
-// re-export list is reproduced here so the missing pieces stay visible:
+// stack. The re-export list tracks the Vulkan renderer port:
 //
 //   export * from './Three.Core.js';                        -> #include "Three.Core.h"
 //   export * from './materials/nodes/NodeMaterials.js';     -> NodeMaterials.h
-//   WebGPURenderer           -> not ported yet
+//   WebGPURenderer           -> Vulkan node compute
 //   WebGPUBackend            -> not ported yet
 //   WebGLBackend             -> not ported yet
-//   Renderer                 -> not ported yet
+//   Renderer                 -> common compute orchestration
 //   Backend                  -> not ported yet
 //   WebGLCapabilities        -> not ported yet
 //   Lighting                 -> not ported yet

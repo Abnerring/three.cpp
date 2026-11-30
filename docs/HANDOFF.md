@@ -1,3 +1,9 @@
+# 2026-12-01 TSL 执行 Vulkan 存储缓冲计算
+
+WebGPURenderer 复用 Vulkan 设备和队列。Renderer 按节点身份和 version 缓存构建结果，按 NodeFrame 更新 uniform。WGSLNodeBuilder 通过原生节点遍历生成 WGSL。固定版 Tint 生成 SPIR-V 1.3，并由 SPIRV-Tools 按 Vulkan 1.1 验证。依赖归档和许可证记录在 upstream.json。离线归档路径可通过 THREECPP_TINT_ARCHIVE_DIR 配置。
+
+Windows 端到端验证覆盖 TSL 写入 GPU 存储、动态尾部保护、管线复用和 ArrayBuffer 部分读回。ReadbackBuffer 构造和事件已移植，GPU 映射的 release 与 dispose 待接入。下一步完善现代资源绑定，并接入节点材质的顶点和片段阶段。
+
 # 2026-12-01 Vulkan 存储缓冲计算
 
 复用传统 Vulkan 渲染器的设备和队列。新增经过 SPIRV-Tools 验证的 GLSL 计算编译入口，以及按组、按调用数和 GPU 间接调度。当前支持 32 位数组元素及单个存储缓冲描述符，支持同一着色器使用多个绑定。存储按属性身份复用，并支持版本更新、局部上传、释放和读回。

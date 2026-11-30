@@ -1,3 +1,9 @@
+# 2026-12-01 TSL 执行 Vulkan 存储缓冲计算
+
+- 测试从 WebGPURenderer.compute() 执行原生 TSL Fn，经过 WGSL 生成、Tint 编译、Vulkan 调度和异步读回。修改同一节点的 count（10→5）后，只更新前五项，复用 Vulkan 管线，onInit 仅调用一次。还覆盖部分读回到已有 ArrayBuffer。
+- 固定版 three.js 对照验证了节点生成的边界判断、动态 count uniform 和 NodeBuilder 状态复用。四项定向 CTest 通过。原生 TSL、底层 Vulkan 计算和 Win32 呈现均通过 Khronos Vulkan 同步验证。
+- 固定版审计通过，共 1,251 项，扩展缺失 292 项，AST 解析错误为 0。节点纹理计算、subgroup、ReadbackBuffer 映射生命周期及现代绘制待验收。
+
 # 2026-12-01 Vulkan 存储缓冲计算
 
 - 3 项定向 CTest 通过。Vulkan 计算和 Win32 呈现均通过 Khronos Vulkan 同步验证。

@@ -178,6 +178,35 @@
         "license": "licenses/essl/SPIRV-Headers-LICENSE",
         "licenseSHA256": "ea43b1de38a6f90c488800d66dec1ed671e68cda530266bc96951fb5b6307613",
         "purpose": "Pinned SPIR-V definitions used to source-build the validator"
+      },
+      {
+        "name": "Dawn Tint",
+        "revision": "e233c20776f58353e0bcdfd8e7c6490f98bbb3c8",
+        "sources": [
+          {
+            "source": "https://codeload.github.com/google/dawn/zip/e233c20776f58353e0bcdfd8e7c6490f98bbb3c8",
+            "sourceSHA256": "7d572e310be71aedc2b20336b2fd9c83f87fc60999c1e2552b7744c13651ec9a"
+          }
+        ],
+        "implementation": "src/renderers/vulkan/VulkanWgslCompiler.cpp",
+        "dependencyLock": "cmake/tint/CMakeLists.txt",
+        "license": "licenses/tint/Dawn-LICENSE.txt",
+        "licenseSHA256": "0493f897193af1796d5054659f45ec7d4c5af648fa67a99f01d30e55cc805abc",
+        "purpose": "Native WGSL parsing and SPIR-V 1.3 generation for Vulkan 1.1"
+      },
+      {
+        "name": "Abseil C++ for Tint",
+        "revision": "60f173160384d96c690ecd29728105ad95ee665c",
+        "sources": [
+          {
+            "source": "https://codeload.github.com/abseil/abseil-cpp/zip/60f173160384d96c690ecd29728105ad95ee665c",
+            "sourceSHA256": "601bc97c066f1437430768d486f37b2cd04d4e8d9e04dc213367308c5d039f4c"
+          }
+        ],
+        "dependencyLock": "cmake/tint/CMakeLists.txt",
+        "license": "licenses/tint/Abseil-LICENSE.txt",
+        "licenseSHA256": "c79a7fea0e3cac04cd43f20e7b648e5a0ff8fa5344e644b0ee09ca1162b62747",
+        "purpose": "Pinned upstream Abseil strings library for Tint"
       }
     ],
     "auditedCommit": "11738a9d55e502fb484cefffcea3a66dc44e9fe9",
@@ -942,7 +971,7 @@
       "path": "src/renderers/common",
       "upstreamFiles": 58,
       "moduleCount": 58,
-      "modulesWithCppFiles": 21,
+      "modulesWithCppFiles": 23,
       "verifiedComplete": 0
     },
     {
@@ -1012,7 +1041,7 @@
       "path": "src/renderers/webgpu",
       "upstreamFiles": 3,
       "moduleCount": 3,
-      "modulesWithCppFiles": 0,
+      "modulesWithCppFiles": 1,
       "verifiedComplete": 0
     },
     {
@@ -1026,7 +1055,7 @@
       "path": "src/renderers/webgpu/nodes",
       "upstreamFiles": 5,
       "moduleCount": 5,
-      "modulesWithCppFiles": 2,
+      "modulesWithCppFiles": 3,
       "verifiedComplete": 0
     },
     {
@@ -14875,8 +14904,8 @@
       "scope": "src",
       "kind": "core",
       "upstreamSha256": "bb93f8dd08e6513a3fb929851a7979245f5576086049e98cecd35fd46548f78d",
-      "header": null,
-      "implementation": null,
+      "header": "src/renderers/common/ReadbackBuffer.h",
+      "implementation": "src/renderers/common/ReadbackBuffer.cpp",
       "expectedHeader": "src/renderers/common/ReadbackBuffer.h",
       "expectedImplementation": "src/renderers/common/ReadbackBuffer.cpp",
       "status": "vulkan-port-pending",
@@ -15172,8 +15201,8 @@
       "scope": "src",
       "kind": "core",
       "upstreamSha256": "2e94df7a610cd8537057d531bdb76013544fb345df10abae4404e831acd23e17",
-      "header": null,
-      "implementation": null,
+      "header": "src/renderers/common/Renderer.h",
+      "implementation": "src/renderers/common/Renderer.cpp",
       "expectedHeader": "src/renderers/common/Renderer.h",
       "expectedImplementation": "src/renderers/common/Renderer.cpp",
       "status": "vulkan-port-pending",
@@ -20703,8 +20732,8 @@
       "scope": "src",
       "kind": "core",
       "upstreamSha256": "12165c87eb48199ad177041f124d030a965ba1b4cfcc03c59a84a2b4195ee6ab",
-      "header": null,
-      "implementation": null,
+      "header": "src/renderers/webgpu/WebGPURenderer.h",
+      "implementation": "src/renderers/webgpu/WebGPURenderer.cpp",
       "expectedHeader": "src/renderers/webgpu/WebGPURenderer.h",
       "expectedImplementation": "src/renderers/webgpu/WebGPURenderer.cpp",
       "status": "vulkan-port-pending",
@@ -21405,8 +21434,8 @@
       "scope": "src",
       "kind": "core",
       "upstreamSha256": "8ea8f9b191804348716567844b01dabdd212c0cb9d99a0311b035c10987df4c5",
-      "header": null,
-      "implementation": null,
+      "header": "src/renderers/webgpu/nodes/WGSLNodeBuilder.h",
+      "implementation": "src/renderers/webgpu/nodes/WGSLNodeBuilder.cpp",
       "expectedHeader": "src/renderers/webgpu/nodes/WGSLNodeBuilder.h",
       "expectedImplementation": "src/renderers/webgpu/nodes/WGSLNodeBuilder.cpp",
       "status": "vulkan-port-pending",

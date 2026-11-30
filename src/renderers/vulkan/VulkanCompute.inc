@@ -32,9 +32,10 @@ ComputeProgram& computeProgram(std::span<const std::uint32_t> words) {
         invocations *= dimension;
     }
     for (const auto& binding : reflected.descriptors) {
-        if (binding.type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER || binding.count != 1 ||
+        if ((binding.type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && binding.type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) ||
+            binding.count != 1 ||
             !binding.arrayDimensions.empty())
-            throw std::invalid_argument("Compute pipeline requires single storage buffer descriptors");
+            throw std::invalid_argument("Compute pipeline requires individual storage or uniform buffer descriptors");
     }
 
     const auto stage = module.pipelineStages().front();
@@ -169,8 +170,9 @@ BufferRef uploadComputeStorage(const JSValue& attribute) {
 }
 
 void dispatchCompute(std::span<const std::uint32_t> words, std::span<const VulkanCompute::StorageBinding> bindings,
+                     std::span<const VulkanCompute::UniformBinding> uniforms,
                      std::array<std::uint32_t, 3> groups, std::optional<std::uint64_t> count,
-                     const JSValue& indirect = {}) {
+                     const JSValue& indirect = {}, bool updateIndirectAttribute = false) {
     if (!queueSupportsCompute) throw std::runtime_error("The Vulkan renderer queue does not support compute");
     if (computing || disposing) throw std::logic_error("Cannot reenter Vulkan compute submission");
     const struct ResetComputing {
@@ -187,17 +189,39 @@ void dispatchCompute(std::span<const std::uint32_t> words, std::span<const Vulka
 
     const auto layouts = program.layout->setLayouts();
     const auto& descriptions = program.layout->description().sets;
-    std::vector<const VulkanCompute::StorageBinding*> ordered;
+    struct Binding {
+        std::uint32_t set;
+        std::uint32_t binding;
+        VkDescriptorType type;
+        const VulkanCompute::StorageBinding* storage = nullptr;
+        const VulkanCompute::UniformBinding* uniform = nullptr;
+    };
+    std::vector<Binding> ordered;
+    std::uint32_t storageCount = 0, uniformCount = 0;
     for (std::size_t set = 0; set < descriptions.size(); ++set) {
         for (const auto& entry : descriptions[set]) {
-            const auto match = std::ranges::find_if(bindings, [&](const auto& binding) {
-                return binding.set == set && binding.binding == entry.binding;
-            });
-            if (match == bindings.end()) throw std::invalid_argument("Missing compute storage binding");
-            ordered.push_back(&*match);
+            Binding binding{static_cast<std::uint32_t>(set), entry.binding, entry.descriptorType};
+            const auto matches = [&](const auto& input) {
+                return input.set == set && input.binding == entry.binding;
+            };
+            if (entry.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
+                const auto match = std::ranges::find_if(bindings, matches);
+                if (match == bindings.end()) throw std::invalid_argument("Missing compute storage binding");
+                binding.storage = &*match;
+                ++storageCount;
+            } else {
+                const auto match = std::ranges::find_if(uniforms, matches);
+                if (match == uniforms.end()) throw std::invalid_argument("Missing compute uniform binding");
+                if (match->bytes.empty() || match->bytes.size() > computeLimits.maxUniformBufferRange)
+                    throw std::out_of_range("Compute uniform buffer size is outside device limits");
+                binding.uniform = &*match;
+                ++uniformCount;
+            }
+            ordered.push_back(binding);
         }
     }
-    if (ordered.size() != bindings.size()) throw std::invalid_argument("Unexpected or duplicate compute storage binding");
+    if (storageCount != bindings.size() || uniformCount != uniforms.size())
+        throw std::invalid_argument("Unexpected or duplicate compute descriptor binding");
 
     struct DescriptorPool {
         Impl& impl;
@@ -208,11 +232,13 @@ void dispatchCompute(std::span<const std::uint32_t> words, std::span<const Vulka
     } pool{*this};
     std::vector<VkDescriptorSet> sets(layouts.size());
     if (!layouts.empty()) {
-        const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<std::uint32_t>(ordered.size())};
+        std::vector<VkDescriptorPoolSize> sizes;
+        if (storageCount) sizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, storageCount});
+        if (uniformCount) sizes.push_back({VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, uniformCount});
         VkDescriptorPoolCreateInfo create{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         create.maxSets = static_cast<std::uint32_t>(layouts.size());
-        create.poolSizeCount = 1;
-        create.pPoolSizes = &size;
+        create.poolSizeCount = static_cast<std::uint32_t>(sizes.size());
+        create.pPoolSizes = sizes.data();
         check(api.vkCreateDescriptorPool(device, &create, nullptr, &pool.handle), "vkCreateDescriptorPool(compute)");
         VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
         allocate.descriptorPool = pool.handle;
@@ -222,6 +248,8 @@ void dispatchCompute(std::span<const std::uint32_t> words, std::span<const Vulka
     }
     std::vector<VkDescriptorBufferInfo> buffers(ordered.size());
     std::vector<VkWriteDescriptorSet> writes(ordered.size());
+    std::vector<BufferRef> uniformBuffers;
+    uniformBuffers.reserve(uniformCount);
     // The same attribute may be bound multiple times. Upload once per dispatch and retain it until completion.
     std::vector<std::pair<JSValue, BufferRef>> uploaded;
     const auto acquireStorage = [&](const JSValue& attribute) {
@@ -235,21 +263,27 @@ void dispatchCompute(std::span<const std::uint32_t> words, std::span<const Vulka
     if (!indirect.isUndefined() && !indirect.get("isIndirectStorageBufferAttribute").strictEquals(true))
         throw JSTypeError("Expected an IndirectStorageBufferAttribute");
     for (std::size_t i = 0; i < ordered.size(); ++i) {
-        const auto& entry = *ordered[i];
-        const auto buffer = acquireStorage(entry.attribute);
+        const auto& entry = ordered[i];
+        const auto buffer = entry.storage ? acquireStorage(entry.storage->attribute) :
+            uniformBuffers.emplace_back(sharedBuffer(entry.uniform->bytes.size(), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                                                      entry.uniform->bytes.data()));
         buffers[i] = {buffer->buffer, 0, buffer->size};
         auto& write = writes[i];
         write.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         write.dstSet = sets[entry.set];
         write.dstBinding = entry.binding;
         write.descriptorCount = 1;
-        write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        write.descriptorType = entry.type;
         write.pBufferInfo = &buffers[i];
     }
     if (!indirect.isUndefined()) {
-        // An indirect-only argument reads the resident GPU data, even for dynamic attributes.
-        const auto storage = findComputeStorage(indirect);
-        indirectBuffer = storage == computeStorage.end() ? uploadComputeStorage(indirect) : storage->buffer;
+        if (updateIndirectAttribute) {
+            // Renderer._updateDispatchSize updates the indirect attribute before dispatch.
+            indirectBuffer = acquireStorage(indirect);
+        } else {
+            const auto storage = findComputeStorage(indirect);
+            indirectBuffer = storage == computeStorage.end() ? uploadComputeStorage(indirect) : storage->buffer;
+        }
         if (indirectBuffer->size < sizeof(VkDispatchIndirectCommand))
             throw std::out_of_range("Indirect storage requires three workgroup counts");
     }

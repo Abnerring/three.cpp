@@ -351,6 +351,7 @@ target_sources(threecpp PRIVATE
     src/renderers/common/StorageBufferAttribute.cpp
     src/renderers/common/IndirectStorageBufferAttribute.cpp
     src/renderers/common/StorageInstancedBufferAttribute.cpp
+    src/renderers/common/ReadbackBuffer.cpp
     src/nodes/core/SpriteUtils.cpp
     src/nodes/utils/SetNode.cpp
     src/nodes/core/TriplanarTextures.cpp
@@ -814,6 +815,8 @@ if(THREECPP_BUILD_VULKAN)
         "${CMAKE_CURRENT_SOURCE_DIR}/src/renderers/vulkan/lib/spirv_reflect")
     set_target_properties(threecpp_spirv_reflect PROPERTIES POSITION_INDEPENDENT_CODE ON)
     add_library(threecpp_vulkan src/renderers/VulkanRenderer.cpp
+        src/renderers/common/Renderer.cpp src/renderers/common/RendererComputeProgram.cpp
+        src/renderers/webgpu/WebGPURenderer.cpp src/renderers/webgpu/nodes/WGSLNodeBuilder.cpp
         src/renderers/vulkan/VulkanBufferCommands.cpp src/renderers/vulkan/VulkanBindingCommands.cpp
         src/renderers/vulkan/VulkanComputeDispatchSize.cpp
         src/renderers/vulkan/VulkanProgramCommands.cpp
@@ -839,6 +842,14 @@ if(THREECPP_BUILD_VULKAN)
             src/renderers/vulkan/VulkanShaderCompilerCompute.cpp)
         target_link_libraries(threecpp_vulkan PRIVATE threecpp_essl_native)
         target_compile_definitions(threecpp_vulkan PUBLIC THREECPP_HAS_NATIVE_ESSL=1)
+    endif()
+    option(THREECPP_NATIVE_TINT "Build the pinned native Tint compiler for WGSL node shaders" ${THREECPP_NATIVE_ESSL})
+    if(THREECPP_NATIVE_TINT)
+        if(NOT THREECPP_NATIVE_ESSL)
+            message(FATAL_ERROR "THREECPP_NATIVE_TINT uses the SPIRV-Tools build provided by THREECPP_NATIVE_ESSL. Enable THREECPP_NATIVE_ESSL or disable THREECPP_NATIVE_TINT.")
+        endif()
+        add_subdirectory(cmake/tint EXCLUDE_FROM_ALL)
+        target_link_libraries(threecpp_vulkan PRIVATE threecpp_tint_native)
     endif()
     add_executable(vulkan_basic examples/vulkan_basic.cpp)
     target_link_libraries(vulkan_basic PRIVATE threecpp::vulkan)

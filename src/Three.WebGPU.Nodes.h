@@ -2,6 +2,9 @@
 
 #include "Three.Core.h"
 #include "materials/nodes/NodeMaterials.h"
+#ifdef THREECPP_HAS_VULKAN
+#include "renderers/webgpu/WebGPURenderer.h"
+#endif
 
 // Aggregator port of src/Three.WebGPU.Nodes.js from the pinned three.js revision (see upstream.json).
 //
@@ -11,7 +14,7 @@
 //
 //   export * from './Three.Core.js';                        -> #include "Three.Core.h"
 //   export * from './materials/nodes/NodeMaterials.js';     -> NodeMaterials.h
-//   WebGPURenderer           -> not ported yet (renderer side is Vulkan here)
+//   WebGPURenderer           -> Vulkan node compute
 //   WebGPUBackend            -> not ported yet
 //   WebGLBackend             -> not ported yet
 //   Lighting                 -> not ported yet
@@ -21,5 +24,4 @@
 //   RenderPipeline           -> not ported yet
 //   DirectRenderPipeline     -> not ported yet
 //
-// This is therefore a partial aggregator: it exposes exactly the same core entry as the pinned file
-// and records every re-export that is still missing.
+// Partial aggregator for the pinned WebGPU nodes entry.

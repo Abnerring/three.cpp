@@ -3551,18 +3551,21 @@ struct VulkanRenderer::Impl {
 };
 
 void VulkanCompute::dispatch(VulkanRenderer& renderer, std::span<const std::uint32_t> spirv,
-                             std::span<const StorageBinding> bindings, std::array<std::uint32_t, 3> groups) {
-    renderer.impl->dispatchCompute(spirv, bindings, groups, std::nullopt);
+                             std::span<const StorageBinding> bindings, std::array<std::uint32_t, 3> groups,
+                             std::span<const UniformBinding> uniforms) {
+    renderer.impl->dispatchCompute(spirv, bindings, uniforms, groups, std::nullopt);
 }
 
 void VulkanCompute::dispatchCount(VulkanRenderer& renderer, std::span<const std::uint32_t> spirv,
-                                  std::span<const StorageBinding> bindings, std::uint64_t count) {
-    renderer.impl->dispatchCompute(spirv, bindings, {}, count);
+                                  std::span<const StorageBinding> bindings, std::uint64_t count,
+                                  std::span<const UniformBinding> uniforms) {
+    renderer.impl->dispatchCompute(spirv, bindings, uniforms, {}, count);
 }
 
 void VulkanCompute::dispatchIndirect(VulkanRenderer& renderer, std::span<const std::uint32_t> spirv,
-                                     std::span<const StorageBinding> bindings, const JSValue& attribute) {
-    renderer.impl->dispatchCompute(spirv, bindings, {}, std::nullopt, attribute);
+                                     std::span<const StorageBinding> bindings, const JSValue& attribute,
+                                     std::span<const UniformBinding> uniforms, bool updateIndirectAttribute) {
+    renderer.impl->dispatchCompute(spirv, bindings, uniforms, {}, std::nullopt, attribute, updateIndirectAttribute);
 }
 
 std::vector<std::byte> VulkanCompute::readStorage(VulkanRenderer& renderer, const JSValue& attribute,
@@ -3935,6 +3938,7 @@ const VulkanRendererInfo& VulkanRenderer::getInfo() const {
     impl->info.triangles = render.get("triangles").toNumber();
     impl->info.lines = render.get("lines").toNumber();
     impl->info.points = render.get("points").toNumber();
+    impl->info.computePipelines = impl->computePrograms.size();
     return impl->info;
 }
 std::vector<std::string> VulkanRenderer::getValidationMessages() const {

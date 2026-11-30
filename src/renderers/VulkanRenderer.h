@@ -38,6 +38,7 @@ struct VulkanRendererInfo {
     std::uint64_t attributeBuffers = 0;
     std::uint64_t attributeUploadBuffers = 0;
     std::uint64_t textureImages = 0, textureUploads = 0;
+    std::uint64_t computePipelines = 0;
     // Actual live target allocations (including the screen and internal spare), not cache keys.
     std::uint64_t renderTargets = 0, renderTargetImages = 0;
     bool validationEnabled = false;
