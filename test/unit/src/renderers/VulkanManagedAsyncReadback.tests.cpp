@@ -268,7 +268,7 @@ void asyncReads(bool validation) {
 }
 
 void defaultFramebufferReads(bool validation, bool alpha) {
-    VulkanRenderer renderer({size, size, validation, alpha});
+    VulkanRenderer renderer({size, size, validation, alpha, true, alpha});
     auto facade = renderer.object();
     facade.set("autoClear", false);
     const auto gl = call(facade, "getContext");

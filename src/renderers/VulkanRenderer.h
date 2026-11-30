@@ -21,6 +21,9 @@ struct VulkanRendererParameters {
     bool validation = false;
     bool alpha = false;
     bool premultipliedAlpha = true;
+    // WebGLRenderer creates its own context with alpha enabled. This override
+    // also models applications that provide an opaque native context.
+    bool contextAlpha = true;
 };
 
 struct VulkanRendererInfo {

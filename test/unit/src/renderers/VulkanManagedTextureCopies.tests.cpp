@@ -97,9 +97,9 @@ constexpr auto quadrants = R"(
     }
 )";
 
-JSValue target(int size) {
+JSValue target(int size, int format = RGBAFormat) {
     return nativeWebGLRenderTargetConstructor().construct({size, size, fields({
-        {"depthBuffer", false}, {"magFilter", NearestFilter}, {"minFilter", NearestFilter}
+        {"depthBuffer", false}, {"format", format}, {"magFilter", NearestFilter}, {"minFilter", NearestFilter}
     })});
 }
 
@@ -109,8 +109,8 @@ struct Fixture {
     JSValue gl;
     JSValue camera;
 
-    explicit Fixture(bool validation)
-        : renderer({screenSize, screenSize, validation}), facade(renderer.object()), gl(call(facade, "getContext")),
+    explicit Fixture(bool validation, bool contextAlpha = true)
+        : renderer({screenSize, screenSize, validation, false, true, contextAlpha}), facade(renderer.object()), gl(call(facade, "getContext")),
           camera(nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10})) {
         renderer.srgbOutput = false;
         facade.set("outputColorSpace", LinearSRGBColorSpace);
@@ -277,6 +277,25 @@ void setTexel(Uint8Array& data, int x, int y, const Pixel& rgba) {
         data[(y * 4 + x) * 4 + channel] = std::uint8_t(rgba[channel]);
 }
 
+void rejectFramebufferCopyWithoutAlpha(bool validation) {
+    Fixture fixture(validation, false);
+    Uint8Array pixels(4 * 4 * 4);
+    for (int y = 0; y < 4; ++y)
+        for (int x = 0; x < 4; ++x) setTexel(pixels, x, y, magenta);
+    auto destination = nativeDataTextureConstructor().construct({NativeArray_detail::wrap(pixels), 4, 4});
+    destination.set("needsUpdate", true);
+    call(fixture.facade, "initTexture", {destination});
+    fixture.draw(scene(quadrants));
+    fixture.noError("Preparing the default framebuffer and RGBA8 texture");
+    call(fixture.facade, "copyFramebufferToTexture", {destination, point(30, 30)});
+    require(call(fixture.gl, "getError").strictEquals(fixture.gl.get("INVALID_OPERATION")),
+        "An RGB default framebuffer cannot be copied into RGBA8");
+    fixture.sample(destination);
+    expectTexel(fixture.renderer.readPixels(), 4, 2, 0, magenta);
+    fixture.noError("Sampling the texture after rejecting the framebuffer copy");
+    fixture.checkValidation();
+}
+
 void copyUnuploadedDataTexture(bool validation) {
     Fixture fixture(validation);
     Uint8Array destinationBytes(4 * 4 * 4);
@@ -373,6 +392,92 @@ std::vector<std::uint8_t> sampleVolumeSlice(Fixture& fixture, const JSValue& vol
     return fixture.renderer.readPixels();
 }
 
+void copySubImageFormats(bool validation, bool volume) {
+    Fixture fixture(validation);
+    constexpr int size = 4;
+    constexpr int depth = 2;
+    constexpr int slice = 1;
+    const auto pattern = scene(
+        "precision highp float;out vec4 color;void main(){color=vec4(.25,.75,.5,.5);}");
+    const auto rgbaSource = target(size);
+    const auto rgSource = target(size, RGFormat);
+    const auto drawSource = [&](const JSValue& source) {
+        fixture.bind(source);
+        fixture.draw(pattern);
+        fixture.noError("Rendering the CopyTexSubImage source");
+        const auto framebuffer = call(fixture.gl, "getParameter", {drawBinding});
+        require(framebuffer.isObject(), "The copy source has an offscreen framebuffer");
+        fixture.bind();
+        return framebuffer;
+    };
+    const auto rgbaFramebuffer = drawSource(rgbaSource);
+    const auto rgFramebuffer = drawSource(rgSource);
+    const auto state = fixture.facade.get("state");
+    const auto textureTarget = fixture.gl.get(volume ? "TEXTURE_3D" : "TEXTURE_2D");
+    const std::string method = volume ? "copyTexSubImage3D" : "copyTexSubImage2D";
+    struct Case {
+        JSValue source;
+        int format;
+        const char* internalFormat;
+        bool valid;
+        Pixel before;
+        Pixel after;
+    };
+    const std::array cases{
+        Case{rgbaFramebuffer, RGFormat, "RG8", true, red, {64, 191, 0, 255}},
+        Case{rgFramebuffer, RGBAFormat, "RGBA8", false, magenta, magenta},
+        Case{rgbaFramebuffer, RGBAFormat, "SRGB8_ALPHA8", false, magenta, magenta},
+    };
+    for (const auto& test : cases) {
+        const int channels = test.format == RGFormat ? 2 : 4;
+        Uint8Array pixels(size * size * channels * (volume ? depth : 1));
+        for (std::size_t i = 0; i < pixels.size(); ++i)
+            pixels[i] = std::uint8_t(test.before[i % channels]);
+        const auto bytes = NativeArray_detail::wrap(pixels);
+        auto destination = volume
+            ? nativeData3DTextureConstructor().construct({bytes, size, size, depth})
+            : nativeDataTextureConstructor().construct({bytes, size, size});
+        destination.set("format", test.format);
+        destination.set("internalFormat", test.internalFormat);
+        destination.set("needsUpdate", true);
+        call(fixture.facade, "initTexture", {destination});
+        const auto handle = call(fixture.facade.get("properties"), "get", {destination}).get("__webglTexture");
+        require(handle.isObject(), "The copy destination has allocated texture storage");
+
+        call(state, "bindFramebuffer", {readFramebuffer, test.source});
+        require(call(fixture.gl, "checkFramebufferStatus", {readFramebuffer})
+            .strictEquals(fixture.gl.get("FRAMEBUFFER_COMPLETE")), "The read framebuffer is complete");
+        call(state, "bindTexture", {textureTarget, handle, fixture.gl.get("TEXTURE0")});
+        fixture.noError("Preparing framebuffer copy");
+        if (volume) {
+            call(fixture.gl, method.c_str(), {textureTarget, 0, 1, 1, slice, 0, 0, 2, 2});
+        } else {
+            call(fixture.gl, method.c_str(), {textureTarget, 0, 1, 1, 0, 0, 2, 2});
+        }
+        const auto error = call(fixture.gl, "getError");
+        const auto expectedError = test.valid ? JSValue(0) : fixture.gl.get("INVALID_OPERATION");
+        require(error.strictEquals(expectedError),
+            method + " into " + test.internalFormat + " expected GL error " + expectedError.toString() +
+            ", got " + error.toString());
+        call(state, "unbindTexture");
+        call(state, "bindFramebuffer", {readFramebuffer, nullptr});
+
+        std::vector<std::uint8_t> image;
+        if (volume) {
+            image = sampleVolumeSlice(fixture, destination, 0, slice);
+            expectTexel(sampleVolumeSlice(fixture, destination, 0, 0), size, 1, 1, test.before);
+        } else {
+            fixture.sample(destination);
+            image = fixture.renderer.readPixels();
+        }
+        expectTexel(image, size, 1, 1, test.after);
+        expectTexel(image, size, 2, 2, test.after);
+        expectTexel(image, size, 0, 0, test.before);
+        fixture.noError("Sampling the copy destination");
+    }
+    fixture.checkValidation();
+}
+
 void blitWithinVolumeMip(bool validation) {
     Fixture fixture(validation);
     const auto volume = initializedVolume(fixture, green, {green, blue, magenta, yellow});
@@ -444,14 +549,19 @@ int main(int argc, char** argv) {
             else throw std::runtime_error("Unknown option " + arg);
         }
         require(only.empty() || only == "framebuffer" || only == "rendered" || only == "data" || only == "depth" ||
-            only == "volume-self-blit" || only == "volume-mip",
-            "--only expects framebuffer, rendered, data, depth, volume-self-blit or volume-mip");
-        if (only.empty() || only == "framebuffer") copyFramebuffer(validation);
+            only == "volume-self-blit" || only == "volume-mip" || only == "formats-2d" || only == "formats-3d",
+            "--only expects framebuffer, rendered, data, depth, volume-self-blit, volume-mip, formats-2d or formats-3d");
+        if (only.empty() || only == "framebuffer") {
+            copyFramebuffer(validation);
+            rejectFramebufferCopyWithoutAlpha(validation);
+        }
         if (only.empty() || only == "rendered") copyRenderedTexture(validation);
         if (only.empty() || only == "data") copyUnuploadedDataTexture(validation);
         if (only.empty() || only == "depth") copyDepthTexture(validation);
         if (only.empty() || only == "volume-self-blit") blitWithinVolumeMip(validation);
         if (only.empty() || only == "volume-mip") copyVolumeMipWithRenderer(validation);
+        if (only.empty() || only == "formats-2d") copySubImageFormats(validation, false);
+        if (only.empty() || only == "formats-3d") copySubImageFormats(validation, true);
         std::cout << "Managed Vulkan texture copies passed\n";
         return 0;
     } catch (const std::exception& error) {

@@ -60,6 +60,7 @@ class VulkanTextureCommands {
         int maxTextureUnits=16,maxTextureSize=4096,maxCubeMapSize=4096;
         int max3DTextureSize=256,maxArrayLayers=256,maxSamples=1;
         int maxRenderbufferSize=4096,maxColorAttachments=4,maxDrawBuffers=4;
+        bool defaultFramebufferHasAlpha=true;
     };
     using Factory=std::function<std::shared_ptr<Storage>()>;
     using FramebufferFactory=std::function<std::shared_ptr<FramebufferStorage>()>;

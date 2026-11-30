@@ -41,7 +41,10 @@ struct SyncHandle {
     std::weak_ptr<State> owner;
     std::shared_ptr<VulkanTextureCommands::Sync> sync;
 };
-struct Level { int width=0,height=0,depth=1;std::uint32_t internalFormat=0; };
+struct Level {
+    int width=0,height=0,depth=1;
+    std::uint32_t internalFormat=0,imageType=0;
+};
 struct Texture {
     std::weak_ptr<State> owner;
     std::shared_ptr<Storage> storage;
@@ -383,7 +386,7 @@ JSValue imageCommand(const std::shared_ptr<State>& c,const Args& a,bool is3D,boo
         const auto required=requiredBytes(unpack,width,height,depth,*pixelBytes);if(!required||*required>source->bytes-first){c->error(invalidOperation);return {};}
         bytes=copyBytes(*source,first);}
     revisionAvailable(*t);
-    if(!sub){t->storage->allocate({target,internalFormat,level,1,width,height,depth,false});c->requireOpen();t->levels[{target,level}]={width,height,depth,internalFormat};++t->revision;}
+    if(!sub){t->storage->allocate({target,internalFormat,level,1,width,height,depth,false});c->requireOpen();t->levels[{target,level}]={width,height,depth,internalFormat,type};++t->revision;}
     if(width==0||height==0||depth==0)return {};
     revisionAvailable(*t);VulkanTextureCommands::Upload upload{target,format,type,level,x,y,z,width,height,depth,bytes,unpack,nullData,false};
     t->storage->upload(upload);c->requireOpen();++t->revision;return {};
@@ -418,6 +421,79 @@ std::optional<FormatBits> renderbufferFormat(std::uint32_t format){
         default:return {};
     }
 }
+enum class CopyComponent { UnsignedNormalized, SignedNormalized, Float, Signed, Unsigned };
+struct CopyColorFormat {
+    std::array<int,4> bits{};
+    CopyComponent component=CopyComponent::UnsignedNormalized;
+    bool srgb=false;
+    bool sized=true;
+};
+
+// GLES 3.0.6 sec. 3.8.5 uses the effective format of the read attachment,
+// including the format/type used to define an unsized texture image (table 3.12).
+std::optional<CopyColorFormat> copyColorFormat(std::uint32_t internalFormat, std::uint32_t imageType=0) {
+    switch(internalFormat) {
+        case 0x1903: return CopyColorFormat{{8},CopyComponent::UnsignedNormalized,false,false}; // RED
+        case 0x8227: return CopyColorFormat{{8,8},CopyComponent::UnsignedNormalized,false,false}; // RG
+        case 0x1906: return CopyColorFormat{{0,0,0,8},CopyComponent::UnsignedNormalized,false,false}; // ALPHA
+        case 0x1909: return CopyColorFormat{{8},CopyComponent::UnsignedNormalized,false,false}; // LUMINANCE
+        case 0x190a: return CopyColorFormat{{8,0,0,8},CopyComponent::UnsignedNormalized,false,false}; // LUMINANCE_ALPHA
+        case 0x1907: // RGB
+            return CopyColorFormat{imageType==0x8363?std::array{5,6,5,0}:std::array{8,8,8,0},
+                CopyComponent::UnsignedNormalized,false,false};
+        case 0x1908: { // RGBA
+            const auto bits=imageType==0x8033?std::array{4,4,4,4}:
+                imageType==0x8034?std::array{5,5,5,1}:std::array{8,8,8,8};
+            return CopyColorFormat{bits,CopyComponent::UnsignedNormalized,false,false};
+        }
+        case 0x8c41: return CopyColorFormat{{8,8,8},CopyComponent::UnsignedNormalized,true}; // SRGB8
+        case 0x8f94: return CopyColorFormat{{8},CopyComponent::SignedNormalized}; // R8_SNORM
+        case 0x8f95: return CopyColorFormat{{8,8},CopyComponent::SignedNormalized}; // RG8_SNORM
+        case 0x8f96: return CopyColorFormat{{8,8,8},CopyComponent::SignedNormalized}; // RGB8_SNORM
+        case 0x8f97: return CopyColorFormat{{8,8,8,8},CopyComponent::SignedNormalized}; // RGBA8_SNORM
+        case 0x881b: return CopyColorFormat{{16,16,16},CopyComponent::Float}; // RGB16F
+        case 0x8815: return CopyColorFormat{{32,32,32},CopyComponent::Float}; // RGB32F
+        case 0x8d8f: return CopyColorFormat{{8,8,8},CopyComponent::Signed}; // RGB8I
+        case 0x8d7d: return CopyColorFormat{{8,8,8},CopyComponent::Unsigned}; // RGB8UI
+        case 0x8d89: return CopyColorFormat{{16,16,16},CopyComponent::Signed}; // RGB16I
+        case 0x8d77: return CopyColorFormat{{16,16,16},CopyComponent::Unsigned}; // RGB16UI
+        case 0x8d83: return CopyColorFormat{{32,32,32},CopyComponent::Signed}; // RGB32I
+        case 0x8d71: return CopyColorFormat{{32,32,32},CopyComponent::Unsigned}; // RGB32UI
+        default: break;
+    }
+    const auto bits=renderbufferFormat(internalFormat);
+    if(!bits||bits->depth||bits->stencil)return {};
+    CopyComponent component=CopyComponent::UnsignedNormalized;
+    switch(internalFormat) {
+        case 0x8231:case 0x8233:case 0x8235:case 0x8237:case 0x8239:case 0x823b:
+        case 0x8d8e:case 0x8d88:case 0x8d82:
+            component=CopyComponent::Signed;
+            break;
+        case 0x822d:case 0x822f:case 0x881a:case 0x822e:case 0x8230:case 0x8814:case 0x8c3a:
+            component=CopyComponent::Float;
+            break;
+        default:
+            if(bits->integer)component=CopyComponent::Unsigned;
+            break;
+    }
+    return CopyColorFormat{{bits->red,bits->green,bits->blue,bits->alpha},component,internalFormat==0x8c43};
+}
+
+bool validCopyColorFormat(const CopyColorFormat& source, const CopyColorFormat& destination) {
+    if(source.srgb!=destination.srgb)return false;
+    // EXT_color_buffer_float allows normalized sources with a floating-point
+    // destination. The channel-size rule still applies.
+    if(source.component!=destination.component&&
+       !(source.component==CopyComponent::UnsignedNormalized&&destination.component==CopyComponent::Float))return false;
+    // No effective unsized destination exists for a 10:10:10:2 source.
+    if(!destination.sized&&source.bits==std::array{10,10,10,2})return false;
+    for(std::size_t channel=0;channel<destination.bits.size();++channel) {
+        if(destination.bits[channel]&&
+           (!source.bits[channel]||(destination.sized&&destination.bits[channel]!=source.bits[channel])))return false;
+    }
+    return true;
+}
+
 void framebufferRevisionAvailable(const Framebuffer& f){if(f.revision==std::numeric_limits<std::uint64_t>::max())throw JSRangeError("Vulkan framebuffer revision exhausted");}
 bool validFramebufferTarget(std::uint32_t target){return target==framebuffer||target==drawFramebuffer||target==readFramebuffer;}
 bool validAttachment(const State& c,std::uint32_t name){return (name>=colorAttachment0&&name-colorAttachment0<std::uint32_t(c.limits.maxColorAttachments))||name==depthAttachment||name==stencilAttachment||name==depthStencilAttachment;}
@@ -579,6 +655,26 @@ JSValue readBuffer(const std::shared_ptr<State>& c,const Args& a){
     }
     return {};
 }
+std::optional<CopyColorFormat> framebufferCopyFormat(const State& c, const Framebuffer* f,
+    std::uint32_t readBuffer) {
+    if(!f) {
+        if(readBuffer!=backBuffer)return {};
+        // WebGL drawingBufferFormat is RGB8 when alpha is disabled.
+        return copyColorFormat(c.limits.defaultFramebufferHasAlpha?0x8058:0x8051);
+    }
+    const auto attachment=f->attachments.find(readBuffer);
+    if(attachment==f->attachments.end())return {};
+    const auto& source=attachment->second;
+    if(source.renderbuffer) {
+        if(!source.renderbuffer->allocated||source.renderbuffer->samples>0)return {};
+        return copyColorFormat(source.renderbuffer->internalFormat);
+    }
+    if(!source.texture)return {};
+    const auto image=source.texture->levels.find({source.target,source.level});
+    if(image==source.texture->levels.end())return {};
+    return copyColorFormat(image->second.internalFormat,image->second.imageType);
+}
+
 JSValue copyTexSubImage(const std::shared_ptr<State>& c,const Args& a,bool is3D){
     requireArgs(a,is3D?9:8);
     VulkanTextureCommands::CopyTexSubImage operation;
@@ -618,6 +714,20 @@ JSValue copyTexSubImage(const std::shared_ptr<State>& c,const Args& a,bool is3D)
         c->requireOpen();c->error(invalidFramebufferOperation);return {};
     }
     c->requireOpen();
+    const auto sourceFormat=framebufferCopyFormat(*c,f.get(),operation.readBuffer);
+    const auto destinationFormat=copyColorFormat(level.internalFormat,level.imageType);
+    if(!sourceFormat||!destinationFormat||!validCopyColorFormat(*sourceFormat,*destinationFormat)) {
+        c->error(invalidOperation);
+        return {};
+    }
+    if(f) {
+        const auto& attachment=f->attachments.at(operation.readBuffer);
+        if(attachment.texture==t&&attachment.target==operation.target&&attachment.level==operation.level&&
+           (!is3D||attachment.layer==operation.zOffset)) {
+            c->error(invalidOperation);
+            return {};
+        }
+    }
     const auto copy=c->copyFramebufferToTexture;
     if(!copy)throw JSTypeError("Vulkan framebuffer-to-texture copy is not installed");
     revisionAvailable(*t);
@@ -922,7 +1032,7 @@ JSValue command(const JSValue&,const Args& a,const Args& captures){
                 if(largest<=0)return;
                 const int last=std::min(maximum,base+int(std::floor(std::log2(double(largest)))));
                 for(int level=base+1;level<=last;++level){const auto shift=level-base;
-                    t->levels[{imageTarget,level}]={std::max(1,image.width>>shift),std::max(1,image.height>>shift),target==texture3D?std::max(1,image.depth>>shift):image.depth,image.internalFormat};
+                    t->levels[{imageTarget,level}]={std::max(1,image.width>>shift),std::max(1,image.height>>shift),target==texture3D?std::max(1,image.depth>>shift):image.depth,image.internalFormat,image.imageType};
                 }
             };
             if(target==textureCube)for(auto face=firstFace;face<=lastFace;++face)fill(face);else fill(target);

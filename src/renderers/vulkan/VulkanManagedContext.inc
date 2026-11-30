@@ -164,7 +164,7 @@ JSValue managedNativeGL(const std::string& name,const std::vector<JSValue>& args
     }
     if(name=="getContextAttributes") {
         auto result=JSValue::object();
-        managedOwn(result,"alpha",managedAlpha);managedOwn(result,"premultipliedAlpha",managedPremultipliedAlpha);
+        managedOwn(result,"alpha",managedContextAlpha);managedOwn(result,"premultipliedAlpha",managedPremultipliedAlpha);
         managedOwn(result,"depth",true);managedOwn(result,"stencil",false);managedOwn(result,"antialias",false);
         return result;
     }

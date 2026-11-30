@@ -1,3 +1,9 @@
+# 2026-12-01 传统 Vulkan 帧缓冲复制格式校验
+
+固定上游 11738a9d55e502fb484cefffcea3a66dc44e9fe9。CopyTexSubImage2D 和 CopyTexSubImage3D 在提交 Vulkan 前校验读附件、颜色编码、分量、位宽、整数符号和反馈环。拒绝的复制不推进纹理版本。保留无尺寸纹理的上传类型，以推导有效内部格式。
+
+three.js 自建上下文总带 alpha，alpha 选项控制背景。VulkanRendererParameters 新增 contextAlpha，默认 true，供宿主模拟无 alpha 的上下文。无 alpha 上下文的默认帧缓冲按 RGB8 校验。继续补 3D 与非零数组层间的转换、直接绘制到 3D 切片、完整公开 API、后处理和窗口呈现。
+
 # 2026-12-01 传统 Vulkan 3D 纹理的 mip 切片复制
 
 沿用固定版 WebGLRenderer 的逐切片颜色 blit。Vulkan 传输分别记录数组层和 3D 切片坐标。同一个 3D mip 的不同切片共用一次布局切换，原切片与其他 mip 保持不变。实际 GPU 像素测试覆盖 mip 1 的两切片复制、同 mip 跨切片及同切片错误。

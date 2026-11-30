@@ -405,6 +405,7 @@ void initializeManagedTextureCommands(){
     if(managedTextureCommands)return;
     VkPhysicalDeviceProperties properties{};api.vkGetPhysicalDeviceProperties(physicalDevice,&properties);
     VulkanTextureCommands::Limits limits;
+    limits.defaultFramebufferHasAlpha=managedContextAlpha;
     limits.maxTextureUnits=int(std::min({properties.limits.maxPerStageDescriptorSamplers,properties.limits.maxPerStageDescriptorSampledImages,
         properties.limits.maxDescriptorSetSamplers,properties.limits.maxDescriptorSetSampledImages,std::uint32_t(INT32_MAX)}));
     limits.maxTextureSize=int(std::min(properties.limits.maxImageDimension2D,std::uint32_t(INT32_MAX)));

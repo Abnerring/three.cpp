@@ -8,7 +8,7 @@ std::unique_ptr<WebGLRenderStates> managedRenderStates;
 std::unique_ptr<WebGLBackground> managedBackground;
 std::unique_ptr<WebGLExtensions> managedExtensions;
 unsigned managedRenderDepth = 0;
-bool managedAlpha = false, managedPremultipliedAlpha = true;
+bool managedAlpha = false, managedContextAlpha = true, managedPremultipliedAlpha = true;
 bool managedReversedDepth = false;
 JSValue managedViewport;
 

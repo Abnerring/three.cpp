@@ -693,3 +693,62 @@ TEST_CASE("Native framebuffer renderbuffer managed cycles release complete devic
         keeper.collectGarbage();REQUIRE(weakGl.expired());REQUIRE(weakFrame.expired());REQUIRE(weakRenderbuffer.expired());REQUIRE(weakFramebufferStorage.expired());REQUIRE(weakRenderbufferStorage.expired());
     }catch(...){failure=std::current_exception();}});worker.join();if(failure)std::rethrow_exception(failure);
 }
+
+TEST_CASE("Framebuffer texture copies validate the selected read attachment before dispatch","[vulkan-texture-commands]"){
+    int copies=0;
+    VulkanTextureCommands::Limits limits;
+    limits.maxSamples=4;
+    VulkanTextureCommands commands(
+        []{return std::make_shared<Memory>();},
+        []{return std::make_shared<FramebufferMemory>();},
+        []{return std::make_shared<RenderbufferMemory>();},
+        limits,{},{},{},[&](const VulkanTextureCommands::CopyTexSubImage&){++copies;return 0u;});
+    const auto gl=commands.object();
+    const auto makeTexture=[&](int format){
+        auto texture=call(gl,"createTexture");
+        call(gl,"bindTexture",{0x0de1,texture});
+        call(gl,"texStorage2D",{0x0de1,1,format,4,4});
+        return texture;
+    };
+    const auto f=call(gl,"createFramebuffer");
+    call(gl,"bindFramebuffer",{0x8ca8,f});
+    auto rb=call(gl,"createRenderbuffer");
+    call(gl,"bindRenderbuffer",{0x8d41,rb});
+    call(gl,"framebufferRenderbuffer",{0x8ca8,0x8ce1,0x8d41,rb});
+    call(gl,"renderbufferStorage",{0x8d41,0x8056,4,4}); // RGBA4
+    const auto r4=makeTexture(0x8056);
+    const auto r8=makeTexture(0x8058);
+    const auto copy=[&](const JSValue& dest,int buffer,int expected){
+        call(gl,"readBuffer",{buffer});
+        call(gl,"bindTexture",{0x0de1,dest});
+        const auto revision=commands.revision(dest);
+        const int before=copies;
+        call(gl,"copyTexSubImage2D",{0x0de1,0,0,0,0,0,2,2});
+        REQUIRE(call(gl,"getError").strictEquals(expected));
+        const auto advance=expected==0?1:0;
+        CHECK(copies==before+advance);
+        CHECK(commands.revision(dest)==revision+advance);
+    };
+    copy(r4,0x8ce1,0);
+    copy(r8,0x8ce1,0x0502); // Matching channels with different bit sizes.
+    copy(r4,0x8ce0,0x0502); // Complete framebuffer with an unpopulated read slot.
+    copy(r4,0,0x0502); // NONE
+    call(gl,"renderbufferStorageMultisample",{0x8d41,4,0x8056,4,4});
+    copy(r4,0x8ce1,0x0502);
+    call(gl,"renderbufferStorage",{0x8d41,0x8235,4,4}); // R32I
+    copy(makeTexture(0x8235),0x8ce1,0);
+    copy(makeTexture(0x8236),0x8ce1,0x0502); // R32UI
+    copy(makeTexture(0x822e),0x8ce1,0x0502); // R32F
+    call(gl,"renderbufferStorage",{0x8d41,0x881a,4,4}); // RGBA16F
+    copy(makeTexture(0x822f),0x8ce1,0);
+    copy(makeTexture(0x8814),0x8ce1,0x0502); // RGBA32F
+
+    const auto legacy=call(gl,"createTexture");
+    call(gl,"bindTexture",{0x0de1,legacy});
+    call(gl,"texImage2D",{0x0de1,0,0x1908,4,4,0,0x1908,0x8033,nullptr});
+    call(gl,"framebufferTexture2D",{0x8ca8,0x8ce0,0x0de1,legacy,0});
+    copy(r4,0x8ce0,0); // Unsized RGBA with UNSIGNED_SHORT_4_4_4_4 has effective format RGBA4.
+    copy(r8,0x8ce0,0x0502);
+    copy(legacy,0x8ce0,0x0502); // Feedback into the same image.
+    commands.shutdown();
+}

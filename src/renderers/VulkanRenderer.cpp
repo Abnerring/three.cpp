@@ -3426,6 +3426,7 @@ VulkanRenderer::VulkanRenderer(const VulkanRendererParameters& parameters)
     : impl(std::make_unique<Impl>()) {
     impl->initialize(parameters);
     impl->managedAlpha = parameters.alpha;
+    impl->managedContextAlpha = parameters.contextAlpha;
     impl->managedPremultipliedAlpha = parameters.premultipliedAlpha;
     impl->viewport.set(0, 0, parameters.width, parameters.height);
     impl->scissor.copy(impl->viewport);

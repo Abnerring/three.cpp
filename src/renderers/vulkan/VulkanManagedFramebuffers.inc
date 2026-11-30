@@ -1191,7 +1191,7 @@ std::uint32_t readManagedFramebuffer(VulkanTextureCommands::ReadPixels& read) {
         managedTransferColorBarrier(commands, color, VK_IMAGE_LAYOUT_UNDEFINED, clearLayout, 0,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, managedTransferStage);
         VkClearColorValue zero{};
-        zero.float32[3] = managedAlpha ? 0.f : 1.f;
+        zero.float32[3] = managedContextAlpha ? 0.f : 1.f;
         const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
         api.vkCmdClearColorImage(commands, color.image, clearLayout, &zero, 1, &range);
         managedTransferColorBarrier(commands, color, clearLayout, layout, VK_ACCESS_TRANSFER_WRITE_BIT,

@@ -1,3 +1,10 @@
+# 2026-12-01 传统 Vulkan 帧缓冲复制格式验证
+
+- Windows 构建通过，8 项定向 CTest 通过，其中 4 项使用 GPU。纹理命令共 31 个用例和 507 条断言。
+- GPU 检查 2D 与 3D 的合法分量裁减、错误格式保留像素、默认帧缓冲两种 alpha 模式。命令测试另检查位宽、整数符号、浮点位宽、所选附件、反馈和多采样拒绝。
+- 固定上游渲染器与纹理差分通过。审计仍为 1,251 项，解析错误为 0。当前环境缺少 Vulkan 验证层。
+- 日志位于 D:/Temp/surui/threecpp-copy-formats-build.log、threecpp-copy-formats-regression.log、threecpp-copy-formats-unit.log 和 threecpp-copy-formats-targets.log。
+
 # 2026-12-01 传统 Vulkan 3D 纹理的 mip 切片验证
 
 - Windows 构建通过，纹理复制和异步读回两组 GPU CTest 均通过。新增像素检查覆盖 mip 1 多切片复制、同一 mip 跨切片、未覆盖 texel 和基础 mip 保留。

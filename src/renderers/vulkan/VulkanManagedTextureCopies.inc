@@ -76,7 +76,7 @@ std::uint32_t copyManagedFramebufferToTexture(const VulkanTextureCommands::CopyT
                 VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, transferWrite,
                 VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, managedTransferStage);
             VkClearColorValue zero{};
-            zero.float32[3] = managedAlpha ? 0.f : 1.f;
+            zero.float32[3] = managedContextAlpha ? 0.f : 1.f;
             const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
             api.vkCmdClearColorImage(commands, source.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
             managedTransferColorBarrier(commands, source, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
