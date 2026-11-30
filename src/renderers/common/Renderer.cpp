@@ -255,6 +255,14 @@ struct Renderer::State {
             bytes.reserve(program.uniformBindings.size());
             for (const auto& uniform : program.uniformBindings)
                 uniforms.push_back({uniform.group, uniform.binding, bytes.emplace_back(uniform.bytes())});
+            std::vector<VulkanNodeRender::TextureBinding> textures;
+            textures.reserve(program.textureBindings.size() * 2);
+            for (const auto& binding : program.textureBindings) {
+                const auto texture = binding.node.get("value");
+                textures.push_back({binding.group, binding.imageBinding, texture});
+                if (binding.samplerBinding)
+                    textures.push_back({binding.group, *binding.samplerBinding, texture});
+            }
 
             VulkanNodeRender::Draw command;
             command.vertex = vertex.spirv;
@@ -263,6 +271,7 @@ struct Renderer::State {
             command.material = material;
             command.attributes = attributes;
             command.uniforms = uniforms;
+            command.textures = textures;
             command.start = static_cast<std::uint32_t>(byteIndex(start));
             command.count = static_cast<std::uint32_t>(byteIndex(end - start));
             command.frontFaceCW = call(object.get("matrixWorld"), "determinant").toNumber() < 0;

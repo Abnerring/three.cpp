@@ -5,6 +5,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -50,11 +51,19 @@ struct WGSLVertexAttribute {
     JSValue attribute;
 };
 
+struct WGSLTextureBinding {
+    std::uint32_t group;
+    std::uint32_t imageBinding;
+    std::optional<std::uint32_t> samplerBinding;
+    JSValue node;
+};
+
 struct WGSLGraphicsProgram {
     std::string vertexSource;
     std::string fragmentSource;
     std::vector<WGSLVertexAttribute> attributes;
     std::vector<WGSLComputeUniformBinding> uniformBindings;
+    std::vector<WGSLTextureBinding> textureBindings;
     JSValue updateNodes;
     JSValue updateBeforeNodes;
     JSValue updateAfterNodes;

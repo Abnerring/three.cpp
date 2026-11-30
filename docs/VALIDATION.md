@@ -1,3 +1,8 @@
+# 2026-12-01 Vulkan 节点纹理采样
+
+- Windows 像素测试覆盖二维 RGBA8 DataTexture 的 map UV、行方向、flipY、按版本上传、onUpdate、dispose 后重建、显式 textureLoad 坐标、纹理替换和 sRGB 线性解码。
+- 现代绘制、两项计算、传统绘制、采样器和 MRT 共六项定向 CTest 通过。节点纹理绘制通过 Khronos Vulkan 同步验证。固定版 1,251 项审计通过。
+
 # 2026-12-01 Vulkan 节点材质绘制
 
 - Windows 通过 WebGPURenderer.render() 绘制两个 MeshBasicNodeMaterial 网格。像素验证覆盖 fragmentNode 颜色、背景、相机与物体矩阵、深度遮挡，以及 positionNode 的 uniform 改值后移动网格。

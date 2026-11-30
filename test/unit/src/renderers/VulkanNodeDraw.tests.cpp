@@ -1,15 +1,19 @@
 #include "cameras/OrthographicCamera.h"
+#include "core/JSGlobal.h"
 #include "core/JSPromise.h"
 #include "geometries/PlaneGeometry.h"
 #include "materials/nodes/MeshBasicNodeMaterial.h"
 #include "nodes/accessors/Position.h"
+#include "nodes/accessors/TextureNode.h"
 #include "nodes/core/UniformNode.h"
 #include "nodes/tsl/TSLBase.h"
 #include "objects/Mesh.h"
 #include "renderers/webgpu/WebGPURenderer.h"
 #include "scenes/Scene.h"
+#include "textures/DataTexture.h"
 
 #include <array>
+#include <cmath>
 #include <cstdint>
 #include <iostream>
 #include <stdexcept>
@@ -26,6 +30,8 @@ constexpr RGB red{255, 0, 0};
 constexpr RGB green{0, 255, 0};
 constexpr RGB blue{0, 0, 255};
 constexpr RGB black{0, 0, 0};
+constexpr RGB yellow{255, 255, 0};
+constexpr RGB magenta{255, 0, 255};
 
 void require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -67,17 +73,24 @@ JSValue quad(const JSValue& geometry, const JSValue& fragment, double x, double 
     return mesh;
 }
 
-void expectPixel(const std::vector<std::uint8_t>& pixels, std::uint32_t x, RGB expected, const char* sample) {
+void expectPixel(const std::vector<std::uint8_t>& pixels, std::uint32_t x, std::uint32_t y,
+                 RGB expected, const char* sample, int tolerance = 0) {
     require(pixels.size() == size * size * 4, "Unexpected readback extent");
-    const auto offset = (size / 2 * size + x) * 4;
+    const auto offset = (y * size + x) * 4;
     const RGB actual{pixels[offset], pixels[offset + 1], pixels[offset + 2]};
     const auto colorString = [](RGB color) {
         return std::to_string(color[0]) + ", " + std::to_string(color[1]) + ", " + std::to_string(color[2]);
     };
-    if (actual != expected) {
+    if (std::abs(int(actual[0]) - int(expected[0])) > tolerance ||
+        std::abs(int(actual[1]) - int(expected[1])) > tolerance ||
+        std::abs(int(actual[2]) - int(expected[2])) > tolerance) {
         throw std::runtime_error(std::string(sample) + " expected RGB " + colorString(expected) +
                                  ", got " + colorString(actual));
     }
+}
+
+void expectPixel(const std::vector<std::uint8_t>& pixels, std::uint32_t x, RGB expected, const char* sample) {
+    expectPixel(pixels, x, size / 2, expected, sample);
 }
 
 void runPositionNode(WebGPURenderer& renderer, const JSValue& camera) {
@@ -103,6 +116,123 @@ void runPositionNode(WebGPURenderer& renderer, const JSValue& camera) {
     pixels = renderer.vulkanBackend().readPixels();
     expectPixel(pixels, 12, black, "Left sample after the uniform changed");
     expectPixel(pixels, 34, blue, "positionNode used the updated uniform");
+}
+
+void setTexel(JSValue bytes, std::size_t index, RGB rgb) {
+    for (std::size_t channel = 0; channel < rgb.size(); ++channel) {
+        bytes.set(JSValue(index * 4 + channel), rgb[channel]);
+    }
+    bytes.set(JSValue(index * 4 + 3), 255);
+}
+
+JSValue textureScene(const JSValue& material) {
+    const auto scene = nativeSceneConstructor().construct();
+    const auto geometry = nativePlaneGeometryConstructor().construct({2, 2});
+    const auto mesh = nativeMeshConstructor().construct({geometry, material});
+    call(mesh.get("position"), "set", {.1, 0, 0});
+    call(scene, "add", {mesh});
+    return scene;
+}
+
+void runTextureMap(WebGPURenderer& renderer, const JSValue& camera) {
+    const auto bytes = nativeGlobalBinding("Uint8Array").construct({16});
+    setTexel(bytes, 0, red);
+    setTexel(bytes, 1, green);
+    setTexel(bytes, 2, blue);
+    setTexel(bytes, 3, yellow);
+    auto map = nativeDataTextureConstructor().construct({bytes, 2, 2});
+    auto uploads = JSValue::object();
+    uploads.set("count", 0);
+    map.set("onUpdate", JSValue::function(+[](const JSValue& receiver, const Args& args, const Args& captures) -> JSValue {
+        require(args.size() == 1 && args[0].strictEquals(receiver), "Texture onUpdate received the wrong texture");
+        auto stats = captures[0];
+        stats.set("count", stats.get("count").toNumber() + 1);
+        return {};
+    }, {uploads}));
+    map.set("needsUpdate", true);
+    auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+    material.set("map", map);
+    const auto scene = textureScene(material);
+
+    renderer.render(scene, camera);
+    auto pixels = renderer.vulkanBackend().readPixels();
+    // PlaneGeometry uses v=1 at the top. DataTexture uploads row zero as v=0.
+    expectPixel(pixels, 12, 12, blue, "DataTexture top left");
+    expectPixel(pixels, 36, 12, yellow, "DataTexture top right");
+    expectPixel(pixels, 12, 36, red, "DataTexture bottom left");
+    expectPixel(pixels, 36, 36, green, "DataTexture bottom right");
+    require(uploads.get("count").strictEquals(1), "Initial DataTexture upload did not call onUpdate once");
+
+    setTexel(bytes, 2, magenta);
+    renderer.render(scene, camera);
+    expectPixel(renderer.vulkanBackend().readPixels(), 12, 12, blue, "DataTexture without needsUpdate");
+    require(uploads.get("count").strictEquals(1), "DataTexture uploaded again without a new version");
+
+    map.set("needsUpdate", true);
+    renderer.render(scene, camera);
+    pixels = renderer.vulkanBackend().readPixels();
+    expectPixel(pixels, 12, 12, magenta, "DataTexture after needsUpdate");
+    expectPixel(pixels, 36, 12, yellow, "Unchanged DataTexture texel after upload");
+
+    map.set("flipY", true);
+    map.set("needsUpdate", true);
+    renderer.render(scene, camera);
+    pixels = renderer.vulkanBackend().readPixels();
+    expectPixel(pixels, 12, 12, red, "DataTexture top left after flipY");
+    expectPixel(pixels, 36, 12, green, "DataTexture top right after flipY");
+    expectPixel(pixels, 12, 36, magenta, "DataTexture bottom left after flipY");
+    expectPixel(pixels, 36, 36, yellow, "DataTexture bottom right after flipY");
+    require(uploads.get("count").strictEquals(3), "DataTexture did not upload once per changed version");
+
+    call(map, "dispose");
+    setTexel(bytes, 0, blue);
+    renderer.render(scene, camera);
+    expectPixel(renderer.vulkanBackend().readPixels(), 12, 12, blue, "DataTexture uploaded again after dispose");
+    require(uploads.get("count").strictEquals(4), "DataTexture reinitialization did not call onUpdate");
+}
+
+void runTextureLoad(WebGPURenderer& renderer, const JSValue& camera) {
+    const auto makeImage = [](RGB first, RGB second) {
+        const auto bytes = nativeGlobalBinding("Uint8Array").construct({8});
+        setTexel(bytes, 0, first);
+        setTexel(bytes, 1, second);
+        auto image = nativeDataTextureConstructor().construct({bytes, 2, 1});
+        image.set("minFilter", LinearFilter);
+        image.set("magFilter", LinearFilter);
+        image.set("needsUpdate", true);
+        return image;
+    };
+    const auto coords = nativeTSLBase().get("ivec2").call({}, {1, 0});
+    auto load = nativeTextureNodeBinding("textureLoad").call({}, {makeImage(red, green), coords});
+    auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+    material.set("fragmentNode", load);
+    const auto scene = textureScene(material);
+
+    renderer.render(scene, camera);
+    const auto pixels = renderer.vulkanBackend().readPixels();
+    expectPixel(pixels, 12, 12, green, "textureLoad at fixed texel (1, 0)");
+    expectPixel(pixels, 36, 36, green, "textureLoad across the quad");
+
+    load.set("value", makeImage(blue, magenta));
+    renderer.render(scene, camera);
+    expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, magenta, "textureLoad after replacing its texture");
+}
+
+void runSrgbTextureNode(WebGPURenderer& renderer, const JSValue& camera) {
+    const auto bytes = nativeGlobalBinding("Uint8Array").construct({4});
+    setTexel(bytes, 0, {128, 64, 192});
+    auto image = nativeDataTextureConstructor().construct({bytes, 1, 1});
+    image.set("colorSpace", SRGBColorSpace);
+    image.set("minFilter", LinearFilter);
+    image.set("magFilter", LinearFilter);
+    image.set("needsUpdate", true);
+    auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+    material.set("fragmentNode", nativeTextureNodeBinding("texture").call({}, {image}));
+
+    renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
+    renderer.vulkanBackend().srgbOutput = false;
+    renderer.render(textureScene(material), camera);
+    expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, {55, 13, 134}, "Linear sample of an sRGB texture", 1);
 }
 
 void run(bool validation) {
@@ -136,6 +266,9 @@ void run(bool validation) {
     expectPixel(pixels, 20, green, "Overlap with second mesh in front");
 
     runPositionNode(renderer, camera);
+    runTextureMap(renderer, camera);
+    runTextureLoad(renderer, camera);
+    runSrgbTextureNode(renderer, camera);
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }
 } // namespace

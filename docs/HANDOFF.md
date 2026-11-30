@@ -1,3 +1,9 @@
+# 2026-12-01 Vulkan 节点纹理采样
+
+现代绘制可通过 MeshBasicNodeMaterial.map、TSL texture() 和 textureLoad() 读取二维 RGBA8 DataTexture。WGSL 按过滤方式使用 texel 读取或独立图像与 sampler 绑定。Vulkan 按纹理身份和版本管理上传，处理 flipY、sRGB 解码、onUpdate 和 dispose。
+
+Windows 六项定向 CTest 和 Khronos 同步验证通过。下一步接入计算纹理，补齐更多纹理类型和现代光照。
+
 # 2026-12-01 Vulkan 节点材质绘制
 
 WebGPURenderer.render() 复用原生 RenderLists 完成裁剪和排序，并用 NodeFrame 更新节点。MeshBasicNodeMaterial 生成顶点与片段 WGSL，经 Tint 编译后使用现有 Vulkan 设备绘制。

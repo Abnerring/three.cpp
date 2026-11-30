@@ -1499,6 +1499,7 @@ struct VulkanRenderer::Impl {
             api.vkDeviceWaitIdle(device);
         if (device) {
             clearComputeResources();
+            clearNodeDataTextures();
 #ifdef _WIN32
             destroyWindowSwapchain();
             if (presentation.acquired) api.vkDestroySemaphore(device, presentation.acquired, nullptr);
@@ -1990,8 +1991,19 @@ struct VulkanRenderer::Impl {
         }
         return result;
     }
+    VkSampler createTextureSampler(const TextureConfig& config, float maxLod) {
+        VkSamplerCreateInfo sampler{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+        sampler.magFilter = config.mag; sampler.minFilter = config.min; sampler.mipmapMode = config.mipmapMode;
+        sampler.addressModeU = config.wrapS; sampler.addressModeV = config.wrapT;
+        sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        sampler.anisotropyEnable = config.anisotropy > 1; sampler.maxAnisotropy = config.anisotropy;
+        sampler.maxLod = maxLod;
+        VkSampler result = VK_NULL_HANDLE;
+        check(api.vkCreateSampler(device, &sampler, nullptr, &result), "vkCreateSampler");
+        return result;
+    }
     TextureRef createTextureResource(const TextureConfig& config, const std::vector<TextureUpload>& uploads,
-                                    const TextureRef& previous = {}, bool tracked = true) {
+                                    const TextureRef& previous = {}, bool tracked = true, bool createSampler = true) {
         auto result = TextureRef(new TextureResource{}, [this, tracked](TextureResource* texture) {
             if (texture->sampler) api.vkDestroySampler(device, texture->sampler, nullptr);
             destroyImage(texture->image); delete texture;
@@ -2019,14 +2031,8 @@ struct VulkanRenderer::Impl {
         view.image = image.image; view.viewType = VK_IMAGE_VIEW_TYPE_2D; view.format = config.format;
         view.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, config.levels, 0, 1};
         check(api.vkCreateImageView(device, &view, nullptr, &image.view), "vkCreateImageView(texture)");
-        VkSamplerCreateInfo sampler{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
-        sampler.magFilter = config.mag; sampler.minFilter = config.min; sampler.mipmapMode = config.mipmapMode;
-        sampler.addressModeU = config.wrapS; sampler.addressModeV = config.wrapT;
-        sampler.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        sampler.anisotropyEnable = config.anisotropy > 1; sampler.maxAnisotropy = config.anisotropy;
-        // Clamp non-mipmap filters to level zero, matching WebGL's minification modes.
-        sampler.maxLod = config.mipFilter ? float(config.levels - 1) : 0;
-        check(api.vkCreateSampler(device, &sampler, nullptr, &result->sampler), "vkCreateSampler");
+        if (createSampler)
+            result->sampler = createTextureSampler(config, config.mipFilter ? float(config.levels - 1) : 0);
         std::vector<std::byte> pixels;
         std::vector<VkBufferImageCopy> copies;
         const std::size_t alignment = std::max(4u, config.components * config.componentBytes);
