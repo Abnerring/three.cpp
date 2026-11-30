@@ -11,6 +11,7 @@
 #include "nodes/accessors/TextureNode.h"
 #include "nodes/core/IndexNode.h"
 #include "nodes/core/UniformNode.h"
+#include "nodes/display/ScreenNode.h"
 #include "nodes/tsl/TSLBase.h"
 #include "objects/Mesh.h"
 #include "renderers/common/Storage3DTexture.h"
@@ -458,6 +459,77 @@ void runExplicitStorageMipLevels(WebGPURenderer& renderer, const JSValue& camera
     require(rejected, "A nonexistent storage mip level was accepted");
 }
 
+void runGraphicsStorageTextures(WebGPURenderer& renderer, const JSValue& camera) {
+    auto texture = nativeStorageTextureConstructor().construct({2, 2});
+    texture.set("generateMipmaps", true);
+    texture.set("mipmapsAutoUpdate", false);
+    texture.set("minFilter", NearestMipmapNearestFilter);
+
+    const auto tsl = nativeTSLBase();
+    const auto vec4 = tsl.get("vec4");
+    const auto coords = tsl.get("ivec2").call({}, {0, 0});
+    const auto writeMip = [&](int mip, const JSValue& value) {
+        const auto write = tsl.get("Fn").call({}, {JSValue::function(
+            +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+                const auto store = nativeStorageTextureNodeBinding("textureStore").call({},
+                    {captures[0], captures[1], captures[2]});
+                call(store, "toWriteOnly");
+                call(store, "setMipLevel", {captures[3]});
+                return {};
+            }, {texture, coords, value, mip})});
+        renderer.compute(call(write.call(), "compute", {1}));
+    };
+    writeMip(0, vec4.call({}, {1, 0, 0, 1}));
+    writeMip(1, vec4.call({}, {0, 1, 0, 1}));
+
+    const auto image = nativeStorageTextureNodeBinding("storageTexture").call({}, {texture});
+    call(image, "toReadOnly");
+    call(image, "setMipLevel", {1});
+    const auto load = call(image, "load", {coords});
+    auto fragmentMaterial = nativeMeshBasicNodeMaterialConstructor().construct();
+    fragmentMaterial.set("fragmentNode", load);
+    renderer.render(textureScene(fragmentMaterial), camera);
+    auto& backend = renderer.vulkanBackend();
+    expectPixel(backend.readPixels(), 24, green, "Fragment storage load at mip 1");
+
+    const auto scene = nativeSceneConstructor().construct();
+    const auto geometry = nativePlaneGeometryConstructor().construct({.4, .8});
+    const auto mesh = quad(geometry, load, .1, 0, 0);
+    auto material = mesh.get("material");
+    const auto offset = tsl.get("vec3").call({}, {call(load.get("g"), "mul", {.45}), 0, 0});
+    material.set("positionNode", call(nativePositionBinding("positionLocal"), "add", {offset}));
+    call(scene, "add", {mesh});
+
+    renderer.render(scene, camera);
+    auto pixels = backend.readPixels();
+    expectPixel(pixels, 34, green, "Vertex storage load at mip 1 shifted the mesh right");
+    expectPixel(pixels, 24, black, "Original mesh center after the storage load shifted it");
+
+    writeMip(1, vec4.call({}, {0, 0, 1, 1}));
+    renderer.render(scene, camera);
+    pixels = backend.readPixels();
+    expectPixel(pixels, 24, blue, "Both graphics stages read the updated storage mip");
+    expectPixel(pixels, 34, black, "Vertex storage load removed the shift");
+
+    const auto output = nativeStorageTextureConstructor().construct({size, size});
+    const auto writeFragment = tsl.get("Fn").call({}, {JSValue::function(
+        +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+            const auto pixel = nativeTSLBase().get("ivec2").call({}, {nativeScreenNodeBinding("screenCoordinate")});
+            const auto store = nativeStorageTextureNodeBinding("textureStore").call({}, {captures[0], pixel, captures[1]});
+            call(store, "toWriteOnly");
+            return captures[1];
+        }, {output, vec4.call({}, {1, 0, 1, 1})})});
+    auto writeMaterial = nativeMeshBasicNodeMaterialConstructor().construct();
+    writeMaterial.set("fragmentNode", writeFragment.call());
+    bool rejected = false;
+    try {
+        renderer.render(textureScene(writeMaterial), camera);
+    } catch (const std::invalid_argument& error) {
+        rejected = std::string_view(error.what()).find("storage textures are read-only") != std::string_view::npos;
+    }
+    require(rejected, "Fragment shader accepted a writable storage texture");
+}
+
 void runStorageTextureFormats(WebGPURenderer& renderer, const JSValue& camera) {
     struct FormatCase {
         const char* name;
@@ -800,6 +872,7 @@ void run(bool validation) {
     runIntegerStorageTextureFormats(renderer);
     runLayeredStorageTextures(renderer, camera);
     runSrgbTextureNode(renderer, camera);
+    runGraphicsStorageTextures(renderer, camera);
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }
 } // namespace

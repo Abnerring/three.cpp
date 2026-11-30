@@ -9,7 +9,7 @@ const lock = (await import('../../../../upstream.json', {with: {type: 'json'}}))
 assert.equal(execFileSync('git', ['-C', upstream, 'rev-parse', 'HEAD'], {encoding: 'utf8'}).trim(), lock.commit);
 const load = file => import(pathToFileURL(path.join(upstream, 'src', file)));
 const {StorageTexture, Texture} = await load('Three.WebGPU.js');
-const {Fn, storageTexture, textureStore, ivec4, uvec2, uvec4, vec2, vec4} = await load('Three.TSL.js');
+const {Fn, storageTexture, textureStore, ivec2, ivec4, uvec2, uvec4, vec2, vec4} = await load('Three.TSL.js');
 const {default: WGSLNodeBuilder} = await load('renderers/webgpu/nodes/WGSLNodeBuilder.js');
 const {
     RedFormat, RGFormat, RGBAFormat, RedIntegerFormat, RGIntegerFormat, RGBAIntegerFormat,
@@ -69,6 +69,35 @@ function describeIntegerTexture(format, type, buildShader) {
     return result;
 }
 
+function graphicsStorageLoad(source) {
+    const compact = source.replace(/\s+/g, '');
+    const load = compact.match(/textureLoad\((\w+),/);
+    assert.ok(load, source);
+    const declaration = compact.match(new RegExp(`var${load[1]}:texture_storage_2d<(\\w+),(\\w+)>;`));
+    assert.ok(declaration, source);
+    const [, format, access] = declaration;
+    assert.equal(access, 'read', source);
+    return {format, access};
+}
+
+function describeGraphicsTexture() {
+    const texture = new StorageTexture(2, 2);
+    const createLoad = () => storageTexture(texture, ivec2(0, 0)).setSampler(false).toReadWrite();
+    const material = {
+        build(builder) {
+            builder.addFlow('vertex', createLoad());
+            builder.addFlow('fragment', createLoad());
+        }
+    };
+    const builder = new WGSLNodeBuilder({geometry: {}, material}, {
+        ...renderer,
+        library: {fromMaterial: material => material},
+        getRenderTarget: () => null
+    });
+    builder.build();
+    return {vertex: graphicsStorageLoad(builder.vertexShader), fragment: graphicsStorageLoad(builder.fragmentShader)};
+}
+
 const actual = JSON.parse(execFileSync(binary, {encoding: 'utf8'}));
 const buildShader = Object.hasOwn(actual.integers[0], 'shader');
 const integers = [];
@@ -80,5 +109,10 @@ for (const format of [RedFormat, RGFormat, RGBAFormat, RedIntegerFormat, RGInteg
     }
 }
 const expected = {node: describe(node), readOnly: describe(node.toReadOnly()), integers};
+if (buildShader) {
+    const {vertex, fragment} = actual.graphics;
+    actual.graphics = {vertex: graphicsStorageLoad(vertex), fragment: graphicsStorageLoad(fragment)};
+    expected.graphics = describeGraphicsTexture();
+}
 assert.deepEqual(actual, expected);
-console.log(`StorageTextureNode parity passed for ${integers.length} integer format combinations${buildShader ? ' and their WGSL' : ''}`);
+console.log(`StorageTextureNode parity passed for ${integers.length} integer format combinations${buildShader ? ', their WGSL, and vertex and fragment storage loads' : ''}`);

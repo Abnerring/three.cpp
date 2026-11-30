@@ -2066,6 +2066,15 @@ struct VulkanRenderer::Impl {
         }
         return cached;
     }
+    VkFormat nodeStorageImageFormat(std::uint32_t shaderFormat) const {
+        const auto format = std::ranges::find(storageImageFormats, shaderFormat,
+                                              &VulkanStorageImageFormat::shaderFormat);
+        if (format == storageImageFormats.end())
+            throw std::invalid_argument("Unsupported node storage image shader format");
+        if (format->extended && !storageImageExtendedFormats)
+            throw std::invalid_argument("Node storage image format requires shaderStorageImageExtendedFormats");
+        return format->format;
+    }
     TextureRef createTextureResource(const TextureConfig& config, const std::vector<TextureUpload>& uploads,
                                     const TextureRef& previous = {}, bool tracked = true, bool createSampler = true,
                                     bool storageImage = false) {

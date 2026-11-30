@@ -572,20 +572,52 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command) {
                 std::vector<TextureRef>{std::move(resource)}).second)
             throw std::invalid_argument("Duplicate node graphics texture binding");
     };
+    const auto addStorageImage = [&](const VulkanNodeRender::TextureBinding& texture, TextureRef resource) {
+        for (const auto& stage : interfaces) {
+            for (const auto& descriptor : stage.descriptors) {
+                if (descriptor.set != texture.set || descriptor.binding != texture.binding) continue;
+                if (!descriptor.imageReadOnly)
+                    throw std::invalid_argument("Storage texture bindings are read-only in graphics shaders");
+                if (descriptor.count != 1 || !descriptor.arrayDimensions.empty())
+                    throw std::invalid_argument("Node graphics requires individual storage image descriptors");
+                if (resource->config.viewType != nodeImageViewType(descriptor))
+                    throw std::invalid_argument("Texture image dimension does not match the graphics shader");
+                if (resource->config.format != nodeStorageImageFormat(descriptor.imageFormat))
+                    throw std::invalid_argument("Storage texture image format does not match the graphics shader");
+            }
+        }
+        const auto view = storageTextureView(*resource, texture.mipLevel);
+        if (!snapshot.storageImages.emplace(VulkanProgramUniforms::Key{texture.set, texture.binding},
+                ManagedProgramDrawSnapshot::StorageImage{resource, view}).second)
+            throw std::invalid_argument("Duplicate node graphics storage image binding");
+        // Three.js Bindings marks mipmaps dirty for read-only storage bindings, too.
+        if (resource->config.levels > 1 && texture.texture.get("mipmapsAutoUpdate").strictEquals(true))
+            resource->storageMipmapsDirty = true;
+    };
     const auto& sets = draw->gpu->layout->description().sets;
     for (const auto& texture : command.textures) {
-        if (texture.texture.isHostObject("three.Texture")) continue;
         // Tint can remove a sampler when the graph only reads explicit texels.
         if (texture.set >= sets.size()) continue;
         const auto& bindings = sets[texture.set];
         const auto binding = std::ranges::find_if(bindings, [&](const auto& entry) { return entry.binding == texture.binding; });
         if (binding == bindings.end()) continue;
-        if (binding->descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER && binding->descriptorType != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)
+        if (texture.texture.isHostObject("three.Texture")) {
+            if (binding->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+                throw std::invalid_argument("A host texture cannot bind as a storage image");
+            continue;
+        }
+        if (binding->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
+            addStorageImage(texture, nodeTextureBinding(texture.texture, binding->descriptorType, textureResources));
+        } else if (binding->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
+                   binding->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
+            addTexture(texture, nodeTextureBinding(texture.texture, binding->descriptorType, textureResources));
+        } else {
             throw std::invalid_argument("Node Vulkan textures require separate image and sampler bindings");
-        addTexture(texture, nodeTextureBinding(texture.texture, binding->descriptorType, textureResources));
+        }
     }
     try {
-        beginFrame(false, false, activeClearColor, activeClearAlpha, false, nullptr, !snapshot.storage.empty());
+        beginFrame(false, false, activeClearColor, activeClearAlpha, false, nullptr,
+                   !snapshot.storage.empty() || !snapshot.storageImages.empty());
         for (const auto& texture : command.textures) {
             if (texture.texture.isHostObject("three.Texture")) addTexture(texture, nodeGraphicsTexture(texture.texture));
         }

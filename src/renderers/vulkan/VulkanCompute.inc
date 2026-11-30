@@ -43,16 +43,8 @@ ComputeProgram& computeProgram(std::span<const std::uint32_t> words) {
             throw std::invalid_argument("Compute pipeline requires individual buffer, image, or sampler descriptors");
         if (!image) continue;
         const auto viewType = nodeImageViewType(binding);
-        VkFormat imageFormat = VK_FORMAT_UNDEFINED;
-        if (binding.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
-            const auto format = std::ranges::find(storageImageFormats, binding.imageFormat,
-                                                  &VulkanStorageImageFormat::shaderFormat);
-            if (format == storageImageFormats.end())
-                throw std::invalid_argument("Unsupported compute storage image shader format");
-            if (format->extended && !storageImageExtendedFormats)
-                throw std::invalid_argument("Compute storage image format requires shaderStorageImageExtendedFormats");
-            imageFormat = format->format;
-        }
+        const auto imageFormat = binding.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE
+            ? nodeStorageImageFormat(binding.imageFormat) : VK_FORMAT_UNDEFINED;
         program->images.push_back({binding.set, binding.binding, viewType, imageFormat,
                                    binding.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && !binding.imageReadOnly});
     }

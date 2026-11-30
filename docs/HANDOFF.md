@@ -1,3 +1,10 @@
+# 2026-12-01 Vulkan 图形着色器读取存储纹理
+
+对齐固定版 WGSLNodeBuilder 的图形阶段访问规则。顶点与片元存储绑定为只读，计算阶段使用节点声明的访问权限。Vulkan 图形描述符绑定单 mip 的 GENERAL 视图，并在绘制前同步计算写入。
+
+Windows 像素验证覆盖非零 mip、计算结果更新和片元写入拒绝。固定版 WGSL 差分和 Khronos 同步验证通过。下一批继续现代绘制缓存、多渲染目标、光照和输出转换。
+
+
 # 2026-12-01 Vulkan 三维和数组存储纹理
 
 实现 Storage3DTexture 和 StorageArrayTexture 的构造、克隆与尺寸变更行为，并通过 Three.WebGPU 入口导出。TSL 生成三维和二维数组的 WGSL 存储绑定和采样绑定。Vulkan 复用同一图像，存储绑定使用单级视图，普通采样使用完整 mip 链。

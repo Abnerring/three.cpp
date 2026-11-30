@@ -37,6 +37,46 @@ JSValue describe(const JSValue& node) {
     return result;
 }
 
+#ifdef THREECPP_HAS_VULKAN
+JSValue describeGraphicsTexture() {
+    const auto texture = nativeStorageTextureConstructor().construct({2, 2});
+    const auto xy = nativeTSLCoreBinding("ivec2").call({}, {0, 0});
+    const auto createLoad = [&] {
+        const auto load = nativeStorageTextureNodeBinding("storageTexture").call({}, {texture, xy});
+        call(load, "setSampler", {false});
+        return call(load, "toReadWrite");
+    };
+    auto material = JSValue::object();
+    material.set("build", JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+        call(args[0], "addFlow", {"vertex", captures[0]});
+        call(args[0], "addFlow", {"fragment", captures[1]});
+        return {};
+    }, {createLoad(), createLoad()}));
+    auto object = JSValue::object();
+    object.set("geometry", JSValue::object());
+    object.set("material", material);
+    auto library = JSValue::object();
+    library.set("fromMaterial", JSValue::function(+[](const JSValue&, const Args& args, const Args&) -> JSValue {
+        return args[0];
+    }));
+    auto renderer = JSValue::object();
+    renderer.set("coordinateSystem", WebGPUCoordinateSystem);
+    renderer.set("contextNode", nativeContextNodeBinding("context").call());
+    auto debug = JSValue::object();
+    debug.set("diagnostics", JSValue::object());
+    renderer.set("debug", debug);
+    renderer.set("library", library);
+    renderer.set("getRenderTarget", JSValue::function(+[](const JSValue&, const Args&, const Args&) -> JSValue {
+        return nullptr;
+    }));
+    const auto program = buildWGSLGraphicsProgram(object, renderer, nullptr, nullptr);
+    auto result = JSValue::object();
+    own(result, "vertex", program.vertexSource);
+    own(result, "fragment", program.fragmentSource);
+    return result;
+}
+#endif
+
 JSValue describeIntegerTexture(int format, int type) {
     const auto constructor = nativeStorageTextureConstructor();
     auto input = constructor.construct({2, 2});
@@ -95,6 +135,9 @@ int main() {
             for (const int type : {IntType, UnsignedIntType})
                 call(integers, "push", {describeIntegerTexture(format, type)});
         result.set("integers", integers);
+#ifdef THREECPP_HAS_VULKAN
+        result.set("graphics", describeGraphicsTexture());
+#endif
         std::cout << result.toJSON()->dump();
         return 0;
     } catch (const std::exception& error) {

@@ -92,6 +92,7 @@ std::string_view requireTexture(const JSValue& texture, bool storageBinding = fa
 }
 
 const char* storageTextureAccess(const JSValue& node, std::string_view stage) {
+    // WebGPU's getNodeAccess uses read-only access for texture nodes in both graphics stages.
     if (stage != "compute") return "read";
     const auto access = node.get("access");
     if (access.strictEquals("readOnly")) return "read";
@@ -387,7 +388,7 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
         auto coord = arg(args, 2).toString();
         if (method == "generateTextureStore") {
             if (!builder.get("shaderStage").strictEquals("compute"))
-                throw std::invalid_argument("WGSLNodeBuilder: storage texture writes require a compute shader");
+                throw std::invalid_argument("WGSLNodeBuilder: storage textures are read-only in vertex and fragment shaders");
             const auto depth = arg(args, 3);
             if (dimension == TextureDimension::TwoDArray && !depth.toBoolean())
                 throw std::invalid_argument("WGSLNodeBuilder: storage texture array writes require a layer");

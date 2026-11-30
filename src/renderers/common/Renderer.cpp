@@ -297,7 +297,7 @@ struct Renderer::State {
             textures.reserve(program.textureBindings.size() * 2);
             for (const auto& binding : program.textureBindings) {
                 const auto texture = binding.node.get("value");
-                textures.push_back({binding.group, binding.imageBinding, texture});
+                textures.push_back({binding.group, binding.imageBinding, texture, binding.mipLevel});
                 if (binding.samplerBinding)
                     textures.push_back({binding.group, *binding.samplerBinding, texture});
             }

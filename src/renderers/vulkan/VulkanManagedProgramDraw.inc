@@ -14,6 +14,11 @@ struct ManagedProgramGpu {
     std::map<VulkanProgramUniforms::Key, Uniform> uniforms;
 };
 struct ManagedProgramDrawSnapshot {
+    struct StorageImage {
+        TextureRef texture;
+        VkImageView view = VK_NULL_HANDLE;
+    };
+
     std::shared_ptr<VulkanProgramCommands::LinkedProgram> program;
     PipelineState state;
     int side = FrontSide;
@@ -23,6 +28,7 @@ struct ManagedProgramDrawSnapshot {
     std::map<VulkanProgramUniforms::Key, std::vector<std::byte>> blocks;
     std::map<VulkanProgramUniforms::Key, std::vector<TextureRef>> samplers;
     std::map<VulkanProgramUniforms::Key, BufferRef> storage;
+    std::map<VulkanProgramUniforms::Key, StorageImage> storageImages;
 };
 struct ManagedProgramPrepared {
     std::shared_ptr<VulkanProgramCommands::LinkedProgram> program;
@@ -553,6 +559,15 @@ void managedProgramDescriptors(const ManagedProgramDrawSnapshot& snapshot, Manag
                 const VkDescriptorBufferInfo info{buffer->buffer, 0, buffer->size};
                 write.pBufferInfo = &info; api.vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
                 draw.buffers.push_back(buffer);
+            } else if (binding.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && binding.descriptorCount == 1) {
+                const auto found = snapshot.storageImages.find(key);
+                if (found == snapshot.storageImages.end() || !found->second.texture || !found->second.view)
+                    throw std::logic_error("Missing storage image binding");
+                const auto& [texture, view] = found->second;
+                const VkDescriptorImageInfo info{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL};
+                write.pImageInfo = &info;
+                api.vkUpdateDescriptorSets(device, 1, &write, 0, nullptr);
+                draw.textures.push_back(texture);
             } else if (binding.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
                        binding.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
                        binding.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER) {
