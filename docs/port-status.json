@@ -935,7 +935,7 @@
       "path": "src/renderers",
       "upstreamFiles": 5,
       "moduleCount": 5,
-      "modulesWithCppFiles": 2,
+      "modulesWithCppFiles": 3,
       "verifiedComplete": 0
     },
     {
@@ -13922,8 +13922,8 @@
       "scope": "src",
       "kind": "core",
       "upstreamSha256": "5e6f0fe3f2aa29d90a0adc11b14b3e58c57be39c7adb10969f1b95fca07f43ec",
-      "header": null,
-      "implementation": null,
+      "header": "src/renderers/WebGL3DRenderTarget.h",
+      "implementation": "src/renderers/WebGL3DRenderTarget.cpp",
       "expectedHeader": "src/renderers/WebGL3DRenderTarget.h",
       "expectedImplementation": "src/renderers/WebGL3DRenderTarget.cpp",
       "status": "vulkan-port-pending",

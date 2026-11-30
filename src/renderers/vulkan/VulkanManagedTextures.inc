@@ -117,6 +117,8 @@ TextureRef createManagedTextureResource(const TextureConfig& config,const Manage
         create.usage|=VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     }else if(attachmentProperties.optimalTilingFeatures&VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)
         create.usage|=VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if(shape.type()==VK_IMAGE_TYPE_3D&&(create.usage&VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT))
+        create.flags|=VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT;
     VkImageFormatProperties actualLimits{};
     const auto supported=api.vkGetPhysicalDeviceImageFormatProperties(physicalDevice,create.format,create.imageType,create.tiling,create.usage,create.flags,&actualLimits);
     if(supported==VK_ERROR_FORMAT_NOT_SUPPORTED)throw std::invalid_argument("Native Vulkan image usage combination is not supported");
@@ -165,7 +167,9 @@ TextureRef createManagedTextureResource(const TextureConfig& config,const Manage
     const auto barrier=[&](VkImage target,std::uint32_t first,std::uint32_t levels,VkImageLayout oldLayout,VkImageLayout newLayout,
         VkAccessFlags source,VkAccessFlags destination,VkPipelineStageFlags sourceStage,VkPipelineStageFlags destinationStage){
         VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};b.srcAccessMask=source;b.dstAccessMask=destination;b.oldLayout=oldLayout;b.newLayout=newLayout;
-        b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;b.image=target;b.subresourceRange={aspect,first,levels,0,shape.layers()};
+        b.srcQueueFamilyIndex=b.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;b.image=target;
+        const auto layers=shape.type()==VK_IMAGE_TYPE_3D?VK_REMAINING_ARRAY_LAYERS:shape.layers();
+        b.subresourceRange={aspect,first,levels,0,layers};
         api.vkCmdPipelineBarrier(textureCommandBuffer,sourceStage,destinationStage,0,0,nullptr,0,nullptr,1,&b);
     };
     barrier(image.image,0,config.levels,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,0,VK_ACCESS_TRANSFER_WRITE_BIT,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT);

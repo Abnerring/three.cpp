@@ -433,6 +433,10 @@ struct VulkanRenderer::Impl {
         VkImageView view = VK_NULL_HANDLE;
         VkFormat format = VK_FORMAT_UNDEFINED;
         std::uint32_t mip = 0, layer = 0;
+        bool volume = false;
+
+        // A 2D attachment view selects a slice. Barriers cover the whole 3D mip.
+        std::uint32_t layoutLayer() const { return volume ? 0 : layer; }
     };
     // A GPU target owns the images, framebuffer and readback published by actual draws.
     struct GpuTarget {

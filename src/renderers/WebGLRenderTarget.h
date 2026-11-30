@@ -9,6 +9,10 @@ JSValue nativeWebGLRenderTargetConstructor();
 
 class WebGLRenderTarget {
     JSValue object_;
+  protected:
+    struct AdoptObject {};
+    WebGLRenderTarget(AdoptObject, JSValue object) : object_(object) {}
+
   public:
     explicit WebGLRenderTarget(JSValue width = 1, JSValue height = 1,
                               JSValue options = JSValue::object())

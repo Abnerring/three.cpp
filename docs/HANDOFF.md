@@ -1,3 +1,9 @@
+# 2026-12-01 传统 Vulkan 直接绘制到 3D 纹理切片
+
+WebGL3DRenderTarget 的构造沿用固定版上游逻辑，并从 Three.Core 公开。setRenderTarget 的层和 mip 选择映射到 Vulkan 2D 附件视图。同一 mip 上的多切片共享布局转换，像素读回在 Z 偏移选择切片。
+
+Windows GPU 覆盖非零 mip 的裁剪清除、绘制、读回和同 mip 双输出。像素检查覆盖相邻切片和基础 mip。下一步继续传统后处理和窗口呈现。
+
 # 2026-12-01 传统 Vulkan 的 3D 与数组纹理复制
 
 3D 切片和非零数组层之间支持颜色格式转换、缩放和反向矩形。涉及非零数组层的 Vulkan blit 经单层 2D 临时图像执行。读取数组层时保留完整源 mip 供过滤。写入数组层时只复制目标矩形。帧缓冲 blit 和 CopyTexSubImage3D 共用传输路径。

@@ -1,3 +1,9 @@
+# 2026-12-01 传统 Vulkan 直接绘制 3D 纹理切片验证
+
+- Windows 构建及纹理复制、异步读回、渲染目标和 MRT 四项 GPU CTest 通过。WebGL3DRenderTarget 测试验证非零 mip 和切片、裁剪清除与绘制、绑定 FBO 读回、同一 mip 的两个独立 MRT 输出，以及相邻切片和基础 mip 保留。
+- 在进程内指定 Khronos Vulkan 验证层 1.4.369 的路径，并隔离机器上的隐式层。纹理复制整组和 3D 绘制同步验证通过。固定上游审计为 1,251 项，AST 解析错误为 0。
+- 日志位于 D:/Temp/surui/threecpp-volume-draw-ctest-final.log、threecpp-volume-draw-validation-suite.log 和 threecpp-volume-draw-sync-validation.log。
+
 # 2026-12-01 传统 Vulkan 的 3D 与数组纹理复制验证
 
 - Windows 构建通过。纹理复制、异步读回、渲染目标及 MRT 四项 GPU CTest 通过。GPU 像素检查覆盖非零 mip、双向 RG8/RGBA8 转换和缩放、水平翻转及 CopyTexSubImage3D。相邻层、基础 mip 和目标矩形外的像素均保留。当前环境未启用 Vulkan 验证层。

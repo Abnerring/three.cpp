@@ -7,6 +7,7 @@
 #include "math/Vector3.h"
 #include "objects/Mesh.h"
 #include "renderers/VulkanRenderer.h"
+#include "renderers/WebGL3DRenderTarget.h"
 #include "renderers/WebGLRenderTarget.h"
 #include "scenes/Scene.h"
 #include "textures/Data3DTexture.h"
@@ -621,6 +622,106 @@ void blitWithinVolumeMip(bool validation) {
     fixture.checkValidation();
 }
 
+void drawToVolumeMip(bool validation) {
+    Fixture fixture(validation);
+    constexpr int slice = 2;
+    auto volumeTarget = nativeWebGL3DRenderTargetConstructor().construct({volumeSize, volumeSize, volumeSize,
+        fields({{"depthBuffer", false}, {"magFilter", NearestFilter}, {"minFilter", NearestMipmapNearestFilter}})});
+    const auto texture = volumeTarget.get("texture");
+    call(fixture.facade, "setRenderTarget", {volumeTarget, slice, 0});
+
+    const auto state = fixture.facade.get("state");
+    const auto handle = call(fixture.facade.get("properties"), "get", {texture}).get("__webglTexture");
+    require(handle.isObject(), "The renderer allocates 3D storage for the render target");
+    call(state, "bindTexture", {texture3D, handle, fixture.gl.get("TEXTURE0")});
+    call(fixture.gl, "texStorage3D", {texture3D, 2, fixture.gl.get("RGBA8"), volumeSize, volumeSize, volumeSize});
+    const auto seedMip = [&](int level, int size, std::initializer_list<Pixel> colors) {
+        call(fixture.gl, "texSubImage3D", {texture3D, level, 0, 0, 0, size, size, size,
+            fixture.gl.get("RGBA"), fixture.gl.get("UNSIGNED_BYTE"), NativeArray_detail::wrap(volumeBytes(size, size, colors))});
+    };
+    seedMip(0, volumeSize, {blue});
+    seedMip(volumeMip, volumeMipSize, {green, blue, magenta, yellow});
+    call(state, "unbindTexture");
+    fixture.noError("Seeding the volume render target mip levels");
+
+    call(volumeTarget.get("viewport"), "set", {0, 0, volumeMipSize, volumeMipSize});
+    call(volumeTarget.get("scissor"), "set", {0, 0, 2, volumeMipSize});
+    volumeTarget.set("scissorTest", true);
+    call(fixture.facade, "setRenderTarget", {volumeTarget, slice, volumeMip});
+    require(call(fixture.gl, "checkFramebufferStatus", {drawFramebuffer}).strictEquals(fixture.gl.get("FRAMEBUFFER_COMPLETE")),
+        "The selected 3D framebuffer mip is complete");
+    require(call(fixture.gl, "getFramebufferAttachmentParameter", {drawFramebuffer, colorAttachment0,
+        fixture.gl.get("FRAMEBUFFER_ATTACHMENT_TEXTURE_LAYER")}).strictEquals(slice), "The renderer attaches the requested 3D slice");
+    fixture.facade.set("autoClear", false);
+    call(fixture.facade, "setClearColor", {0x00ff00, 1});
+    call(fixture.facade, "clear", {true, false, false});
+    call(fixture.gl, "scissor", {0, 0, 2, 2});
+    fixture.draw(scene(quadrants));
+    fixture.noError("Clearing and drawing to the selected 3D slice at mip 1");
+
+    const auto expectRead = [&](int x, int y, const Pixel& expected) {
+        const auto read = NativeArray_detail::wrap(Uint8Array(4));
+        call(fixture.gl, "readPixels", {x, y, 1, 1, fixture.gl.get("RGBA"), fixture.gl.get("UNSIGNED_BYTE"), read});
+        fixture.noError("Reading back the selected 3D framebuffer slice");
+        for (std::size_t channel = 0; channel < expected.size(); ++channel) {
+            const auto actual = read.get(JSValue(channel));
+            require(actual.strictEquals(expected[channel]),
+                "Slice pixel (" + std::to_string(x) + ", " + std::to_string(y) + ") channel " + std::to_string(channel) +
+                " expected " + std::to_string(expected[channel]) + ", got " + actual.toString());
+        }
+    };
+    expectRead(0, 0, red);
+    expectRead(0, 3, green);
+    expectRead(3, 0, magenta);
+    fixture.checkValidation();
+
+    fixture.facade.set("autoClear", true);
+    const auto expectSlice = [&](int level, int layer, const Pixel& expected) {
+        try {
+            expectTexel(sampleTextureLayer(fixture, texture, level, layer), volumeSize >> level, 0, 0, expected);
+        } catch (const std::exception& error) {
+            throw std::runtime_error("Volume mip " + std::to_string(level) + " slice " + std::to_string(layer) + " " + error.what());
+        }
+    };
+    const auto drawn = sampleTextureLayer(fixture, texture, volumeMip, slice);
+    expectTexel(drawn, volumeMipSize, 0, 0, red);
+    expectTexel(drawn, volumeMipSize, 0, 3, green);
+    expectTexel(drawn, volumeMipSize, 3, 0, magenta);
+    expectSlice(volumeMip, slice - 1, blue);
+    expectSlice(volumeMip, slice + 1, yellow);
+    expectSlice(0, slice, blue);
+
+    const auto mrt = call(fixture.gl, "createFramebuffer");
+    call(state, "bindFramebuffer", {drawFramebuffer, mrt});
+    call(fixture.gl, "framebufferTextureLayer", {drawFramebuffer, colorAttachment0, handle, volumeMip, slice});
+    call(fixture.gl, "framebufferTextureLayer", {drawFramebuffer, colorAttachment0 + 1, handle, volumeMip, slice + 1});
+    auto outputs = JSValue::array(2);
+    outputs.set(JSValue(0), colorAttachment0);
+    outputs.set(JSValue(1), colorAttachment0 + 1);
+    call(fixture.gl, "drawBuffers", {outputs});
+    require(call(fixture.gl, "checkFramebufferStatus", {drawFramebuffer}).strictEquals(fixture.gl.get("FRAMEBUFFER_COMPLETE")),
+        "Two distinct slices of the same mip are complete MRT attachments");
+    call(state, "viewport", {volumeTarget.get("viewport")});
+    fixture.facade.set("autoClear", false);
+    fixture.draw(scene(R"(
+        precision highp float;
+        layout(location = 0) out vec4 first;
+        layout(location = 1) out vec4 second;
+        void main() {
+            first = vec4(0., 1., 1., 1.);
+            second = vec4(1., 0., 0., 1.);
+        }
+    )"));
+    fixture.noError("Drawing distinct outputs into two slices of one volume mip");
+    call(state, "bindFramebuffer", {drawFramebuffer, nullptr});
+    call(fixture.gl, "deleteFramebuffer", {mrt});
+    fixture.facade.set("autoClear", true);
+    expectSlice(volumeMip, slice, {0, 255, 255, 255});
+    expectSlice(volumeMip, slice + 1, red);
+    expectSlice(volumeMip, slice - 1, blue);
+    fixture.checkValidation();
+}
+
 void copyVolumeMipWithRenderer(bool validation) {
     Fixture fixture(validation);
     const auto source = initializedVolume(fixture, yellow, {yellow, red, green, blue});
@@ -658,8 +759,9 @@ int main(int argc, char** argv) {
             else throw std::runtime_error("Unknown option " + arg);
         }
         require(only.empty() || only == "framebuffer" || only == "rendered" || only == "data" || only == "depth" ||
-            only == "volume-self-blit" || only == "volume-mip" || only == "formats-2d" || only == "formats-3d" || only == "volume-array",
-            "--only expects framebuffer, rendered, data, depth, volume-self-blit, volume-mip, formats-2d, formats-3d or volume-array");
+            only == "volume-self-blit" || only == "volume-mip" || only == "formats-2d" || only == "formats-3d" ||
+            only == "volume-array" || only == "volume-draw",
+            "--only expects framebuffer, rendered, data, depth, volume-self-blit, volume-mip, formats-2d, formats-3d, volume-array or volume-draw");
         if (only.empty() || only == "framebuffer") {
             copyFramebuffer(validation);
             rejectFramebufferCopyWithoutAlpha(validation);
@@ -672,6 +774,7 @@ int main(int argc, char** argv) {
         if (only.empty() || only == "formats-2d") copySubImageFormats(validation, false);
         if (only.empty() || only == "formats-3d") copySubImageFormats(validation, true);
         if (only.empty() || only == "volume-array") blitBetweenVolumeAndArray(validation);
+        if (only.empty() || only == "volume-draw") drawToVolumeMip(validation);
         std::cout << "Managed Vulkan texture copies passed\n";
         return 0;
     } catch (const std::exception& error) {

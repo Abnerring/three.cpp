@@ -243,7 +243,7 @@ struct ManagedFramebufferStorage final:VulkanTextureCommands::FramebufferStorage
 
         const auto layer=[](const Attachment& a){
             if(a.texture->shape.target==0x8513)return a.target-0x8515;
-            if(a.texture->shape.target==0x8c1a)return std::uint32_t(a.layer);
+            if(a.texture->shape.target==0x8c1a||a.texture->shape.target==0x806f)return std::uint32_t(a.layer);
             return 0u;
         };
         const auto createView=[&](VkImage image,VkFormat format,VkImageAspectFlags aspect,
@@ -274,12 +274,12 @@ struct ManagedFramebufferStorage final:VulkanTextureCommands::FramebufferStorage
             if(!c)continue;
             auto& native=result->managedColors[slot];
             if(c->texture){
-                if(c->texture->shape.target==0x806f)throw std::logic_error("Native 3D texture framebuffer slices are not implemented");
                 native.texture=c->texture->resource;
                 native.image=native.texture->image.image;
                 native.format=c->texture->config.format;
                 native.mip=std::uint32_t(c->level);
                 native.layer=layer(*c);
+                native.volume=c->texture->shape.target==0x806f;
                 createView(native.image,native.format,VK_IMAGE_ASPECT_COLOR_BIT,native.mip,native.layer,native.view);
             }else{
                 native.renderbuffer=c->renderbuffer->image;
@@ -406,12 +406,19 @@ static ManagedColorType managedColorType(VkFormat format){
     default:return ManagedColorType::NonInteger;
     }
 }
-void managedFramebufferBarrier(VkImage image,VkImageAspectFlags aspect,VkImageLayout before,VkImageLayout after,VkAccessFlags source,VkAccessFlags destination,VkPipelineStageFlags sourceStage,VkPipelineStageFlags destinationStage,std::uint32_t mip=0,std::uint32_t layer=0,VkCommandBuffer commands=VK_NULL_HANDLE){
+void managedFramebufferBarrier(VkImage image,VkImageAspectFlags aspect,VkImageLayout before,VkImageLayout after,VkAccessFlags source,VkAccessFlags destination,VkPipelineStageFlags sourceStage,VkPipelineStageFlags destinationStage,std::uint32_t mip=0,std::uint32_t layer=0,VkCommandBuffer commands=VK_NULL_HANDLE,std::uint32_t layerCount=1){
     VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};barrier.srcAccessMask=source;barrier.dstAccessMask=destination;
     barrier.oldLayout=before;barrier.newLayout=after;barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
-    barrier.image=image;barrier.subresourceRange={aspect,mip,1,layer,1};
+    barrier.image=image;barrier.subresourceRange={aspect,mip,1,layer,layerCount};
     api.vkCmdPipelineBarrier(commands?commands:commandBuffer,sourceStage,destinationStage,0,0,nullptr,0,nullptr,1,&barrier);
 }
+static bool previousVolumeAttachmentSharesMip(std::span<const ManagedColorAttachment> colors, std::size_t slot) {
+    const auto& current = colors[slot];
+    return current.volume && std::ranges::any_of(colors.first(slot), [&](const auto& previous) {
+        return previous.image == current.image && previous.mip == current.mip;
+    });
+}
+
 void beginManagedFramebufferFrame(bool clearColor,bool clearDepth,const Color& color,HIGH_PRECISION alpha,bool srgb){
     activeDescriptorPool=0;
     for(auto pool:descriptorPools)check(api.vkResetDescriptorPool(device,pool,0),"vkResetDescriptorPool");
@@ -429,10 +436,11 @@ void beginManagedFramebufferFrame(bool clearColor,bool clearDepth,const Color& c
             clear.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT;
             clear.colorAttachment=slot;
             initialColors.push_back(clear);
-        }else if(attachment.texture){
+        }else if(attachment.texture&&!previousVolumeAttachmentSharesMip(active->managedColors,slot)){
             managedFramebufferBarrier(attachment.image,VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                 VK_ACCESS_SHADER_READ_BIT,VK_ACCESS_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-                VK_PIPELINE_STAGE_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,attachment.mip,attachment.layer);
+                VK_PIPELINE_STAGE_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                attachment.mip,attachment.layoutLayer(),VK_NULL_HANDLE,attachment.volume?VK_REMAINING_ARRAY_LAYERS:1);
         }
     }
     bool initializeDepth=false;
@@ -476,15 +484,18 @@ void endManagedFramebufferFrame(){
     const bool copyToHost=!active->pixels.empty();
     for(std::uint32_t slot=0;slot<active->managedColors.size();++slot){
         const auto& attachment=active->managedColors[slot];
-        if(!attachment.texture)continue;
+        if(!attachment.texture||previousVolumeAttachmentSharesMip(active->managedColors,slot))continue;
         auto layout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         VkAccessFlags access=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         VkPipelineStageFlags stage=VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        const auto layerCount=attachment.volume?VK_REMAINING_ARRAY_LAYERS:1;
         if(slot==0&&copyToHost){
             managedFramebufferBarrier(attachment.image,VK_IMAGE_ASPECT_COLOR_BIT,layout,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                access,VK_ACCESS_TRANSFER_READ_BIT,stage,VK_PIPELINE_STAGE_TRANSFER_BIT,attachment.mip,attachment.layer);
+                access,VK_ACCESS_TRANSFER_READ_BIT,stage,VK_PIPELINE_STAGE_TRANSFER_BIT,
+                attachment.mip,attachment.layoutLayer(),VK_NULL_HANDLE,layerCount);
             VkBufferImageCopy copy{};
-            copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,attachment.mip,attachment.layer,1};
+            copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,attachment.mip,attachment.layoutLayer(),1};
+            copy.imageOffset.z=attachment.volume?std::int32_t(attachment.layer):0;
             copy.imageExtent={width,height,1};
             api.vkCmdCopyImageToBuffer(commandBuffer,attachment.image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,readback.buffer,1,&copy);
             layout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -493,7 +504,7 @@ void endManagedFramebufferFrame(){
         }
         managedFramebufferBarrier(attachment.image,VK_IMAGE_ASPECT_COLOR_BIT,layout,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             access,VK_ACCESS_SHADER_READ_BIT,stage,VK_PIPELINE_STAGE_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-            attachment.mip,attachment.layer);
+            attachment.mip,attachment.layoutLayer(),VK_NULL_HANDLE,layerCount);
     }
     if(copyToHost){
         VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -587,7 +598,7 @@ void managedTransferColorBarrier(VkCommandBuffer commands, const ManagedTransfer
     VkImageLayout from, VkImageLayout to, VkAccessFlags fromAccess, VkAccessFlags toAccess,
     VkPipelineStageFlags fromStage, VkPipelineStageFlags toStage) {
     managedFramebufferBarrier(image.image, VK_IMAGE_ASPECT_COLOR_BIT, from, to, fromAccess, toAccess,
-        fromStage, toStage, image.mip, image.layer, commands);
+        fromStage, toStage, image.mip, image.layer, commands, image.volume ? VK_REMAINING_ARRAY_LAYERS : 1);
 }
 
 void prepareManagedTransferColor(VkCommandBuffer commands, const ManagedTransferColor& color,

@@ -111,6 +111,8 @@
 #include "objects/Points.h"
 #include "objects/Sprite.h"
 #include "objects/LOD.h"
+#include "renderers/WebGL3DRenderTarget.h"
+#include "renderers/WebGLRenderTarget.h"
 #include "core/InterleavedBufferAttribute.h"
 #include "math/SphericalHarmonics3.h"
 #include "lights/AmbientLight.h"
