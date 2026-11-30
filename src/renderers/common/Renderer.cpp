@@ -253,7 +253,8 @@ struct Renderer::State {
     }
 
     void drawObject(const JSValue& renderer, const JSValue& scene, const JSValue& camera,
-                    const JSValue& item, const JSValue& lights, const RenderTargetSelection& target) {
+                    const JSValue& item, const JSValue& lights, const RenderTargetSelection& target,
+                    VulkanNodeRender::PassState& pass) {
 #ifdef THREECPP_HAS_NATIVE_TINT
         const auto object = item.get("object");
         const auto geometry = item.get("geometry");
@@ -278,7 +279,7 @@ struct Renderer::State {
         start = std::max(0.0, start);
         end = std::min(end, count);
 
-        if (end > start) {
+        if (end >= start) {
             const auto program = buildWGSLGraphicsProgram(object, renderer, scene, camera, lights, material);
             const auto vertex = VulkanWgslCompiler::compile(program.vertexSource, "main", "TSL vertex");
             if (!vertex.compiled) throw std::runtime_error(vertex.diagnostics);
@@ -340,7 +341,7 @@ struct Renderer::State {
             command.count = static_cast<std::uint32_t>(byteIndex(end - start));
             command.frontFaceCW = call(object.get("matrixWorld"), "determinant").toNumber() < 0;
             target.bind(*backend);
-            VulkanNodeRender::draw(*backend, command);
+            VulkanNodeRender::draw(*backend, command, pass);
             const auto stats = renderer.get("info").get("render");
             increment(stats, "drawCalls");
             auto counters = stats;
@@ -355,6 +356,7 @@ struct Renderer::State {
         (void)item;
         (void)lights;
         (void)target;
+        (void)pass;
         throw std::logic_error("TSL drawing requires the native Tint compiler");
 #endif
     }
@@ -439,9 +441,12 @@ struct Renderer::State {
             if (backgroundColor) backend->setClearColor(previous, previousAlpha);
         }
         const auto lights = list.get("lightsNode");
+        VulkanNodeRender::PassState pass;
         for (const auto* bucket : {"opaque", "transparent"}) {
             if (!renderer.get(bucket).strictEquals(true)) continue;
-            forEach(list.get(bucket), [&](const JSValue& item) { drawObject(renderer, sceneRef, camera, item, lights, target); });
+            forEach(list.get(bucket), [&](const JSValue& item) {
+                drawObject(renderer, sceneRef, camera, item, lights, target, pass);
+            });
         }
         frame.renderId = restore.renderId;
         call(sceneRef, "onAfterRender", {renderer, scene, camera, target.target});

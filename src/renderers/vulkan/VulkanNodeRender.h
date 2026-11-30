@@ -1,6 +1,7 @@
 #pragma once
 
 #include "renderers/vulkan/VulkanCompute.h"
+#include <array>
 #include <string>
 
 // The backend reads the interface of both SPIR-V entry points. Attribute names
@@ -19,6 +20,10 @@ struct VulkanNodeRender {
         std::uint32_t binding;
         JSValue texture;
         std::uint32_t mipLevel = 0;
+    };
+    // One renderer pass can span multiple Vulkan command buffers.
+    struct PassState {
+        std::array<float, 4> blendConstants{};
     };
     struct Draw {
         std::span<const std::uint32_t> vertex, fragment;
@@ -43,5 +48,5 @@ struct VulkanNodeRender {
     static JSValue readRenderTargetPixelsAsync(VulkanRenderer& renderer, const JSValue& target,
                                               std::uint32_t x, std::uint32_t y, std::uint32_t width,
                                               std::uint32_t height, std::uint32_t index, std::uint32_t face);
-    static void draw(VulkanRenderer& renderer, const Draw& command);
+    static void draw(VulkanRenderer& renderer, const Draw& command, PassState& pass);
 };

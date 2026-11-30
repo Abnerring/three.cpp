@@ -1,3 +1,8 @@
+# 2026-12-01 现代 Vulkan MRT 混合常量
+
+- Windows GPU 像素验证附件使用同一渲染通道内之前绘制设置的 RGB 和 Alpha 混合常量。覆盖零顶点绘制更新常量以及下一次 render 重置。
+- 5 项定向 CTest、Khronos Vulkan 同步验证和 1,251 项移植审计通过。现代 framebuffer 复制重开渲染通道仍待移植。
+
 # 2026-12-01 现代 Vulkan MRT 逐附件混合
 
 - Windows GPU 像素验证主附件继承材质混合、辅助附件默认关闭混合，并验证显式修改辅助附件混合后更新管线。

@@ -203,7 +203,8 @@ void check(VkResult result, const char* operation) {
                         vkAllocateCommandBuffers) X(vkFreeCommandBuffers) X(vkResetCommandBuffer) X(vkBeginCommandBuffer)  \
                         X(vkEndCommandBuffer) X(vkCmdPipelineBarrier) X(vkCmdBeginRenderPass)      \
                             X(vkCmdEndRenderPass) X(vkCmdClearAttachments) X(vkCmdSetViewport)     \
-                                X(vkCmdSetScissor) X(vkCmdBindPipeline) X(vkCmdBindVertexBuffers)  \
+                                X(vkCmdSetScissor) X(vkCmdSetBlendConstants)                       \
+                                X(vkCmdBindPipeline) X(vkCmdBindVertexBuffers)                     \
                                     X(vkCmdBindIndexBuffer) X(vkCmdPushConstants) X(vkCmdDraw)     \
                                         X(vkCmdDrawIndexed) X(vkCmdCopyImageToBuffer)              \
                                             X(vkCreateFence) X(vkDestroyFence) X(vkResetFences) X(vkCreateSemaphore) X(vkDestroySemaphore) \
@@ -3663,8 +3664,8 @@ struct VulkanRenderer::Impl {
 #include "renderers/vulkan/VulkanNodeRenderReadback.inc"
 };
 
-void VulkanNodeRender::draw(VulkanRenderer& renderer, const Draw& command) {
-    renderer.impl->drawNodeGraphics(command);
+void VulkanNodeRender::draw(VulkanRenderer& renderer, const Draw& command, PassState& pass) {
+    renderer.impl->drawNodeGraphics(command, pass);
 }
 
 void VulkanNodeRender::setRenderTarget(VulkanRenderer& renderer, const JSValue& target, std::uint32_t face, std::uint32_t mip) {

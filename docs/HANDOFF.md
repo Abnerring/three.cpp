@@ -1,3 +1,8 @@
+# 2026-12-01 现代 Vulkan MRT 混合常量
+
+- 固定版 WebGPUBackend 在 render pass 开始时将常量重置为零，由 CustomBlending 材质更新。Renderer 每次 render 独立保存该状态，Vulkan 重录各 draw 时以动态状态应用。
+- Windows GPU 像素验证 RGB 和 Alpha 跨绘制、零顶点绘制更新和下一次 render 重置。5 项定向 CTest、Khronos Vulkan 同步验证和审计通过。现代 framebuffer 复制重开渲染通道仍待移植。
+
 # 2026-12-01 现代 Vulkan MRT 逐附件混合
 
 - 原生 BlendMode 接入两个 WebGPU 入口。Vulkan 按附件名称选择混合状态，并按状态复用或新建管线。不同附件状态要求设备支持 independentBlend。

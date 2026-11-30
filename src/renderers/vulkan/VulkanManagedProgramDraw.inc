@@ -30,7 +30,6 @@ struct ManagedProgramDrawSnapshot {
     std::map<VulkanProgramUniforms::Key, BufferRef> storage;
     std::map<VulkanProgramUniforms::Key, StorageImage> storageImages;
     std::vector<VkPipelineColorBlendAttachmentState> nodeBlends;
-    std::array<float, 4> nodeBlendConstants{};
 };
 struct ManagedProgramPrepared {
     std::shared_ptr<VulkanProgramCommands::LinkedProgram> program;
@@ -416,16 +415,6 @@ void populateNodeBlendState(ManagedProgramDrawSnapshot& draw, const JSValue& mat
     const auto mode = state.blending == NormalBlending && !state.transparent ? NoBlending : state.blending;
     const auto materialBlend = nodeAttachmentBlend(material, mode, state.premultipliedAlpha, mask);
     draw.nodeBlends.assign(attachmentCount, materialBlend);
-    if (state.blending == CustomBlending) {
-        const auto color = material.get("blendColor");
-        if (color.isObject()) {
-            draw.nodeBlendConstants[0] = float(color.get("r").toNumber());
-            draw.nodeBlendConstants[1] = float(color.get("g").toNumber());
-            draw.nodeBlendConstants[2] = float(color.get("b").toNumber());
-        }
-        const auto alpha = material.get("blendAlpha");
-        if (!alpha.isUndefined()) draw.nodeBlendConstants[3] = float(alpha.toNumber());
-    }
     for (std::size_t i = 0; i < attachmentModes.size(); ++i) {
         const auto& settings = attachmentModes[i];
         if (settings.isUndefined()) continue;
@@ -532,7 +521,6 @@ VkPipeline managedProgramPipeline(const ManagedProgramDrawSnapshot& draw, Manage
         const bool clockwise = draw.frontFaceCW != (backSide && draw.nodeCoordinates);
         raster.frontFace = clockwise ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
         depth.depthCompareOp = depthCompare(state.depthFunc, draw.reversed);
-        std::copy(draw.nodeBlendConstants.begin(), draw.nodeBlendConstants.end(), color.blendConstants);
     }
     auto blends = state.nativeGL ? std::vector(managedColorOutputCount(), blend) : draw.nodeBlends;
     bool hasBlendedAttachment = false;
@@ -576,7 +564,8 @@ VkPipeline managedProgramPipeline(const ManagedProgramDrawSnapshot& draw, Manage
     add(color.attachmentCount);
     for (const auto& attachment : blends)
         for (const auto field : managedBlendStateKey(attachment)) add(field);
-    for (const auto value : color.blendConstants) add(value);
+    add(state.nativeGL);
+    if (state.nativeGL) for (const auto value : color.blendConstants) add(value);
     add(std::uint32_t(bindings.size())); add(std::uint32_t(attributes.size()));
     for (const auto& binding : bindings) { add(binding.binding); add(binding.stride); add(binding.inputRate); }
     for (const auto& attribute : attributes) { add(attribute.location); add(attribute.binding); add(attribute.format); add(attribute.offset); }
@@ -591,9 +580,11 @@ VkPipeline managedProgramPipeline(const ManagedProgramDrawSnapshot& draw, Manage
     viewport.viewportCount = viewport.scissorCount = 1;
     VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     multisample.rasterizationSamples = active->samples;
-    const VkDynamicState dynamicStates[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    constexpr VkDynamicState dynamicStates[]{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
+        VK_DYNAMIC_STATE_BLEND_CONSTANTS};
     VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dynamic.dynamicStateCount = 2; dynamic.pDynamicStates = dynamicStates;
+    dynamic.dynamicStateCount = state.nativeGL ? 2 : 3;
+    dynamic.pDynamicStates = dynamicStates;
     VkGraphicsPipelineCreateInfo create{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     create.stageCount = std::uint32_t(stages.size()); create.pStages = stages.data();
     create.pVertexInputState = &vertex; create.pInputAssemblyState = &assembly; create.pViewportState = &viewport;

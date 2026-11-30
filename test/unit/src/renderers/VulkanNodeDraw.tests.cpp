@@ -906,6 +906,69 @@ void runMultipleRenderTargetBlending(WebGPURenderer& renderer, const JSValue& ca
     renderer.setMRT(nullptr).setRenderTarget(nullptr);
 }
 
+void runMultipleRenderTargetBlendConstants(WebGPURenderer& renderer, const JSValue& camera) {
+    auto options = JSValue::object();
+    options.set("count", 2);
+    const auto target = nativeRenderTargetConstructor().construct({size, size, options});
+    target.get("textures").get("0").set("name", "output");
+    target.get("textures").get("1").set("name", "auxColor");
+
+    const auto tsl = nativeTSLBase();
+    auto outputs = JSValue::object();
+    outputs.set("output", nativePropertyNodeBinding("output"));
+    outputs.set("auxColor", tsl.get("vec4").call({}, {1, 1, 1, 1}));
+    const auto mrt = nativeMRTNodeBinding("mrt").call({}, {outputs});
+    auto auxiliary = nativeBlendModeConstructor().construct({CustomBlending});
+    auxiliary.set("blendSrc", ConstantColorFactor);
+    auxiliary.set("blendDst", ZeroFactor);
+    auxiliary.set("blendSrcAlpha", ConstantAlphaFactor);
+    auxiliary.set("blendDstAlpha", ZeroFactor);
+    call(mrt, "setBlendMode", {"auxColor", auxiliary});
+    renderer.setMRT(mrt).setRenderTarget(target);
+
+    auto seedMaterial = nativeMeshBasicNodeMaterialConstructor().construct();
+    seedMaterial.set("blending", CustomBlending);
+    seedMaterial.set("blendSrc", OneFactor);
+    seedMaterial.set("blendDst", ZeroFactor);
+    call(seedMaterial.get("blendColor"), "setRGB", {.25, .5, .75});
+    seedMaterial.set("blendAlpha", .375);
+    auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+    material.set("colorNode", tsl.get("vec3").call({}, {0, 0, 1}));
+
+    const auto scene = nativeSceneConstructor().construct();
+    const auto geometry = nativePlaneGeometryConstructor().construct({.5, .8});
+    const auto seedGeometry = nativePlaneGeometryConstructor().construct({.5, .8});
+    auto seed = nativeMeshConstructor().construct({seedGeometry, seedMaterial});
+    auto reader = nativeMeshConstructor().construct({geometry, material});
+    call(seed.get("position"), "set", {-.4, 0, 0});
+    call(reader.get("position"), "set", {.6, 0, 0});
+    reader.set("renderOrder", 1);
+    call(scene, "add", {seed, reader});
+
+    const auto expectAttachment = [&](std::uint32_t index, const std::array<int, 4>& expected, const char* message) {
+        const auto bytes = await(renderer.readRenderTargetPixelsAsync(target, 36, size / 2, 1, 1, index));
+        require(bytes.get("length").strictEquals(4), "Unexpected MRT blend constant readback length");
+        for (std::size_t channel = 0; channel < expected.size(); ++channel) {
+            require(std::abs(bytes.get(JSValue(channel)).toNumber() - expected[channel]) <= 1, message);
+        }
+    };
+
+    renderer.render(scene, camera);
+    expectAttachment(1, {64, 128, 191, 96}, "MRT auxiliary did not inherit the preceding draw's blend constants");
+
+    call(seedGeometry, "setDrawRange", {0, 0});
+    call(seedMaterial.get("blendColor"), "setRGB", {.75, .25, .5});
+    seedMaterial.set("blendAlpha", .625);
+    renderer.render(scene, camera);
+    expectAttachment(1, {191, 64, 128, 159}, "A zero-vertex draw did not set the MRT blend constants");
+
+    seed.set("visible", false);
+    renderer.render(scene, camera);
+    expectAttachment(0, {0, 0, 255, 255}, "The second draw did not render in the next frame");
+    expectAttachment(1, {0, 0, 0, 0}, "MRT auxiliary retained blend constants from the previous render");
+    renderer.setMRT(nullptr).setRenderTarget(nullptr);
+}
+
 void runSrgbTextureNode(WebGPURenderer& renderer, const JSValue& camera) {
     const auto bytes = nativeGlobalBinding("Uint8Array").construct({4});
     setTexel(bytes, 0, {128, 64, 192});
@@ -964,6 +1027,7 @@ void run(bool validation) {
     runLayeredStorageTextures(renderer, camera);
     runMultipleRenderTargets(renderer, camera);
     runMultipleRenderTargetBlending(renderer, camera);
+    runMultipleRenderTargetBlendConstants(renderer, camera);
     runSrgbTextureNode(renderer, camera);
     runGraphicsStorageTextures(renderer, camera);
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);

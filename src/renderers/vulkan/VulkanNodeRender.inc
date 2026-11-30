@@ -805,8 +805,8 @@ TextureRef nodeTextureBinding(const JSValue& texture, VkDescriptorType kind, std
     throw std::invalid_argument("Vulkan node texture does not match its reflected descriptor kind");
 }
 
-void drawNodeGraphics(const VulkanNodeRender::Draw& command) {
-    if (!command.count || !command.instanceCount) return;
+void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::PassState& pass) {
+    if (!command.instanceCount) return;
     if (rendering || recording || computing || disposing)
         throw std::logic_error("Cannot interrupt a Vulkan pass to draw a node program");
     if (nodeRenderFramebuffer.isNull()) requireTypedFramebuffer();
@@ -832,7 +832,7 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command) {
     const auto geometry = command.geometry;
     const auto index = geometry.isObject() ? geometry.get("index") : JSValue{};
     BufferRef indexBuffer;
-    std::uint64_t vertexRows = std::uint64_t(command.start) + command.count;
+    std::uint64_t vertexRows = command.count ? std::uint64_t(command.start) + command.count : 0;
     if (!index.isNull() && !index.isUndefined()) {
         managedAttributes.get("update").call(managedAttributes, {index, 0x8893});
         const auto data = attributes->get(index);
@@ -841,7 +841,7 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command) {
         if (command.start > cached.values.size() || command.count > cached.values.size() - command.start)
             throw std::out_of_range("Node graphics index draw range exceeds the geometry");
         const auto selected = std::span<const std::uint32_t>(cached.values).subspan(command.start, command.count);
-        vertexRows = std::uint64_t(*std::ranges::max_element(selected)) + 1;
+        if (!selected.empty()) vertexRows = std::uint64_t(*std::ranges::max_element(selected)) + 1;
         indexBuffer = cached.resource;
         draw->buffers.push_back(indexBuffer);
     }
@@ -867,7 +867,7 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command) {
             !input.array.dimensions.empty() || components > 4 ||
             (scalar != Scalar::FloatingPoint && scalar != Scalar::SignedInteger && scalar != Scalar::UnsignedInteger))
             throw std::invalid_argument("Unsupported node vertex interface at " + mapped->name);
-        const auto required = pointer.divisor ? std::uint64_t(command.instanceCount) : vertexRows;
+        const auto required = pointer.divisor && command.count ? std::uint64_t(command.instanceCount) : vertexRows;
         VkFormat format;
         BufferRef buffer;
         if (scalar == Scalar::FloatingPoint) {
@@ -983,6 +983,20 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command) {
         for (const auto& buffer : draw->buffers) buffer->usedEpoch = recordingEpoch;
         applyViewportAndScissor(true);
         api.vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        // Reapply the renderer pass value because each draw records a new Vulkan pass.
+        auto blendConstants = pass.blendConstants;
+        if (command.material.isObject() && command.material.get("blending").strictEquals(CustomBlending)) {
+            const auto color = command.material.get("blendColor");
+            const auto alpha = command.material.get("blendAlpha");
+            blendConstants = {};
+            if (color.isObject()) {
+                blendConstants[0] = float(color.get("r").toNumber());
+                blendConstants[1] = float(color.get("g").toNumber());
+                blendConstants[2] = float(color.get("b").toNumber());
+            }
+            if (!alpha.isUndefined()) blendConstants[3] = float(alpha.toNumber());
+        }
+        api.vkCmdSetBlendConstants(commandBuffer, blendConstants.data());
         if (!vertexBuffers.empty()) api.vkCmdBindVertexBuffers(commandBuffer, 0, std::uint32_t(vertexBuffers.size()),
             vertexBuffers.data(), offsets.data());
         if (!draw->descriptors.empty()) api.vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -992,6 +1006,7 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command) {
             api.vkCmdDrawIndexed(commandBuffer, command.count, command.instanceCount, command.start, 0, 0);
         } else api.vkCmdDraw(commandBuffer, command.count, command.instanceCount, command.start, 0);
         endFrame();
+        pass.blendConstants = blendConstants;
         resolveNodeRenderColor();
         clearManagedProgramFrame();
     } catch (...) {
