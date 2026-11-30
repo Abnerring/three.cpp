@@ -6,6 +6,7 @@
 #include "nodes/core/OutputStructNode.h"
 #include "nodes/tsl/TSLCore.h"
 #include "nodes/utils/UtilityNodeRuntime.h"
+#include "renderers/common/BlendMode.h"
 
 #include <unordered_set>
 
@@ -16,20 +17,6 @@ int getTextureIndex(const JSValue& textures, const JSValue& name) {
     for (int i = 0; i < textures.get("length").toNumber(); ++i)
         if (textures.get(JSValue(i)).get("name").strictEquals(name)) return i;
     return -1;
-}
-
-// All MRT nodes in a heap share the two default blend settings.
-JSValue defaultBlendMode(int blending) {
-    auto mode = JSValue::object();
-    mode.set("blending", blending);
-    mode.set("blendSrc", SrcAlphaFactor);
-    mode.set("blendDst", OneMinusSrcAlphaFactor);
-    mode.set("blendEquation", AddEquation);
-    mode.set("blendSrcAlpha", nullptr);
-    mode.set("blendDstAlpha", nullptr);
-    mode.set("blendEquationAlpha", nullptr);
-    mode.set("premultiplyAlpha", false);
-    return mode;
 }
 
 void spreadInto(JSValue target, const JSValue& value) {
@@ -135,8 +122,9 @@ JSValue nativeMRTNodeConstructor() {
     if (const auto value = weak.lock(); value && value->isConstructible()) return *value;
 
     const auto base = nativeOutputStructNodeConstructor();
-    const auto noBlending = defaultBlendMode(NoBlending);
-    const auto materialBlending = defaultBlendMode(MaterialBlending);
+    const auto blendMode = nativeBlendModeConstructor();
+    const auto noBlending = blendMode.construct({NoBlending});
+    const auto materialBlending = blendMode.construct({MaterialBlending});
     auto holder = JSValue::object(nullptr);
     auto constructor = JSValue::builtinConstructor(
         +[](const JSValue& target, const Args& args, const Args& captures) -> JSValue {

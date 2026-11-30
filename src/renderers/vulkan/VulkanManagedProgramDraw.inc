@@ -1,6 +1,6 @@
 // Included inside VulkanRenderer::Impl after the native texture/buffer helpers.
 // Source GL draw commands supply already committed native program/fixed state.
-// No application scene/material/geometry fields are sampled at this boundary.
+// Node draw commands translate their material and MRT blend states here.
 struct ManagedProgramGpu {
     std::weak_ptr<VulkanProgramCommands::LinkedProgram> owner;
     std::uint64_t generation = 0;
@@ -29,6 +29,8 @@ struct ManagedProgramDrawSnapshot {
     std::map<VulkanProgramUniforms::Key, std::vector<TextureRef>> samplers;
     std::map<VulkanProgramUniforms::Key, BufferRef> storage;
     std::map<VulkanProgramUniforms::Key, StorageImage> storageImages;
+    std::vector<VkPipelineColorBlendAttachmentState> nodeBlends;
+    std::array<float, 4> nodeBlendConstants{};
 };
 struct ManagedProgramPrepared {
     std::shared_ptr<VulkanProgramCommands::LinkedProgram> program;
@@ -328,6 +330,116 @@ static VkBlendOp managedBlendEquation(std::uint32_t value) {
     default: throw std::invalid_argument("Unsupported native GL blend equation");
     }
 }
+static VkBlendFactor nodeBlendFactor(double value) {
+    if (value >= ZeroFactor && value <= SrcAlphaSaturateFactor && std::trunc(value) == value) {
+        static constexpr VkBlendFactor factors[] = {
+            VK_BLEND_FACTOR_ZERO, VK_BLEND_FACTOR_ONE,
+            VK_BLEND_FACTOR_SRC_COLOR, VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR,
+            VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+            VK_BLEND_FACTOR_DST_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA,
+            VK_BLEND_FACTOR_DST_COLOR, VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR,
+            VK_BLEND_FACTOR_SRC_ALPHA_SATURATE
+        };
+        return factors[int(value) - ZeroFactor];
+    }
+    // WebGPU uses a single factor for both constant color and constant alpha.
+    if (value == ConstantColorFactor || value == ConstantAlphaFactor) return VK_BLEND_FACTOR_CONSTANT_COLOR;
+    if (value == OneMinusConstantColorFactor || value == OneMinusConstantAlphaFactor)
+        return VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR;
+    throw std::invalid_argument("Unsupported node blend factor");
+}
+static VkBlendOp nodeBlendEquation(double value) {
+    if (value == AddEquation) return VK_BLEND_OP_ADD;
+    if (value == SubtractEquation) return VK_BLEND_OP_SUBTRACT;
+    if (value == ReverseSubtractEquation) return VK_BLEND_OP_REVERSE_SUBTRACT;
+    if (value == MinEquation) return VK_BLEND_OP_MIN;
+    if (value == MaxEquation) return VK_BLEND_OP_MAX;
+    throw std::invalid_argument("Unsupported node blend equation");
+}
+static VkPipelineColorBlendAttachmentState nodeAttachmentBlend(const JSValue& settings, double mode,
+        bool premultiplied, VkColorComponentFlags mask) {
+    VkPipelineColorBlendAttachmentState blend{};
+    blend.colorWriteMask = mask;
+    if (mode == NoBlending) return blend;
+    blend.blendEnable = VK_TRUE;
+    if (mode == CustomBlending) {
+        const auto option = [&](const char* name, double fallback) {
+            const auto value = settings.get(name);
+            return value.isNull() || value.isUndefined() ? fallback : value.toNumber();
+        };
+        const auto source = option("blendSrc", SrcAlphaFactor);
+        const auto destination = option("blendDst", OneMinusSrcAlphaFactor);
+        const auto equation = option("blendEquation", AddEquation);
+        blend.srcColorBlendFactor = nodeBlendFactor(source);
+        blend.dstColorBlendFactor = nodeBlendFactor(destination);
+        blend.colorBlendOp = nodeBlendEquation(equation);
+        blend.srcAlphaBlendFactor = nodeBlendFactor(option("blendSrcAlpha", source));
+        blend.dstAlphaBlendFactor = nodeBlendFactor(option("blendDstAlpha", destination));
+        blend.alphaBlendOp = nodeBlendEquation(option("blendEquationAlpha", equation));
+        const auto valid = [](VkBlendOp op, VkBlendFactor src, VkBlendFactor dst) {
+            return (op != VK_BLEND_OP_MIN && op != VK_BLEND_OP_MAX) ||
+                (src == VK_BLEND_FACTOR_ONE && dst == VK_BLEND_FACTOR_ONE);
+        };
+        if (!valid(blend.colorBlendOp, blend.srcColorBlendFactor, blend.dstColorBlendFactor) ||
+            !valid(blend.alphaBlendOp, blend.srcAlphaBlendFactor, blend.dstAlphaBlendFactor))
+            throw std::invalid_argument("Minimum and maximum node blend equations require OneFactor");
+    } else if (mode == NormalBlending || mode == AdditiveBlending) {
+        blend.srcColorBlendFactor = premultiplied ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_SRC_ALPHA;
+        blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        blend.dstColorBlendFactor = blend.dstAlphaBlendFactor =
+            mode == NormalBlending ? VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA : VK_BLEND_FACTOR_ONE;
+    } else if (mode == SubtractiveBlending || mode == MultiplyBlending) {
+        if (!premultiplied) {
+            ThreeUtils::error({"WebGPURenderer: Node subtractive and multiply blending require premultipliedAlpha = true."});
+            blend.blendEnable = VK_FALSE;
+            return blend;
+        }
+        blend.srcColorBlendFactor = mode == SubtractiveBlending ? VK_BLEND_FACTOR_ZERO : VK_BLEND_FACTOR_DST_COLOR;
+        blend.dstColorBlendFactor = mode == SubtractiveBlending ?
+            VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR : VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+        blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
+        blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    } else {
+        ThreeUtils::error({"WebGPURenderer: Invalid blending:", mode});
+        blend.blendEnable = VK_FALSE;
+    }
+    return blend;
+}
+void populateNodeBlendState(ManagedProgramDrawSnapshot& draw, const JSValue& material,
+                            std::span<const JSValue> attachmentModes) {
+    const auto attachmentCount = managedColorOutputCount();
+    if (!attachmentModes.empty() && attachmentModes.size() != attachmentCount)
+        throw std::invalid_argument("Node blend state count does not match the Vulkan color attachments");
+
+    const auto& state = draw.state;
+    const VkColorComponentFlags mask = state.colorWrite ? 15 : 0;
+    const auto mode = state.blending == NormalBlending && !state.transparent ? NoBlending : state.blending;
+    const auto materialBlend = nodeAttachmentBlend(material, mode, state.premultipliedAlpha, mask);
+    draw.nodeBlends.assign(attachmentCount, materialBlend);
+    if (state.blending == CustomBlending) {
+        const auto color = material.get("blendColor");
+        if (color.isObject()) {
+            draw.nodeBlendConstants[0] = float(color.get("r").toNumber());
+            draw.nodeBlendConstants[1] = float(color.get("g").toNumber());
+            draw.nodeBlendConstants[2] = float(color.get("b").toNumber());
+        }
+        const auto alpha = material.get("blendAlpha");
+        if (!alpha.isUndefined()) draw.nodeBlendConstants[3] = float(alpha.toNumber());
+    }
+    for (std::size_t i = 0; i < attachmentModes.size(); ++i) {
+        const auto& settings = attachmentModes[i];
+        if (settings.isUndefined()) continue;
+        const auto attachmentMode = settings.get("blending").toNumber();
+        if (attachmentMode != MaterialBlending)
+            draw.nodeBlends[i] = nodeAttachmentBlend(settings, attachmentMode,
+                settings.get("premultipliedAlpha").toBoolean(), mask);
+    }
+}
+static std::array<std::uint32_t, 8> managedBlendStateKey(const VkPipelineColorBlendAttachmentState& blend) {
+    return {blend.blendEnable, std::uint32_t(blend.srcColorBlendFactor), std::uint32_t(blend.dstColorBlendFactor),
+        std::uint32_t(blend.colorBlendOp), std::uint32_t(blend.srcAlphaBlendFactor),
+        std::uint32_t(blend.dstAlphaBlendFactor), std::uint32_t(blend.alphaBlendOp), blend.colorWriteMask};
+}
 static VkPrimitiveTopology managedTopology(std::uint32_t mode) {
     switch (mode) {
     case 0: return VK_PRIMITIVE_TOPOLOGY_POINT_LIST;
@@ -412,7 +524,7 @@ VkPipeline managedProgramPipeline(const ManagedProgramDrawSnapshot& draw, Manage
         blend.dstAlphaBlendFactor = managedBlendFactor(state.nativeDstAlpha);
         std::copy(state.nativeBlendColor.begin(), state.nativeBlendColor.end(), color.blendConstants);
     } else {
-        if (draw.side < 0 || draw.side > 2 || state.blending < 0 || state.blending > 4)
+        if (draw.side < 0 || draw.side > 2)
             throw std::invalid_argument("Unsupported managed material state");
         const bool backSide = draw.side == BackSide;
         raster.cullMode = draw.side == DoubleSide ? VK_CULL_MODE_NONE :
@@ -420,44 +532,31 @@ VkPipeline managedProgramPipeline(const ManagedProgramDrawSnapshot& draw, Manage
         const bool clockwise = draw.frontFaceCW != (backSide && draw.nodeCoordinates);
         raster.frontFace = clockwise ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
         depth.depthCompareOp = depthCompare(state.depthFunc, draw.reversed);
-        blend.colorWriteMask = state.colorWrite ? 15 : 0;
-        blend.blendEnable = state.blending != NoBlending && !(state.blending == NormalBlending && !state.transparent);
-        blend.colorBlendOp = blend.alphaBlendOp = VK_BLEND_OP_ADD;
-        blend.srcColorBlendFactor = state.premultipliedAlpha ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_SRC_ALPHA;
-        blend.dstColorBlendFactor = blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
-        blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-        if (state.blending == AdditiveBlending) blend.dstColorBlendFactor = blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-        if (state.blending == SubtractiveBlending) {
-            if (!state.premultipliedAlpha) throw std::invalid_argument("Subtractive blending requires premultiplied alpha");
-            blend.srcColorBlendFactor = blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
-            blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR; blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
-        }
-        if (state.blending == MultiplyBlending) {
-            if (!state.premultipliedAlpha) throw std::invalid_argument("Multiply blending requires premultiplied alpha");
-            blend.srcColorBlendFactor = VK_BLEND_FACTOR_DST_COLOR;
-            blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ZERO; blend.dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+        std::copy(draw.nodeBlendConstants.begin(), draw.nodeBlendConstants.end(), color.blendConstants);
+    }
+    auto blends = state.nativeGL ? std::vector(managedColorOutputCount(), blend) : draw.nodeBlends;
+    bool hasBlendedAttachment = false;
+    for (std::size_t location = 0; location < blends.size(); ++location) {
+        auto& attachment = blends[location];
+        if (!attachment.blendEnable || !attachment.colorWriteMask) continue;
+        const auto format = managedColorOutputFormat(location);
+        if (format == VK_FORMAT_UNDEFINED) continue;
+        if (state.nativeGL && managedColorType(format) != ManagedColorType::NonInteger) {
+            attachment.blendEnable = VK_FALSE;
+        } else {
+            requireColorFeatures(format, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT);
+            hasBlendedAttachment = true;
         }
     }
-    std::vector<VkPipelineColorBlendAttachmentState> blends(managedColorOutputCount(), blend);
-    bool hasBlendedAttachment = false, hasIntegerAttachment = false;
-    if (blend.blendEnable && blend.colorWriteMask) {
-        for (std::size_t location = 0; location < blends.size(); ++location) {
-            const auto format = managedColorOutputFormat(location);
-            if (format == VK_FORMAT_UNDEFINED) continue;
-            if (managedColorType(format) == ManagedColorType::NonInteger) {
-                requireColorFeatures(format, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT);
-                hasBlendedAttachment = true;
-            } else {
-                blends[location].blendEnable = VK_FALSE;
-                hasIntegerAttachment = true;
-            }
-        }
+    for (auto& attachment : blends) {
+        if (!hasBlendedAttachment || !attachment.colorWriteMask) attachment.blendEnable = VK_FALSE;
+        if (!attachment.blendEnable)
+            attachment = VkPipelineColorBlendAttachmentState{.colorWriteMask = attachment.colorWriteMask};
     }
-    if (!hasBlendedAttachment) {
-        for (auto& attachment : blends) attachment.blendEnable = VK_FALSE;
-    } else if (hasIntegerAttachment && !independentBlend) {
-        throw std::logic_error("Blending with mixed integer and non-integer draw buffers requires Vulkan independentBlend");
-    }
+    if (!independentBlend && blends.size() > 1 && std::ranges::any_of(blends, [&](const auto& attachment) {
+        return managedBlendStateKey(attachment) != managedBlendStateKey(blends.front());
+    }))
+        throw std::logic_error("Different blend states across color attachments require Vulkan independentBlend");
     color.attachmentCount = std::uint32_t(blends.size());
     color.pAttachments = blends.data();
     std::string key;
@@ -466,7 +565,7 @@ VkPipeline managedProgramPipeline(const ManagedProgramDrawSnapshot& draw, Manage
         raster.frontFace = raster.frontFace == VK_FRONT_FACE_CLOCKWISE ? VK_FRONT_FACE_COUNTER_CLOCKWISE : VK_FRONT_FACE_CLOCKWISE;
     add(mode); add(active->colorFormat); add(activeRenderPass()); add(raster.cullMode); add(raster.frontFace); add(raster.depthBiasEnable);
     add(raster.depthBiasConstantFactor); add(raster.depthBiasSlopeFactor); add(depth.depthTestEnable);
-    add(depth.depthWriteEnable); add(depth.depthCompareOp); add(blend.colorWriteMask); add(blend.blendEnable);
+    add(depth.depthWriteEnable); add(depth.depthCompareOp);
     add(depth.stencilTestEnable);
     if (depth.stencilTestEnable) {
         for (const auto& stencil : {depth.front, depth.back}) {
@@ -474,10 +573,9 @@ VkPipeline managedProgramPipeline(const ManagedProgramDrawSnapshot& draw, Manage
             add(stencil.compareMask); add(stencil.writeMask); add(stencil.reference);
         }
     }
-    add(blend.colorBlendOp); add(blend.alphaBlendOp); add(blend.srcColorBlendFactor); add(blend.dstColorBlendFactor);
-    add(blend.srcAlphaBlendFactor); add(blend.dstAlphaBlendFactor);
     add(color.attachmentCount);
-    for (const auto& attachment : blends) add(attachment.blendEnable);
+    for (const auto& attachment : blends)
+        for (const auto field : managedBlendStateKey(attachment)) add(field);
     for (const auto value : color.blendConstants) add(value);
     add(std::uint32_t(bindings.size())); add(std::uint32_t(attributes.size()));
     for (const auto& binding : bindings) { add(binding.binding); add(binding.stride); add(binding.inputRate); }

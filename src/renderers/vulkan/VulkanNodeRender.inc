@@ -75,6 +75,7 @@ ManagedProgramDrawSnapshot nodeGraphicsState(const VulkanNodeRender::Draw& comma
     snapshot.frontFaceCW = command.frontFaceCW;
     snapshot.reversed = reversedDepth;
     snapshot.nodeCoordinates = true;
+    populateNodeBlendState(snapshot, material, command.attachmentBlendModes);
     return snapshot;
 }
 

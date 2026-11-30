@@ -2,10 +2,12 @@
 #include "nodes/core/ContextNode.h"
 #include "nodes/core/MRTNode.h"
 #include "nodes/tsl/TSLCore.h"
+#include "renderers/common/BlendMode.h"
 #include "renderers/webgpu/nodes/WGSLNodeBuilder.h"
 #include "textures/Texture.h"
 
 #include <iostream>
+#include <string_view>
 
 namespace {
 using Args = std::vector<JSValue>;
@@ -18,6 +20,48 @@ JSValue attachment(const char* name) {
     auto texture = nativeTextureConstructor().construct();
     texture.set("name", name);
     return texture;
+}
+
+JSValue describeBlendMode() {
+    const auto constructor = nativeBlendModeConstructor();
+    const auto defaults = constructor.construct();
+    auto custom = constructor.construct({CustomBlending});
+    custom.set("blendSrc", OneFactor);
+    custom.set("blendDst", ZeroFactor);
+    custom.set("blendEquation", ReverseSubtractEquation);
+    custom.set("blendSrcAlpha", SrcAlphaFactor);
+    custom.set("blendDstAlpha", DstAlphaFactor);
+    custom.set("blendEquationAlpha", MaxEquation);
+    custom.set("premultiplyAlpha", true);
+    const auto copyTarget = constructor.construct();
+    const auto copied = call(copyTarget, "copy", {custom});
+    const auto cloned = call(custom, "clone");
+    custom.set("blendDst", OneFactor);
+
+    const auto factory = nativeMRTNodeBinding("mrt");
+    const auto left = factory.call({}, {JSValue::object()});
+    const auto right = factory.call({}, {JSValue::object()});
+    const auto output = call(left, "getBlendMode", {"output"});
+    const auto fallback = call(left, "getBlendMode", {"normal"});
+    call(left, "setBlendMode", {"normal", copied});
+    call(right, "setBlendMode", {"normal", custom});
+    const auto merged = call(left, "merge", {right});
+
+    auto result = JSValue::object();
+    const auto prototype = constructor.get("prototype");
+    result.set("defaults", defaults);
+    result.set("copied", copied);
+    result.set("cloned", cloned);
+    result.set("copyReturnsReceiver", copied.strictEquals(copyTarget));
+    result.set("cloneIsIndependent", !cloned.strictEquals(custom) && cloned.getPrototype().strictEquals(prototype));
+    result.set("output", output);
+    result.set("fallback", fallback);
+    result.set("sharedDefaults", output.strictEquals(call(right, "getBlendMode", {"output"})) &&
+        fallback.strictEquals(call(right, "getBlendMode", {"unused"})));
+    result.set("defaultsAreBlendModes", output.getPrototype().strictEquals(prototype) &&
+        fallback.getPrototype().strictEquals(prototype));
+    result.set("mergedUsesRight", call(merged, "getBlendMode", {"normal"}).strictEquals(custom));
+    return result;
 }
 
 std::string buildFragment() {
@@ -67,9 +111,12 @@ std::string buildFragment() {
 }
 }
 
-int main() {
+int main(int argc, char** argv) {
     try {
-        std::cout << buildFragment();
+        if (argc == 2 && std::string_view(argv[1]) == "--blend-mode")
+            std::cout << describeBlendMode().toJSON()->dump();
+        else
+            std::cout << buildFragment();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

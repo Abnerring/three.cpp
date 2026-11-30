@@ -349,6 +349,7 @@ target_sources(threecpp PRIVATE
     src/nodes/accessors/Batch.cpp
     src/nodes/accessors/Instance.cpp
     src/renderers/common/StorageBufferAttribute.cpp
+    src/renderers/common/BlendMode.cpp
     src/renderers/common/StorageTexture.cpp
     src/renderers/common/Storage3DTexture.cpp
     src/renderers/common/StorageArrayTexture.cpp

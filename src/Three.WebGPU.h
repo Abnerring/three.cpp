@@ -2,6 +2,7 @@
 
 #include "Three.Core.h"
 #include "materials/nodes/NodeMaterials.h"
+#include "renderers/common/BlendMode.h"
 #include "renderers/common/ReadbackBuffer.h"
 #include "renderers/common/Storage3DTexture.h"
 #include "renderers/common/StorageArrayTexture.h"

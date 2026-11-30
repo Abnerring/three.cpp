@@ -9,7 +9,8 @@ const lock = (await import('../../../../upstream.json', {with: {type: 'json'}}))
 assert.equal(execFileSync('git', ['-C', upstream, 'rev-parse', 'HEAD'], {encoding: 'utf8'}).trim(), lock.commit);
 const load = file => import(pathToFileURL(path.join(upstream, 'src', file)));
 const {default: WGSLNodeBuilder} = await load('renderers/webgpu/nodes/WGSLNodeBuilder.js');
-const {Texture, WebGPUCoordinateSystem} = await load('Three.WebGPU.js');
+const {BlendMode, CustomBlending, DstAlphaFactor, MaxEquation, OneFactor, ReverseSubtractEquation,
+    SrcAlphaFactor, Texture, WebGPUCoordinateSystem, ZeroFactor} = await load('Three.WebGPU.js');
 const {mrt, vec4} = await load('Three.TSL.js');
 
 const target = {textures: ['output', 'normal'].map(name => Object.assign(new Texture(), {name}))};
@@ -52,4 +53,36 @@ assert.deepEqual(expected, {
     result: 'output'
 });
 assert.deepEqual(describeShader(execFileSync(binary, {encoding: 'utf8'})), expected);
-console.log('MRTNode parity passed for location order and merged output values');
+
+const defaults = new BlendMode();
+const custom = Object.assign(new BlendMode(CustomBlending), {
+    blendSrc: OneFactor,
+    blendDst: ZeroFactor,
+    blendEquation: ReverseSubtractEquation,
+    blendSrcAlpha: SrcAlphaFactor,
+    blendDstAlpha: DstAlphaFactor,
+    blendEquationAlpha: MaxEquation,
+    premultiplyAlpha: true
+});
+const copyTarget = new BlendMode();
+const copied = copyTarget.copy(custom);
+const cloned = custom.clone();
+custom.blendDst = OneFactor;
+const left = mrt({});
+const right = mrt({});
+const output = left.getBlendMode('output');
+const fallback = left.getBlendMode('normal');
+left.setBlendMode('normal', copied);
+right.setBlendMode('normal', custom);
+const modes = {
+    defaults, copied, cloned,
+    copyReturnsReceiver: copied === copyTarget,
+    cloneIsIndependent: cloned !== custom && cloned instanceof BlendMode,
+    output, fallback,
+    sharedDefaults: output === right.getBlendMode('output') && fallback === right.getBlendMode('unused'),
+    defaultsAreBlendModes: output instanceof BlendMode && fallback instanceof BlendMode,
+    mergedUsesRight: left.merge(right).getBlendMode('normal') === custom
+};
+assert.deepEqual(JSON.parse(execFileSync(binary, ['--blend-mode'], {encoding: 'utf8'})),
+    JSON.parse(JSON.stringify(modes)));
+console.log('MRTNode parity passed for location order, merged outputs, and blend modes');

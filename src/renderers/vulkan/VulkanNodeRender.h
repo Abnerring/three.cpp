@@ -32,6 +32,9 @@ struct VulkanNodeRender {
         // Primitive topology values follow the existing renderer draw modes.
         std::uint32_t mode = 4;
         bool frontFaceCW = false;
+        // Entries follow render target order. Undefined entries inherit material blending.
+        // An empty span applies material blending to every attachment.
+        std::span<const JSValue> attachmentBlendModes;
     };
 
     static void setRenderTarget(VulkanRenderer& renderer, const JSValue& target,

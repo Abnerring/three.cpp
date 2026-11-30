@@ -17,6 +17,7 @@
 #include "nodes/display/ScreenNode.h"
 #include "nodes/tsl/TSLBase.h"
 #include "objects/Mesh.h"
+#include "renderers/common/BlendMode.h"
 #include "renderers/common/Storage3DTexture.h"
 #include "renderers/common/StorageArrayTexture.h"
 #include "renderers/common/StorageBufferAttribute.h"
@@ -866,6 +867,45 @@ void runMultipleRenderTargets(WebGPURenderer& renderer, const JSValue& camera) {
     }
 }
 
+void runMultipleRenderTargetBlending(WebGPURenderer& renderer, const JSValue& camera) {
+    auto options = JSValue::object();
+    options.set("count", 2);
+    const auto target = nativeRenderTargetConstructor().construct({size, size, options});
+    const auto attachments = target.get("textures");
+    attachments.get("0").set("name", "output");
+    attachments.get("1").set("name", "auxColor");
+
+    const auto tsl = nativeTSLBase();
+    auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+    material.set("colorNode", tsl.get("vec3").call({}, {1, 0, 0}));
+    material.set("transparent", true);
+    material.set("opacity", .5);
+    const auto scene = textureScene(material);
+    auto outputs = JSValue::object();
+    outputs.set("output", nativePropertyNodeBinding("output"));
+    outputs.set("auxColor", tsl.get("vec4").call({}, {0, 1, 0, .5}));
+    const auto mrt = nativeMRTNodeBinding("mrt").call({}, {outputs});
+    renderer.setMRT(mrt).setRenderTarget(target);
+
+    const auto expectAttachment = [&](std::uint32_t index, RGB expected, const char* message) {
+        const auto bytes = await(renderer.readRenderTargetPixelsAsync(target, size / 2, size / 2, 1, 1, index));
+        require(bytes.get("length").strictEquals(4), "Unexpected MRT blend readback length");
+        for (std::size_t channel = 0; channel < expected.size(); ++channel) {
+            require(std::abs(bytes.get(JSValue(channel)).toNumber() - expected[channel]) <= 1, message);
+        }
+    };
+
+    renderer.render(scene, camera);
+    expectAttachment(0, {128, 0, 0}, "MRT output did not inherit the transparent material's blending");
+    expectAttachment(1, green, "MRT auxiliary output did not overwrite its destination");
+
+    call(mrt, "setBlendMode", {"auxColor", nativeBlendModeConstructor().construct({NormalBlending})});
+    renderer.render(scene, camera);
+    expectAttachment(0, {128, 0, 0}, "Changing auxiliary blending changed the primary output");
+    expectAttachment(1, {0, 128, 0}, "MRT auxiliary output did not use the new BlendMode");
+    renderer.setMRT(nullptr).setRenderTarget(nullptr);
+}
+
 void runSrgbTextureNode(WebGPURenderer& renderer, const JSValue& camera) {
     const auto bytes = nativeGlobalBinding("Uint8Array").construct({4});
     setTexel(bytes, 0, {128, 64, 192});
@@ -923,6 +963,7 @@ void run(bool validation) {
     runIntegerStorageTextureFormats(renderer);
     runLayeredStorageTextures(renderer, camera);
     runMultipleRenderTargets(renderer, camera);
+    runMultipleRenderTargetBlending(renderer, camera);
     runSrgbTextureNode(renderer, camera);
     runGraphicsStorageTextures(renderer, camera);
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);

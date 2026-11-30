@@ -17,6 +17,7 @@
 #include "renderers/vulkan/VulkanNodeRender.h"
 #include "renderers/webgpu/nodes/WGSLNodeBuilder.h"
 #include "scenes/Scene.h"
+#include "constants.h"
 #include "utils.h"
 #ifdef THREECPP_HAS_NATIVE_TINT
 #include "renderers/vulkan/VulkanWgslCompiler.h"
@@ -175,7 +176,7 @@ struct Renderer::State {
     JSValue fallbackScene;
 
     struct RenderTargetSelection {
-        JSValue target;
+        JSValue target, mrt;
         std::uint32_t face, mip;
 
         void bind(VulkanRenderer& backend) const { VulkanNodeRender::setRenderTarget(backend, target, face, mip); }
@@ -315,6 +316,17 @@ struct Renderer::State {
                     textures.push_back({binding.group, *binding.samplerBinding, texture});
             }
 
+            std::vector<JSValue> attachmentBlendModes;
+            if (target.target.isObject() && target.mrt.isObject()) {
+                forEach(target.target.get("textures"), [&](const JSValue& texture) {
+                    const auto blendMode = call(target.mrt, "getBlendMode", {texture.get("name")});
+                    if (blendMode.get("blending").strictEquals(MaterialBlending))
+                        attachmentBlendModes.emplace_back();
+                    else
+                        attachmentBlendModes.push_back(blendMode);
+                });
+            }
+
             VulkanNodeRender::Draw command;
             command.vertex = vertex.spirv;
             command.fragment = fragment.spirv;
@@ -323,6 +335,7 @@ struct Renderer::State {
             command.attributes = attributes;
             command.uniforms = uniforms;
             command.textures = textures;
+            command.attachmentBlendModes = attachmentBlendModes;
             command.start = static_cast<std::uint32_t>(byteIndex(start));
             command.count = static_cast<std::uint32_t>(byteIndex(end - start));
             command.frontFaceCW = call(object.get("matrixWorld"), "determinant").toNumber() < 0;
@@ -380,7 +393,7 @@ struct Renderer::State {
 
         const auto timestamp = "r:" + stats.get("frameCalls").toString() + ":f" + info.get("frame").toString();
         const auto inspector = renderer.get("inspector");
-        const RenderTargetSelection target{call(renderer, "getRenderTarget"),
+        const RenderTargetSelection target{call(renderer, "getRenderTarget"), call(renderer, "getMRT"),
             framebufferIndex(renderer.get("_activeCubeFace")), framebufferIndex(renderer.get("_activeMipmapLevel"))};
         call(inspector, "beginRender", {timestamp, scene, camera, target.target});
         if (scene.get("matrixWorldAutoUpdate").strictEquals(true)) call(scene, "updateMatrixWorld");
@@ -418,7 +431,7 @@ struct Renderer::State {
             try {
                 VulkanNodeRender::clear(*backend, renderer.get("autoClearColor").toBoolean(),
                     renderer.get("autoClearDepth").toBoolean(), renderer.get("autoClearStencil").toBoolean(),
-                    call(renderer, "getMRT"));
+                    target.mrt);
             } catch (...) {
                 if (backgroundColor) backend->setClearColor(previous, previousAlpha);
                 throw;

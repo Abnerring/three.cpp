@@ -1,3 +1,8 @@
+# 2026-12-01 现代 Vulkan MRT 逐附件混合
+
+- 原生 BlendMode 接入两个 WebGPU 入口。Vulkan 按附件名称选择混合状态，并按状态复用或新建管线。不同附件状态要求设备支持 independentBlend。
+- Windows GPU 像素、固定版差分、5 项定向 CTest、Khronos Vulkan 同步验证和审计通过。跨绘制保留混合常量待完成。下一步继续完善现代渲染目标或光照。
+
 # 2026-12-01 现代 Vulkan 多渲染目标
 
 原生 MRTNode 与 OutputStructNode 按固定版源码生成带位置的 WGSL 输出。WebGPURenderer 接入 setRenderTarget、setMRT 和按附件索引的 fence 异步读回。Vulkan 复用帧缓冲设施，支持二维基础 mip、逐附件颜色清除和逐附件 MSAA 颜色解析。

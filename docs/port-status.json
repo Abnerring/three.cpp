@@ -971,7 +971,7 @@
       "path": "src/renderers/common",
       "upstreamFiles": 58,
       "moduleCount": 58,
-      "modulesWithCppFiles": 26,
+      "modulesWithCppFiles": 27,
       "verifiedComplete": 0
     },
     {
@@ -14283,8 +14283,8 @@
       "scope": "src",
       "kind": "core",
       "upstreamSha256": "5afda14cc86a3f7c598f6329d6002180309299145bdd454cf6b090d06f6ff817",
-      "header": null,
-      "implementation": null,
+      "header": "src/renderers/common/BlendMode.h",
+      "implementation": "src/renderers/common/BlendMode.cpp",
       "expectedHeader": "src/renderers/common/BlendMode.h",
       "expectedImplementation": "src/renderers/common/BlendMode.cpp",
       "status": "vulkan-port-pending",

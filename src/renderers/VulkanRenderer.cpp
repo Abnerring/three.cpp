@@ -45,6 +45,7 @@
 #include "math/JSNumberMath.h"
 #include "math/MathUtils.h"
 #include "extras/DataUtils.h"
+#include "utils.h"
 #include "cameras/Camera.h"
 #include "core/BufferGeometry.h"
 #include "core/InstancedBufferGeometry.h"
