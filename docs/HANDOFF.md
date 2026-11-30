@@ -1,3 +1,9 @@
+# 2026-12-01 传统 Vulkan 后处理补齐至 30 个模块
+
+移植 GTAOPass、OutlinePass、SAOPass、SSAOPass 和 SSRPass。GTAO 魔方噪声使用可上传和释放的原生 DataTexture。渲染顺序、资源所有权和着色器沿用固定版，上游差分与 Windows Vulkan 像素验证记录见 VALIDATION.md。
+
+固定版还缺 292 个扩展。下一阶段接通原生窗口 Surface 和 Swapchain，继续现代 Renderer、TSL 的 Vulkan 绘制和计算。
+
 # 2026-12-01 传统 Vulkan 后处理的采样与多级高光
 
 移植 SMAAPass、SSAARenderPass、TAARenderPass 和 UnrealBloomPass。SMAA 保留普通 Texture。原生宿主在事件任务中解码固定版的两张内嵌 PNG，并通知纹理更新。应用可用 drainHostTasks 推进加载。如果注入了 Image 构造器，则由它处理加载。

@@ -18,14 +18,19 @@
 #include "postprocessing/FXAAPass.h"
 #include "postprocessing/FilmPass.h"
 #include "postprocessing/GlitchPass.h"
+#include "postprocessing/GTAOPass.h"
 #include "postprocessing/LUTPass.h"
 #include "postprocessing/MaskPass.h"
+#include "postprocessing/OutlinePass.h"
 #include "postprocessing/OutputPass.h"
 #include "postprocessing/RenderPass.h"
 #include "postprocessing/RenderPixelatedPass.h"
+#include "postprocessing/SAOPass.h"
 #include "postprocessing/SavePass.h"
 #include "postprocessing/SMAAPass.h"
 #include "postprocessing/SSAARenderPass.h"
+#include "postprocessing/SSAOPass.h"
+#include "postprocessing/SSRPass.h"
 #include "postprocessing/TAARenderPass.h"
 #include "postprocessing/ShaderPass.h"
 #include "postprocessing/TexturePass.h"
@@ -666,6 +671,198 @@ void renderUnrealBloom(bool validation) {
     for (const auto& message : gpu.getValidationMessages()) throw std::runtime_error(message);
 }
 
+void renderAmbientOcclusion(bool validation) {
+    VulkanRenderer gpu({size, size, validation});
+    auto renderer = gpu.object();
+    renderer.set("outputColorSpace", LinearSRGBColorSpace);
+    const auto scene = makePlane(0x0000ff, true);
+    auto meshMaterial = scene.get("children").get(JSValue(0)).get("material");
+    meshMaterial.set("depthTest", true);
+    meshMaterial.set("depthWrite", true);
+    const auto camera = nativePerspectiveCameraConstructor().construct({36, 1, .5, 10});
+    camera.get("position").set("z", 3);
+    const auto composer = nativeEffectComposerConstructor().construct({renderer});
+    call(composer, "addPass", {nativeRenderPassConstructor().construct({scene, camera})});
+
+    const auto gtaoConstructor = nativeGTAOPassConstructor();
+    const auto saoConstructor = nativeSAOPassConstructor();
+    const auto ssaoConstructor = nativeSSAOPassConstructor();
+    auto gtao = gtaoConstructor.construct({scene, camera, size, size});
+    auto sao = saoConstructor.construct({scene, camera});
+    auto ssao = ssaoConstructor.construct({scene, camera, size, size});
+    const auto setOutput = [](JSValue pass, const JSValue& constructor, const char* output) {
+        if (constructor.strictEquals(nativeSAOPassConstructor())) pass = pass.get("params");
+        pass.set("output", constructor.get("OUTPUT").get(output));
+    };
+    auto gl = call(renderer, "getContext");
+    for (const auto& [pass, constructor] : {std::pair{gtao, gtaoConstructor},
+                                           std::pair{sao, saoConstructor},
+                                           std::pair{ssao, ssaoConstructor}}) {
+        const auto name = constructor.get("name").string();
+        const char* stage = "set output";
+        try {
+            setOutput(pass, constructor, "Normal");
+            stage = "add";
+            call(composer, "addPass", {pass});
+            stage = "render";
+            call(composer, "render", {0.25});
+            stage = "read";
+            const auto pixels = gpu.readPixels();
+            expectPixel(pixels, size / 4, {128, 128, 255, 255});
+            expectPixel(pixels, size * 3 / 4, {47, 47, 255, 255});
+            require(scene.get("overrideMaterial").isNull(), "Ambient occlusion restores the scene material");
+            require(call(gl, "getError").strictEquals(0), "Ambient occlusion reported a GL error");
+            call(composer, "removePass", {pass});
+        } catch (const std::exception& error) {
+            throw std::runtime_error(name + " Normal/" + stage + ": " + error.what());
+        }
+    }
+
+    const auto depth = gtao.get("depthTexture");
+    call(gtao, "setGBuffer", {depth});
+    call(composer, "addPass", {gtao});
+    call(composer, "render", {0.25});
+    expectPixel(gpu.readPixels(), size / 4, {0, 0, 0, 0});
+    setOutput(gtao, gtaoConstructor, "Depth");
+    call(composer, "render", {0.25});
+    const auto depthPixels = gpu.readPixels();
+    const auto nearPixel = (size / 2 * size + size / 4) * 4;
+    const auto farPixel = (size / 2 * size + size * 3 / 4) * 4;
+    require(depthPixels.at(nearPixel) > depthPixels.at(farPixel), "GTAO displays external depth");
+    require(call(gl, "getError").strictEquals(0), "GTAO external depth reported a GL error");
+    for (const auto& resource : {gtao, sao, ssao, composer}) call(resource, "dispose");
+    for (const auto& message : gpu.getValidationMessages()) throw std::runtime_error(message);
+}
+
+void renderOutline(bool validation) {
+    VulkanRenderer gpu({size, size, validation});
+    auto renderer = gpu.object();
+    renderer.set("outputColorSpace", LinearSRGBColorSpace);
+    call(renderer, "setClearColor", {0, 1});
+    const auto scene = nativeSceneConstructor().construct();
+    const auto makeMesh = [](double width, double height, double x, double z) {
+        const auto mesh = nativeMeshConstructor().construct({
+            nativePlaneGeometryConstructor().construct({width, height}),
+            nativeMeshBasicMaterialConstructor().construct({fields({{"color", 0x0000ff}})})
+        });
+        call(mesh.get("position"), "set", {x, 0, z});
+        return mesh;
+    };
+    const auto selected = makeMesh(1, 1, 0, 0);
+    auto selection = JSValue::array();
+    selection.set(JSValue(0), selected);
+    for (const bool perspective : {false, true}) {
+        // The nearer blue plane covers just the left half of the selected square.
+        const auto occluder = perspective ? makeMesh(0.5, 1, -0.25, 0.5) : makeMesh(1, 2, -0.5, 0.5);
+        call(scene, "add", {selected, occluder});
+        const auto camera = perspective ? nativePerspectiveCameraConstructor().construct({90, 1, 0.1, 10})
+            : nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 0.1, 10});
+        camera.get("position").set("z", 1);
+        const auto composer = nativeEffectComposerConstructor().construct({renderer});
+        const auto beauty = nativeRenderPassConstructor().construct({scene, camera});
+        auto outline = nativeOutlinePassConstructor().construct({JSValue{}, scene, camera, selection});
+        outline.set("downSampleRatio", 1);
+        call(outline.get("visibleEdgeColor"), "setRGB", {0, 1, 0});
+        call(outline.get("hiddenEdgeColor"), "setRGB", {1, 0, 0});
+        call(composer, "addPass", {beauty});
+        call(composer, "addPass", {outline});
+        call(composer, "render", {0.25});
+
+        const auto pixels = gpu.readPixels();
+        expectPixel(pixels, size / 2, blue);
+        expectPixel(pixels, 1, blue);
+        expectPixel(pixels, size - 2, {0, 0, 0, 255});
+        const auto leftEdge = (size / 2 * size + size / 4 - 1) * 4;
+        const auto rightEdge = (size / 2 * size + size * 3 / 4) * 4;
+        require(pixels.at(leftEdge) > 16 && pixels.at(leftEdge + 1) <= 1 && pixels.at(leftEdge + 2) == 255,
+                "OutlinePass adds a red hidden edge over the blue occluder");
+        require(pixels.at(rightEdge) <= 1 && pixels.at(rightEdge + 1) > 16 && pixels.at(rightEdge + 2) <= 1,
+                "OutlinePass adds a green visible edge past the blue silhouette");
+        require(selected.get("visible").strictEquals(true) && occluder.get("visible").strictEquals(true) &&
+                scene.get("overrideMaterial").isNull(), "OutlinePass restores scene visibility and material");
+        const auto error = call(call(renderer, "getContext"), "getError");
+        require(error.strictEquals(0), "OutlinePass reported GL error " + error.toString());
+        for (const auto& resource : {outline, beauty, composer}) call(resource, "dispose");
+        call(scene, "remove", {selected, occluder});
+    }
+    for (const auto& message : gpu.getValidationMessages()) throw std::runtime_error(message);
+}
+
+void renderSsr(bool validation) {
+    VulkanRenderer gpu({size, size, validation});
+    auto renderer = gpu.object();
+    renderer.set("outputColorSpace", LinearSRGBColorSpace);
+    const auto scene = nativeSceneConstructor().construct();
+    const auto camera = nativePerspectiveCameraConstructor().construct({60, 1, 1, 20});
+    const auto geometry = nativePlaneGeometryConstructor().construct({3, 4});
+    auto left = nativeMeshConstructor().construct({
+        geometry, nativeMeshBasicMaterialConstructor().construct({fields({{"color", 0xff0000}})})
+    });
+    auto right = nativeMeshConstructor().construct({
+        geometry, nativeMeshBasicMaterialConstructor().construct({fields({{"color", 0x00ff00}})})
+    });
+    call(left.get("position"), "set", {-1.5, 0, -3});
+    call(right.get("position"), "set", {1.5, 0, -3});
+    call(scene, "add", {left, right});
+    auto selection = JSValue::array();
+    selection.set(JSValue(0), left);
+    const auto constructor = nativeSSRPassConstructor();
+    const auto outputs = constructor.get("OUTPUT");
+    auto pass = constructor.construct({fields({
+        {"renderer", renderer}, {"scene", scene}, {"camera", camera},
+        {"width", size}, {"height", size}, {"selects", selection}
+    })});
+    pass.set("renderToScreen", true);
+    pass.set("resolutionScale", 0.5);
+    auto render = [&](const char* output) {
+        pass.set("output", outputs.get(output));
+        call(pass, "render", {renderer, nullptr});
+        for (const auto& msg : gpu.getValidationMessages()) throw std::runtime_error(msg);
+        const auto error = call(call(renderer, "getContext"), "getError");
+        if (error.toNumber() != 0) throw std::runtime_error("GL error " + error.toString());
+        const auto pixels = gpu.readPixels();
+        const auto pixelAt = [&](int x) {
+            const auto off = (size / 2 * size + x) * 4;
+            return std::array{int(pixels.at(off)), int(pixels.at(off + 1)), int(pixels.at(off + 2)), int(pixels.at(off + 3))};
+        };
+        return std::pair{pixelAt(size / 4), pixelAt(3 * size / 4)};
+    };
+    const auto metal = render("Metalness");
+    require(metal.first[0] == 255 && metal.second[0] == 0, "selected and unselected masking");
+    const auto beauty = render("Beauty");
+    require(beauty.first[0] == 255 && beauty.second[1] == 255, "beauty colors");
+    const auto normals = render("Normal");
+    require(std::abs(normals.first[0] - 128) <= 1 && normals.first[2] == 255, "normal points up");
+    const auto depth = render("Depth");
+    require(depth.first[0] > 0 && depth.first[0] < 255, "non-background depth");
+    render("Default");
+    pass.set("bouncing", true);
+    render("Default");
+    call(left.get("position"), "set", {-0.75, 0, -4});
+    call(left.get("rotation"), "set", {0, 0.7, 0});
+    call(right.get("position"), "set", {1.15, 0, -3});
+    call(right.get("rotation"), "set", {0, -0.75, 0});
+    pass.set("bouncing", false);
+    pass.set("blur", false);
+    pass.set("resolutionScale", 1);
+    pass.set("output", outputs.get("SSR"));
+    pass.set("infiniteThick", true);
+    pass.set("distanceAttenuation", false);
+    pass.set("fresnel", false);
+    call(pass, "render", {renderer, nullptr});
+    std::size_t hits = 0;
+    const auto reflected = gpu.readPixels();
+    for (std::size_t off = 0; off < reflected.size(); off += 4) {
+        if (reflected[off] < 8 && reflected[off + 1] > 240 && reflected[off + 2] < 8 &&
+            reflected[off + 3] > 110 && reflected[off + 3] < 145) {
+            ++hits;
+        }
+    }
+    require(hits > 0, "SSR must find opaque green surface");
+    call(pass, "dispose");
+    for (const auto& msg : gpu.getValidationMessages()) throw std::runtime_error(msg);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -689,6 +886,13 @@ int main(int argc, char** argv) {
         renderSupersampling(validation);
         renderTemporalSampling(validation);
         renderUnrealBloom(validation);
+        renderOutline(validation);
+        renderSsr(validation);
+        try {
+            renderAmbientOcclusion(validation);
+        } catch (const std::exception& error) {
+            throw std::runtime_error(std::string("Ambient occlusion: ") + error.what());
+        }
         std::cout << "Vulkan EffectComposer scenarios passed\n";
     } catch (const std::exception& error) {
         std::cerr << "Vulkan EffectComposer failed: " << error.what() << '\n';

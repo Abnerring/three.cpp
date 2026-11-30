@@ -3,6 +3,7 @@
 // revision; the exported objects keep the upstream field order.
 #include "shaders/GTAOShader.h"
 #include "constants.h"
+#include "core/NativeArray.h"
 #include "core/NativeObject.h"
 #include "core/TypedArray.h"
 #include "math/JSNumberMath.h"
@@ -81,11 +82,13 @@ JSValue generateMagicSquareNoise(const JSValue&, const std::vector<JSValue>& arg
         data[inx * 4 + 2] = 127;
         data[inx * 4 + 3] = 255;
     }
-    auto noiseTexture = std::make_shared<DataTexture>(TextureImage::Data(data), noiseSize, noiseSize);
-    noiseTexture->wrapS = RepeatWrapping;
-    noiseTexture->wrapT = RepeatWrapping;
-    noiseTexture->needsUpdate = true;
-    return nativeTexture(noiseTexture);
+    auto noiseTexture = nativeDataTextureConstructor().construct({
+        NativeArray_detail::wrap(InterpolantArray(data)), noiseSize, noiseSize, RGBAFormat, UnsignedByteType
+    });
+    noiseTexture.set("wrapS", RepeatWrapping);
+    noiseTexture.set("wrapT", RepeatWrapping);
+    noiseTexture.set("needsUpdate", true);
+    return noiseTexture;
 }
 
 // Byte-exact upstream strings.

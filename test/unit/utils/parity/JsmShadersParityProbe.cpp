@@ -116,23 +116,20 @@ JsonValue elementsNode(const JSValue& object, const char* type, const char* key)
     return JsonValue::Object{{"t", type}, {"values", std::move(values)}};
 }
 
-// The DataTexture of GTAOShader.generateMagicSquareNoise, read through the native side of
-// the wrapper so the pixel bytes are compared, not only the wrapper shape.
+// Compare the image bytes and observable texture properties.
 JsonValue textureNode(const JSValue& value) {
-    const auto texture = std::static_pointer_cast<Texture>(value.hostPayload("three.Texture"));
-    const TextureImage::Ptr image = texture ? texture->image.get() : nullptr;
+    const auto image = value.get("image");
+    const auto bytes = image.get("data");
     JsonValue::Array data;
-    if (image) {
-        if (const auto* bytes = std::get_if<Uint8Array>(&image->data))
-            for (std::size_t index = 0; index < bytes->size(); ++index) data.push_back(numberNode(double((*bytes)[index])));
-    }
+    for (std::size_t index = 0; index < bytes.get("length").toNumber(); ++index)
+        data.push_back(numberNode(bytes.get(JSValue(index)).toNumber()));
     JsonValue::Object node;
     node["t"] = "DataTexture";
-    node["width"] = numberNode(image ? image->width : 0);
-    node["height"] = numberNode(image ? image->height : 0);
-    node["wrapS"] = numberNode(texture ? texture->wrapS : 0);
-    node["wrapT"] = numberNode(texture ? texture->wrapT : 0);
-    node["version"] = numberNode(texture ? texture->version : 0);
+    node["width"] = numberNode(image.get("width").toNumber());
+    node["height"] = numberNode(image.get("height").toNumber());
+    node["wrapS"] = numberNode(value.get("wrapS").toNumber());
+    node["wrapT"] = numberNode(value.get("wrapT").toNumber());
+    node["version"] = numberNode(value.get("version").toNumber());
     node["data"] = std::move(data);
     return node;
 }

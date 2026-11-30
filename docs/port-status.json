@@ -201,9 +201,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 644,
+    "partial-unverified": 649,
     "vulkan-port-pending": 290,
-    "missing": 297,
+    "missing": 292,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -217,8 +217,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 297,
-        "partial-unverified": 179,
+        "missing": 292,
+        "partial-unverified": 184,
         "dependency-unverified": 20
       }
     }
@@ -543,7 +543,7 @@
       "path": "examples/jsm/postprocessing",
       "upstreamFiles": 30,
       "moduleCount": 30,
-      "modulesWithCppFiles": 25,
+      "modulesWithCppFiles": 30,
       "verifiedComplete": 0
     },
     {
@@ -31008,11 +31008,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "19d4a7a4d9d6415c1c348af064d0df8ca939c36d929e7c009ae2c407284ddbb3",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/GTAOPass.h",
+      "implementation": "examples/jsm/postprocessing/GTAOPass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/GTAOPass.h",
       "expectedImplementation": "examples/jsm/postprocessing/GTAOPass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "partial-static",
       "verification": {
@@ -31145,11 +31145,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "28862474eb09b26fb877b1b5132662a0e60b77cdc7988da1c10be46509d1ef69",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/OutlinePass.h",
+      "implementation": "examples/jsm/postprocessing/OutlinePass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/OutlinePass.h",
       "expectedImplementation": "examples/jsm/postprocessing/OutlinePass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -31307,11 +31307,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "26ca7391eac0d34dc4ef8cea10d6f88f83cc8c0dc62f7beaf91d3be08ccc73bc",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/SAOPass.h",
+      "implementation": "examples/jsm/postprocessing/SAOPass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/SAOPass.h",
       "expectedImplementation": "examples/jsm/postprocessing/SAOPass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "partial-static",
       "verification": {
@@ -31388,11 +31388,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "eefd809b47ee53ad33464584664b6b8926b7c8fd3597b09b78fc8f6af4db7f41",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/SSAOPass.h",
+      "implementation": "examples/jsm/postprocessing/SSAOPass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/SSAOPass.h",
       "expectedImplementation": "examples/jsm/postprocessing/SSAOPass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "partial-static",
       "verification": {
@@ -31415,11 +31415,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "bc98e5913a1eb6dac17a6d2423843d3a1820e7fad337067e2bdefde690a7bdcd",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/SSRPass.h",
+      "implementation": "examples/jsm/postprocessing/SSRPass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/SSRPass.h",
       "expectedImplementation": "examples/jsm/postprocessing/SSRPass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "partial-static",
       "verification": {

@@ -273,17 +273,16 @@ TEST_CASE("pinned JSM shader helper functions reproduce the upstream results", "
     REQUIRE(offsets.get("2").get("y").toNumber() == -1);
 
     const auto noise = call(GTAOShader::nativeGTAOShader(), "generateMagicSquareNoise", {});
-    const auto texture = std::static_pointer_cast<Texture>(noise.hostPayload("three.Texture"));
-    REQUIRE(texture != nullptr);
-    REQUIRE(texture->image->width == 5);
-    REQUIRE(texture->image->height == 5);
-    REQUIRE(texture->wrapS == RepeatWrapping);
-    REQUIRE(texture->wrapT == RepeatWrapping);
-    REQUIRE(texture->version == 1);
-    const auto* bytes = std::get_if<Uint8Array>(&texture->image->data);
-    REQUIRE(bytes != nullptr);
-    REQUIRE(bytes->size() == 100);
-    REQUIRE(double((*bytes)[0]) == 46);
-    REQUIRE(double((*bytes)[2]) == 127);
-    REQUIRE(double((*bytes)[3]) == 255);
+    REQUIRE(noise.get("isDataTexture").strictEquals(true));
+    const auto image = noise.get("image");
+    REQUIRE(image.get("width").strictEquals(5));
+    REQUIRE(image.get("height").strictEquals(5));
+    REQUIRE(noise.get("wrapS").strictEquals(RepeatWrapping));
+    REQUIRE(noise.get("wrapT").strictEquals(RepeatWrapping));
+    REQUIRE(noise.get("version").strictEquals(1));
+    const auto bytes = image.get("data");
+    REQUIRE(bytes.get("length").strictEquals(100));
+    REQUIRE(bytes.get(JSValue(0)).strictEquals(46));
+    REQUIRE(bytes.get(JSValue(2)).strictEquals(127));
+    REQUIRE(bytes.get(JSValue(3)).strictEquals(255));
 }

@@ -715,18 +715,23 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/postprocessing/FilmPass.cpp
         examples/jsm/postprocessing/FXAAPass.cpp
         examples/jsm/postprocessing/GlitchPass.cpp
+        examples/jsm/postprocessing/GTAOPass.cpp
         examples/jsm/postprocessing/HalftonePass.cpp
         examples/jsm/postprocessing/LUTPass.cpp
         examples/jsm/postprocessing/MaskPass.cpp
+        examples/jsm/postprocessing/OutlinePass.cpp
         examples/jsm/postprocessing/OutputPass.cpp
         examples/jsm/postprocessing/Pass.cpp
         examples/jsm/postprocessing/RenderPass.cpp
         examples/jsm/postprocessing/RenderPixelatedPass.cpp
         examples/jsm/postprocessing/RenderTransitionPass.cpp
+        examples/jsm/postprocessing/SAOPass.cpp
         examples/jsm/postprocessing/SavePass.cpp
         examples/jsm/postprocessing/ShaderPass.cpp
         examples/jsm/postprocessing/SMAAPass.cpp
         examples/jsm/postprocessing/SSAARenderPass.cpp
+        examples/jsm/postprocessing/SSAOPass.cpp
+        examples/jsm/postprocessing/SSRPass.cpp
         examples/jsm/postprocessing/TAARenderPass.cpp
         examples/jsm/postprocessing/TexturePass.cpp
         examples/jsm/postprocessing/UnrealBloomPass.cpp

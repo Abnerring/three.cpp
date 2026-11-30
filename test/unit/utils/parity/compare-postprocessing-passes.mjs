@@ -643,6 +643,476 @@ suppliedLut.dispose();
     pass.dispose();
 }
 
+{
+    const GTAOPass = await load('GTAOPass');
+    const scene = new THREE.Object3D(), point = new THREE.Object3D();
+    point.isPoints = true;
+    scene.add(point);
+    const camera = new THREE.PerspectiveCamera(60, 2, 0.5, 50);
+    const original = Math.random;
+    let count = 0, pass;
+    Math.random = () => (++count * 31 % 251) / 251;
+    try { pass = new GTAOPass(scene, camera, 12, 8); }
+    finally { Math.random = original; }
+    const { normalRenderTarget: normal, gtaoMaterial: ao, pdMaterial: pd } = pass;
+    const data = pass.pdNoiseTexture.image.data;
+    rows.push(['gtao', 'initial', pass.clear, pass.needsSwap, count, data[0], data[403], data[16253],
+        normal.depthTexture.format, pass.gtaoMap === pass.pdRenderTarget.texture]);
+    const box = new THREE.Box3(new THREE.Vector3(-1, -2, -3), new THREE.Vector3(1, 2, 3));
+    for (const value of [box, box, null, null]) {
+        pass.setSceneClipBox(value);
+        rows.push(['gtao', 'clip', ao.defines.SCENE_CLIP_BOX, ao.version, ao.uniforms.sceneBoxMin.value.z]);
+    }
+    const parameters = { radius: 0.25, samples: 8, screenSpaceRadius: true };
+    pass.updateGtaoMaterial(parameters);
+    pass.updatePdMaterial({ ...parameters, rings: 4, radiusExponent: 3 });
+    rows.push(['gtao', 'parameters', ao.uniforms.radius.value, ao.defines.SAMPLES, ao.defines.SCREEN_SPACE_RADIUS,
+        ao.version, pd.uniforms.radius.value, pd.defines.SAMPLES, pass.pdRings, pass.pdRadiusExponent, pd.version]);
+    pass.setSize(16, 6);
+    rows.push(['gtao', 'resize', normal.width, pass.gtaoRenderTarget.height, ao.uniforms.resolution.value.x,
+        pd.uniforms.resolution.value.y]);
+
+    const local = { ...renderer, label: 'gtao', autoClear: true, clearColor: new THREE.Color(0.25, 0.5, 0.75),
+        clearAlpha: 0.75,
+        setClearAlpha(alpha) {
+            this.clearAlpha = alpha;
+            rows.push(['gtao', 'set alpha', alpha]);
+        },
+        render(object) {
+            if (object === scene) {
+                rows.push(['gtao', 'normals', point.visible, scene.overrideMaterial === pass.normalMaterial, this.autoClear]);
+            } else {
+                for (const label of ['gtaoMaterial', 'pdMaterial', 'depthRenderMaterial', 'copyMaterial', 'blendMaterial']) {
+                    const material = object.material;
+                    if (material === pass[label]) {
+                        rows.push(['gtao', 'draw', label, material.uniforms.tDiffuse?.value?.name ?? null, this.autoClear]);
+                        break;
+                    }
+                }
+            }
+        }
+    };
+    for (const key of ['normalRenderTarget', 'gtaoRenderTarget', 'pdRenderTarget']) pass[key].texture.name = key;
+    for (const name of ['Off', 'Default', 'AO', 'Depth', 'Diffuse', 'Denoise', 'Normal']) {
+        pass.output = GTAOPass.OUTPUT[name];
+        pass.renderToScreen = name === 'AO';
+        rows.push(['gtao', 'mode', name]);
+        pass.render(local, write, read);
+        rows.push(['gtao', 'restored', point.visible, scene.overrideMaterial === null, local.autoClear,
+            local.clearAlpha, pass._visibilityCache.length]);
+    }
+    const depth = new THREE.DepthTexture();
+    pass.setGBuffer(depth);
+    rows.push(['gtao', 'external', pass._renderGBuffer, ao.uniforms.tDepth.value === depth,
+        ao.uniforms.tNormal.value === undefined, ao.defines.NORMAL_VECTOR_TYPE]);
+    pass.render(local, write, read);
+    pass.setGBuffer();
+    rows.push(['gtao', 'internal', pass._renderGBuffer, pass.normalRenderTarget === normal, pd.defines.NORMAL_VECTOR_TYPE]);
+    for (const label of ['gtaoNoiseTexture', 'pdNoiseTexture', 'normalRenderTarget', 'gtaoRenderTarget',
+        'pdRenderTarget', 'normalMaterial', 'gtaoMaterial', 'pdMaterial', 'copyMaterial',
+        'depthRenderMaterial', 'blendMaterial']) {
+        pass[label].addEventListener('dispose', () => rows.push(['gtao', 'dispose', label]));
+    }
+    pass.dispose();
+}
+
+{
+    const SAOPass = await load('SAOPass');
+    const saoRenderer = {
+        ...renderer,
+        label: 'sao',
+        autoClear: true,
+        clearColor: new THREE.Color(0.25, 0.5, 0.75),
+        clearAlpha: 0.75,
+        setClearAlpha(alpha) {
+            this.clearAlpha = alpha;
+            rows.push(['sao', 'set alpha', alpha]);
+        }
+    };
+    const scene = { overrideMaterial: {} };
+    const camera = new THREE.PerspectiveCamera(45, 2, 0.25, 64);
+    const resolution = new THREE.Vector2(12, 6);
+    const pass = new SAOPass(scene, camera, resolution);
+    const {params, normalRenderTarget: normal, saoRenderTarget: ao, blurIntermediateRenderTarget: blur,
+        saoMaterial, vBlurMaterial: vBlur, hBlurMaterial: hBlur, materialCopy: copy} = pass;
+    const depth = normal.depthTexture;
+    normal.texture.name = 'normal';
+    ao.texture.name = 'ao';
+    blur.texture.name = 'blur';
+    const value = (material, uniform) => material.uniforms[uniform]?.value;
+    rows.push(['sao', 'initial', pass.clear, pass.needsSwap, pass.resolution !== resolution,
+        normal.width, normal.height, ao.depthBuffer, blur.depthBuffer,
+        normal.texture.type, normal.texture.minFilter, normal.texture.magFilter, depth.format,
+        depth.type, value(saoMaterial, 'tNormal') === normal.texture, value(saoMaterial, 'tDepth') === depth,
+        value(vBlur, 'tDepth') === depth, value(hBlur, 'tDepth') === depth,
+        value(vBlur, 'tDiffuse') === ao.texture, value(hBlur, 'tDiffuse') === blur.texture,
+        saoMaterial.defines.PERSPECTIVE_CAMERA]);
+
+    camera.fov = 60;
+    camera.updateProjectionMatrix();
+    pass.setSize(16, 8);
+    const matrix = value(saoMaterial, 'cameraInverseProjectionMatrix');
+    rows.push(['sao', 'resize', normal.width, normal.height, ao.width, blur.height,
+        value(saoMaterial, 'size').x, value(vBlur, 'size').y, value(hBlur, 'size').x,
+        matrix !== camera.projectionMatrixInverse, matrix.equals(camera.projectionMatrixInverse),
+        value(saoMaterial, 'cameraProjectionMatrix') === camera.projectionMatrix]);
+
+    const quadMaterials = ['saoMaterial', 'vBlurMaterial', 'hBlurMaterial', 'materialCopy'];
+    saoRenderer.render = function (object, currentCamera) {
+        if (object === scene) {
+            rows.push(['sao', 'normal draw', this.autoClear, currentCamera === camera, object.overrideMaterial === pass.normalMaterial]);
+            return;
+        }
+        const label = quadMaterials.find(name => object.material === pass[name]);
+        if (label !== undefined) {
+            rows.push(['sao', 'quad draw', label, this.autoClear, object.material.blending,
+                value(object.material, 'tDiffuse')?.name ?? null]);
+        }
+    };
+
+    params.saoBias = 0.75;
+    params.saoBlurDepthCutoff = 0.125;
+    params.saoBlurRadius = 3.75;
+    function afterRender(label, previousOffsets) {
+        const vOffsets = value(vBlur, 'sampleUvOffsets');
+        const hOffsets = value(hBlur, 'sampleUvOffsets');
+        rows.push(['sao', label, params.saoBlurRadius, vBlur.defines.KERNEL_RADIUS,
+            vOffsets.length, vOffsets[3].x, vOffsets[3].y, hOffsets[3].x, hOffsets[3].y,
+            vOffsets === previousOffsets, vBlur.version, hBlur.version,
+            value(saoMaterial, 'bias'), value(saoMaterial, 'cameraNear'), value(saoMaterial, 'cameraFar'),
+            value(vBlur, 'depthCutoff'), value(hBlur, 'depthCutoff'), copy.version,
+            scene.overrideMaterial === null, saoRenderer.autoClear, rgba(saoRenderer.clearColor), saoRenderer.clearAlpha]);
+    }
+
+    pass.render(saoRenderer, write, read);
+    afterRender('default');
+    const offsets = value(vBlur, 'sampleUvOffsets');
+    params.saoBlurRadius = 3.25;
+    params.output = SAOPass.OUTPUT.SAO;
+    pass.renderToScreen = true;
+    pass.render(saoRenderer, write, read);
+    afterRender('ao screen', offsets);
+
+    params.saoBlur = false;
+    params.saoBlurStdDev = 2;
+    params.output = SAOPass.OUTPUT.Normal;
+    pass.renderToScreen = false;
+    saoRenderer.autoClear = false;
+    pass.render(saoRenderer, write, read);
+    afterRender('normal without blur', offsets);
+
+    for (const name of ['saoRenderTarget', 'blurIntermediateRenderTarget', 'normalRenderTarget',
+        'normalMaterial', 'saoMaterial', 'vBlurMaterial', 'hBlurMaterial', 'materialCopy']) {
+        pass[name].addEventListener('dispose', () => rows.push(['sao', 'dispose', name]));
+    }
+    const disposeQuad = pass.fsQuad.dispose;
+    pass.fsQuad.dispose = function () {
+        rows.push(['sao', 'dispose', 'quad']);
+        return disposeQuad.call(this);
+    };
+    pass.dispose();
+}
+
+{
+    const SSAOPass = await load('SSAOPass');
+    const scene = new THREE.Object3D(), points = new THREE.Object3D(), hiddenLine = new THREE.Object3D();
+    points.isPoints = true;
+    hiddenLine.isLine2 = true;
+    hiddenLine.visible = false;
+    scene.add(points, hiddenLine);
+    const camera = new THREE.PerspectiveCamera(60, 2, 0.5, 50);
+
+    const oldRandom = Math.random;
+    let count = 0, pass;
+    Math.random = () => (++count * 31 % 251) / 251;
+    try {
+        pass = new SSAOPass(scene, camera, 12, 8, 4);
+    } finally {
+        Math.random = oldRandom;
+    }
+    const quantize = value => Math.floor(value * 1e8 + 0.5);
+    const noise = pass.noiseTexture, image = noise.image;
+    rows.push(['ssao', 'initial', pass.clear, pass.needsSwap, pass.width, pass.height,
+        pass.kernelRadius, pass.minDistance, pass.maxDistance, SSAOPass.length, Object.keys(SSAOPass.OUTPUT),
+        pass.ssaoMaterial.defines.KERNEL_SIZE, pass.kernel.map(v => v.toArray().map(quantize)),
+        Array.from(image.data, quantize), noise.format, noise.type, noise.wrapS, noise.wrapT, noise.version,
+        image.width, image.height, pass.kernel === pass.ssaoMaterial.uniforms.kernel.value,
+        noise === pass.ssaoMaterial.uniforms.tNoise.value]);
+
+    const normal = pass.normalRenderTarget, ssao = pass.ssaoRenderTarget, blur = pass.blurRenderTarget;
+    const depth = normal.depthTexture;
+    normal.texture.name = 'ssao normal';
+    ssao.texture.name = 'ssao raw';
+    blur.texture.name = 'ssao blur';
+    depth.name = 'ssao depth';
+    pass.setSize(7, 5);
+    const resolution = pass.ssaoMaterial.uniforms.resolution.value;
+    rows.push(['ssao', 'size', normal.width, ssao.height, blur.width, depth.format, depth.type,
+        normal.depthBuffer, ssao.depthBuffer, resolution.x, resolution.y]);
+
+    const ssaoRenderer = { ...renderer, label: 'ssao', autoClear: true,
+        clearColor: new THREE.Color(0.25, 0.5, 0.75), clearAlpha: 0.75,
+        setClearAlpha(alpha) { this.clearAlpha = alpha; rows.push(['ssao', 'set alpha', alpha]); },
+        render(object) {
+            if (object === scene) {
+                rows.push(['ssao', 'scene', scene.overrideMaterial === pass.normalMaterial,
+                    !points.visible, !hiddenLine.visible, this.autoClear]);
+            } else {
+                const material = object.material;
+                for (const name of ['ssaoMaterial', 'blurMaterial', 'depthRenderMaterial', 'copyMaterial']) {
+                    if (material === pass[name]) {
+                        rows.push(['ssao', 'draw', name, material.blending, material.uniforms.tDiffuse?.value?.name ?? null]);
+                    }
+                }
+            }
+        }
+    };
+    for (let mode = 0; mode < 5; ++mode) {
+        pass.output = mode;
+        pass.renderToScreen = mode === 4;
+        pass.render(ssaoRenderer, write, read);
+        rows.push(['ssao', 'restored', mode, points.visible, hiddenLine.visible, scene.overrideMaterial === null,
+            ssaoRenderer.autoClear, ssaoRenderer.clearAlpha, pass._visibilityCache.length]);
+    }
+    for (const name of ['normalRenderTarget', 'ssaoRenderTarget', 'blurRenderTarget', 'normalMaterial',
+        'ssaoMaterial', 'blurMaterial', 'copyMaterial', 'depthRenderMaterial', 'noiseTexture']) {
+        pass[name].addEventListener('dispose', () => rows.push(['ssao', 'dispose', name]));
+    }
+    pass.dispose();
+}
+
+{
+    const OutlinePass = await load('OutlinePass');
+    const scene = new THREE.Object3D();
+    const background = new THREE.Color(0.125, 0.25, 0.5);
+    const originalMaterial = {};
+    scene.background = background;
+    scene.overrideMaterial = originalMaterial;
+    const selectedGroup = new THREE.Object3D();
+    const makeObject = (flag, visible) => {
+        const object = new THREE.Object3D();
+        object[flag] = true;
+        object.visible = visible;
+        return object;
+    };
+    const selected = makeObject('isMesh', true), selectedHidden = makeObject('isMesh', false);
+    const mesh = makeObject('isMesh', true), hidden = makeObject('isMesh', false);
+    const sprite = makeObject('isSprite', true), points = makeObject('isPoints', true);
+    const line = makeObject('isLine', false), line2 = makeObject('isLine2', true);
+    selectedGroup.add(selected, selectedHidden, points);
+    scene.add(selectedGroup, mesh, hidden, sprite, line, line2);
+    const nodes = [selected, selectedHidden, mesh, hidden, sprite, points, line, line2];
+    const selection = [selectedGroup, selected];
+    const camera = new THREE.PerspectiveCamera(60, 1, 0.25, 8);
+    const ortho = new THREE.OrthographicCamera();
+    const resolution = new THREE.Vector2(31, 19);
+    const pass = new OutlinePass(resolution, scene, camera, selection);
+    const defaultPass = new OutlinePass(undefined, scene, ortho);
+    const v2 = v => [v.x, v.y];
+    const uniform = (m, key) => m.uniforms[key].value;
+    const targets = [
+        'renderTargetMaskBuffer', 'renderTargetDepthBuffer', 'renderTargetMaskDownSampleBuffer',
+        'renderTargetBlurBuffer1', 'renderTargetBlurBuffer2', 'renderTargetEdgeBuffer1', 'renderTargetEdgeBuffer2'
+    ];
+    const describeTargets = () => targets.map(key => {
+        const t = pass[key], texture = t.texture;
+        return [texture.name, t.width, t.height, texture.type, t.depthBuffer, texture.generateMipmaps];
+    });
+    const state = () => nodes.map(o => o.visible);
+    renderer.label = 'outline';
+    rows.push(['outline', 'initial', pass.needsSwap, pass.enabled,
+        pass.selectedObjects === selection, pass.resolution !== resolution,
+        v2(defaultPass.resolution), defaultPass.selectedObjects.length,
+        rgba(pass.visibleEdgeColor), rgba(pass.hiddenEdgeColor), pass.edgeGlow,
+        pass.edgeThickness, pass.edgeStrength, pass.usePatternTexture,
+        pass.patternTexture, pass.downSampleRatio, pass.pulsePeriod, describeTargets()]);
+    rows.push(['outline', 'depth shaders',
+        pass.depthMaterial.depthPacking, pass.depthMaterial.side,
+        pass.depthMaterial.blending, pass.prepareMaskMaterial.side,
+        pass.prepareMaskMaterial.fragmentShader.includes('perspectiveDepthToViewZ'),
+        defaultPass.prepareMaskMaterial.fragmentShader.includes('orthographicDepthToViewZ')]);
+    pass.downSampleRatio = 3;
+    pass.setSize(35, 22);
+    rows.push(['outline', 'size', v2(pass.resolution), describeTargets(),
+        v2(uniform(pass.separableBlurMaterial1, 'texSize')), v2(uniform(pass.separableBlurMaterial2, 'texSize'))]);
+    pass.edgeThickness = 2.5;
+    pass.edgeStrength = 4;
+    pass.edgeGlow = 0.5;
+    pass.usePatternTexture = true;
+    pass.patternTexture = write.texture;
+    pass.pulsePeriod = 1;
+    pass.renderToScreen = true;
+    renderer.state = { buffers: { stencil: { setTest(value) { rows.push(['outline', 'stencil', value]); } } } };
+    renderer.render = object => {
+        if (object === scene) {
+            const m = scene.overrideMaterial;
+            const depth = m === pass.depthMaterial;
+            rows.push(['outline', depth ? 'depth objects' : 'mask objects', scene.background === null,
+                pass._selectionCache.size, state()]);
+            if (!depth) {
+                const nearFar = uniform(m, 'cameraNearFar');
+                rows.push(['outline', 'compare depth', nearFar.x, nearFar.y, uniform(m, 'depthTexture').name,
+                    uniform(m, 'textureMatrix') === pass.textureMatrix]);
+            }
+        } else {
+            const m = object.material;
+            if (m === pass.materialCopy) {
+                rows.push(['outline', 'copy texture', uniform(m, 'tDiffuse').name]);
+            } else if (m === pass.edgeDetectionMaterial) {
+                rows.push(['outline', 'edges', uniform(m, 'maskTexture').name,
+                    rgba(uniform(m, 'visibleEdgeColor')), rgba(uniform(m, 'hiddenEdgeColor'))]);
+            } else if (m === pass.overlayMaterial) {
+                rows.push(['outline', 'overlay', uniform(m, 'maskTexture').name,
+                    uniform(m, 'edgeTexture1').name, uniform(m, 'edgeTexture2').name,
+                    uniform(m, 'patternTexture').name, uniform(m, 'edgeStrength'),
+                    uniform(m, 'edgeGlow'), uniform(m, 'usePatternTexture')]);
+            } else {
+                rows.push(['outline', 'blur', uniform(m, 'colorTexture').name,
+                    uniform(m, 'direction') === OutlinePass.BlurDirectionX ? 'X' : 'Y',
+                    uniform(m, 'kernelRadius')]);
+            }
+        }
+    };
+    const originalNow = Object.getOwnPropertyDescriptor(performance, 'now');
+    Object.defineProperty(performance, 'now', {value: () => 314.1592653589793, configurable: true});
+    pass.render(renderer, write, read, 0, true);
+    if (originalNow) Object.defineProperty(performance, 'now', originalNow);
+    else delete performance.now;
+    rows.push(['outline', 'restored', renderer.autoClear, rgba(renderer.clearColor),
+        renderer.clearAlpha, scene.background === background, scene.overrideMaterial === originalMaterial,
+        pass._selectionCache.size, pass._visibilityCache.size, state()]);
+    pass.selectedObjects = [];
+    pass.render(renderer, write, read, 0, true);
+    for (const key of targets) track(pass[key], key);
+    for (const key of ['depthMaterial', 'prepareMaskMaterial', 'edgeDetectionMaterial',
+        'separableBlurMaterial1', 'separableBlurMaterial2', 'overlayMaterial', 'materialCopy'])
+        track(pass[key], key);
+    const originalDispose = pass._fsQuad.dispose;
+    pass._fsQuad.dispose = function () {
+        rows.push(['outline', 'dispose', 'quad']);
+        return originalDispose.call(this);
+    };
+    pass.dispose();
+}
+
+{
+    const SSRPass = await load('SSRPass');
+    const scene = new THREE.Scene();
+    const camera = new THREE.PerspectiveCamera();
+    const selected = new THREE.Mesh();
+    const unselected = new THREE.Mesh();
+    const hidden = new THREE.Mesh();
+    const background = new THREE.Color(0.125, 0.25, 0.5);
+    hidden.visible = false;
+    scene.background = background;
+    const savedMaterials = [selected.material, unselected.material, hidden.material];
+    scene.add(selected, unselected, hidden);
+    const selects = [selected];
+    const ownRenderer = {};
+    const groundReflector = {
+        visible: false,
+        doRender(r, s, c) {
+            rows.push(['ssr', 'ground reflector', r === ownRenderer, s === scene, c === camera, this.visible]);
+        }
+    };
+    const pass = new SSRPass({renderer: ownRenderer, scene, camera, width: 11, height: 9, selects, bouncing: true, groundReflector});
+    const targets = ['beautyRenderTarget', 'prevRenderTarget', 'normalRenderTarget', 'metalnessRenderTarget',
+        'ssrRenderTarget', 'blurRenderTarget', 'blurRenderTarget2'];
+    const materials = ['ssrMaterial', 'blurMaterial', 'blurMaterial2', 'copyMaterial', 'depthRenderMaterial',
+        'normalMaterial', 'metalnessOnMaterial', 'metalnessOffMaterial'];
+    for (const key of targets) pass[key].texture.name = key;
+    for (const key of materials) pass[key].name = key;
+    pass.beautyRenderTarget.depthTexture.name = 'beautyDepth';
+    const ssr = pass.ssrMaterial;
+    const textureName = () => ssr.uniforms.tDiffuse.value.name;
+    rows.push(['ssr', 'initial', pass.clear, pass.needsSwap, pass.selective, pass.blur,
+        pass.bouncing, pass.resolutionScale, pass.distanceAttenuation, pass.fresnel, pass.infiniteThick,
+        pass.opacity, pass.maxDistance, pass.thickness, ssr.version, ssr.defines.MAX_STEP, textureName(),
+        pass.beautyRenderTarget.depthTexture.type,
+        ['selects', 'bouncing', 'distanceAttenuation', 'fresnel', 'infiniteThick'].map(key => {
+            const d = Object.getOwnPropertyDescriptor(pass, key);
+            return [d.enumerable, d.configurable, d.get.name, d.set.name];
+        }), Object.entries(SSRPass.OUTPUT)]);
+    pass.bouncing = true;
+    rows.push(['ssr', 'same bounce', textureName()]);
+    pass.bouncing = false;
+    rows.push(['ssr', 'no bounce', textureName()]);
+    pass.bouncing = true;
+    rows.push(['ssr', 'bounce enabled', textureName()]);
+    pass.selects = selects;
+    rows.push(['ssr', 'same selects', pass.selective, ssr.defines.SELECTIVE, ssr.version]);
+    pass.selects = null;
+    rows.push(['ssr', 'no selects', pass.selective, ssr.defines.SELECTIVE, ssr.version]);
+    pass.selects = selects;
+    pass.distanceAttenuation = false;
+    pass.fresnel = false;
+    pass.infiniteThick = true;
+    pass.infiniteThick = true;
+    rows.push(['ssr', 'defines', pass.selective, ssr.defines.SELECTIVE,
+        ssr.defines.DISTANCE_ATTENUATION, ssr.defines.FRESNEL, ssr.defines.INFINITE_THICK, ssr.version]);
+    pass.resolutionScale = 0.5;
+    rows.push(['ssr', 'scaled', pass.width, pass.height, pass.resolutionScale, ssr.defines.MAX_STEP, ssr.version,
+        targets.map(key => [pass[key].width, pass[key].height]),
+        ['ssrMaterial', 'blurMaterial', 'blurMaterial2'].map(key => pass[key].uniforms.resolution.value.toArray())]);
+
+    const fake = {
+        autoClear: true,
+        color: background.clone(),
+        alpha: 0.75,
+        target: null,
+        setRenderTarget(target) {
+            this.target = target;
+            rows.push(['ssr', 'target', target?.texture.name ?? null]);
+        },
+        getClearColor(target) { return target.copy(this.color); },
+        getClearAlpha() { return this.alpha; },
+        setClearColor(value) { this.color.set(value); this.alpha = 1; },
+        setClearAlpha(value) { this.alpha = value; },
+        clear() { rows.push(['ssr', 'clear', this.autoClear, rgba(this.color), this.alpha]); },
+        render(object, drawCamera) {
+            if (object === scene) {
+                rows.push(['ssr', 'scene', this.target.texture.name, this.autoClear, drawCamera === camera,
+                    groundReflector.visible, scene.overrideMaterial?.name ?? null,
+                    scene.background === background, selected.material === pass.metalnessOnMaterial,
+                    unselected.material === pass.metalnessOffMaterial, hidden.material === savedMaterials[2]]);
+            } else {
+                const material = object.material;
+                rows.push(['ssr', 'quad', this.autoClear, material.name, material.blending,
+                    (material.uniforms.tDiffuse ?? material.uniforms.tDepth).value.name]);
+            }
+        }
+    };
+    const draw = (output, blur, renderToScreen) => {
+        pass.output = output;
+        pass.blur = blur;
+        pass.renderToScreen = renderToScreen;
+        rows.push(['ssr', 'output', output, blur, renderToScreen, pass.bouncing]);
+        pass.render(fake, write, read);
+        rows.push(['ssr', 'restored', fake.autoClear, rgba(fake.color), fake.alpha, scene.background === background,
+            scene.overrideMaterial === null, selected.material === savedMaterials[0], unselected.material === savedMaterials[1],
+            hidden.material === savedMaterials[2], groundReflector.visible, ssr.uniforms.opacity.value,
+            ssr.uniforms.maxDistance.value, ssr.uniforms.thickness.value]);
+    };
+    pass.opacity = 0.75;
+    pass.maxDistance = 23;
+    pass.thickness = 0.25;
+    draw(SSRPass.OUTPUT.Default, true, false);
+    draw(SSRPass.OUTPUT.SSR, false, true);
+    pass.bouncing = false;
+    draw(SSRPass.OUTPUT.Metalness, false, false);
+    pass.selects = null;
+    draw(SSRPass.OUTPUT.Depth, false, false);
+    draw(SSRPass.OUTPUT.Normal, false, false);
+    draw(SSRPass.OUTPUT.Beauty, false, false);
+    for (const key of [...targets, ...materials]) pass[key].addEventListener('dispose', () => rows.push(['ssr', 'dispose', key]));
+    const originalDispose = pass.fsQuad.dispose;
+    pass.fsQuad.dispose = function () {
+        rows.push(['ssr', 'dispose', 'quad']);
+        return originalDispose.call(this);
+    };
+    pass.dispose();
+}
+
 if (probe === '--oracle-only') {
     console.log(JSON.stringify(rows));
 } else {

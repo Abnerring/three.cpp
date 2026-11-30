@@ -1,3 +1,9 @@
+# 2026-12-01 传统 Vulkan 的环境遮蔽、轮廓和屏幕空间反射
+
+- 固定版后处理差分共 1,169 条，本轮新增 751 条。覆盖 GTAO、Outline、SAO、SSAO、SSR 的渲染顺序、选项、目标切换、状态恢复及资源释放。
+- Windows Vulkan 像素检查通过 Khronos 验证层。覆盖三个遮蔽 Pass 的深度和法线绘制、GTAO 从外部深度重建法线、Outline 两种相机的可见与遮挡边、SSR 选择性遮罩及两块倾斜平面之间的绿色反射。
+- 10 项定向 CTest 通过，包括 8,029 条着色器差分。固定版审计共 1,251 项，扩展缺失 292 项，AST 解析错误为 0。日志位于 D:/Temp/surui/threecpp-five-passes-ctest.log 和 D:/Temp/surui/threecpp-ao-final-vvl.log。
+
 # 2026-12-01 传统 Vulkan 的 SMAA、SSAA、TAA 和 UnrealBloom
 
 - 418 条后处理差分记录与固定版 three.js 一致，本轮新增 188 条，覆盖相机抖动、采样权重、材质和目标顺序、清屏状态及资源释放。
