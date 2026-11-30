@@ -186,6 +186,37 @@ TEST_CASE("Vulkan texture pixel-store uses alignment rows skips images and keeps
     call(f.gl,"texSubImage2D",{0x0de1,0,0,0,2,2,0x1908,0x1401,NativeArray_detail::wrap(data.subarray(0,31))});
     REQUIRE(call(f.gl,"getError").strictEquals(0x0502));REQUIRE(m->uploads.size()==1);
 }
+TEST_CASE("Vulkan texture upload reads native decoded image records", "[vulkan-texture-commands]") {
+    Fixture fixture;
+    const auto texture = fixture.create();
+    auto image = JSValue::object();
+    image.set("width", 1);
+    image.set("height", 2);
+    image.set("data", NativeArray_detail::wrap(Uint8ClampedArray{1, 2, 3, 4, 5, 6, 7, 8}));
+    call(fixture.gl, "pixelStorei", {0x0cf5, 8});
+    call(fixture.gl, "pixelStorei", {0x9240, 1});
+    call(fixture.gl, "pixelStorei", {0x9241, 1});
+    call(fixture.gl, "texImage2D", {0x0de1, 0, 0x8058, 0x1908, 0x1401, image});
+    call(fixture.gl, "texSubImage2D", {0x0de1, 0, 0, 0, 0x1908, 0x1401, image});
+    const auto memory = fixture.memory(texture);
+    REQUIRE(memory->uploads.size() == 2);
+    for (const auto& upload : memory->uploads) {
+        REQUIRE(upload.command.width == 1);
+        REQUIRE(upload.command.height == 2);
+        REQUIRE(upload.command.unpack.alignment == 1);
+        REQUIRE(upload.command.unpack.flipY);
+        REQUIRE(upload.command.unpack.premultiplyAlpha);
+        REQUIRE(numbers(upload.bytes) == std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8});
+    }
+    REQUIRE(call(fixture.gl, "getParameter", {0x0cf5}).strictEquals(8));
+    REQUIRE(call(fixture.gl, "getError").strictEquals(0));
+
+    image.set("data", NativeArray_detail::wrap(Uint8Array{1, 2, 3}));
+    call(fixture.gl, "texSubImage2D", {0x0de1, 0, 0, 0, 0x1908, 0x1401, image});
+    REQUIRE(call(fixture.gl, "getError").strictEquals(0x0502));
+    REQUIRE(memory->uploads.size() == 2);
+}
+
 TEST_CASE("Vulkan texture command API errors are sticky no-ops while unsupported operations throw","[vulkan-texture-commands]"){
     Fixture f;auto t=f.allocate();auto m=f.memory(t);const auto revision=f.commands.revision(t);auto pixels=NativeArray_detail::wrap(Uint8Array(16));
     call(f.gl,"texStorage2D",{0x0de1,1,0x8058,2,2});call(f.gl,"texSubImage2D",{0x0de1,0,1,1,2,2,0x1908,0x1401,pixels});

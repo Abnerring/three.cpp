@@ -725,7 +725,11 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/postprocessing/RenderTransitionPass.cpp
         examples/jsm/postprocessing/SavePass.cpp
         examples/jsm/postprocessing/ShaderPass.cpp
+        examples/jsm/postprocessing/SMAAPass.cpp
+        examples/jsm/postprocessing/SSAARenderPass.cpp
+        examples/jsm/postprocessing/TAARenderPass.cpp
         examples/jsm/postprocessing/TexturePass.cpp
+        examples/jsm/postprocessing/UnrealBloomPass.cpp
         examples/jsm/shaders/PoissonDenoiseShader.cpp
         examples/jsm/shaders/RGBShiftShader.cpp
         examples/jsm/shaders/SAOShader.cpp

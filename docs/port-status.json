@@ -201,9 +201,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 640,
+    "partial-unverified": 644,
     "vulkan-port-pending": 290,
-    "missing": 301,
+    "missing": 297,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -217,8 +217,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 301,
-        "partial-unverified": 175,
+        "missing": 297,
+        "partial-unverified": 179,
         "dependency-unverified": 20
       }
     }
@@ -543,7 +543,7 @@
       "path": "examples/jsm/postprocessing",
       "upstreamFiles": 30,
       "moduleCount": 30,
-      "modulesWithCppFiles": 21,
+      "modulesWithCppFiles": 25,
       "verifiedComplete": 0
     },
     {
@@ -31334,11 +31334,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "608375a1efde93fa96fd20ed35d4a6a9e36925b3f7850a7de027509c24f27863",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/SMAAPass.h",
+      "implementation": "examples/jsm/postprocessing/SMAAPass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/SMAAPass.h",
       "expectedImplementation": "examples/jsm/postprocessing/SMAAPass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "partial-static",
       "verification": {
@@ -31361,11 +31361,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "4db1b3c036b641a8a3298c41f918e7a73d7dd2c38761534a00d469e8b338babd",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/SSAARenderPass.h",
+      "implementation": "examples/jsm/postprocessing/SSAARenderPass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/SSAARenderPass.h",
       "expectedImplementation": "examples/jsm/postprocessing/SSAARenderPass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "partial-static",
       "verification": {
@@ -31496,11 +31496,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "3e1b392653f2ca220851a91dad43ac7cd2c0c3bf36e3cc8591651d291acccd65",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/TAARenderPass.h",
+      "implementation": "examples/jsm/postprocessing/TAARenderPass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/TAARenderPass.h",
       "expectedImplementation": "examples/jsm/postprocessing/TAARenderPass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -31550,11 +31550,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "8d969b2a679c3a07e797191813855d3423ed317f573d3a1bcc3d833dc7a5faee",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/postprocessing/UnrealBloomPass.h",
+      "implementation": "examples/jsm/postprocessing/UnrealBloomPass.cpp",
       "expectedHeader": "examples/jsm/postprocessing/UnrealBloomPass.h",
       "expectedImplementation": "examples/jsm/postprocessing/UnrealBloomPass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {

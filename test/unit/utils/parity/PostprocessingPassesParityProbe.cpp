@@ -18,7 +18,11 @@
 #include "postprocessing/RenderPixelatedPass.h"
 #include "postprocessing/RenderTransitionPass.h"
 #include "postprocessing/SavePass.h"
+#include "postprocessing/SMAAPass.h"
+#include "postprocessing/SSAARenderPass.h"
+#include "postprocessing/TAARenderPass.h"
 #include "postprocessing/TexturePass.h"
+#include "postprocessing/UnrealBloomPass.h"
 #include "renderers/WebGLRenderTarget.h"
 #include "textures/CubeTexture.h"
 #include "textures/Data3DTexture.h"
@@ -540,6 +544,320 @@ void traceGlitchAndCube(JSValue renderer, const JSValue& rows, const JSValue& wr
     track(material, renderer, rows, "material");
     call(cube, "dispose");
 }
+void traceSmaa(JSValue renderer, const JSValue& rows, const JSValue& write, const JSValue& read) {
+    auto global = nativeGlobalObject();
+    const auto oldImage = global.getOwnPropertyDescriptor("Image");
+    global.set("Image", JSValue::constructor(+[](const JSValue&, const Args&, const Args&) -> JSValue {
+        return {};
+    }, {}, "Image", 0));
+    auto pass = nativeSMAAPassConstructor().construct();
+    if (oldImage) global.defineProperty("Image", *oldImage);
+    else global.erase("Image");
+    renderer.set("label", "smaa");
+    const auto area = pass.get("_areaTexture"), search = pass.get("_searchTexture");
+    const auto lookup = [](const JSValue& texture) {
+        return array({texture.get("name"), texture.get("image").get("src").get("length"),
+            texture.get("magFilter"), texture.get("minFilter"), texture.get("generateMipmaps"),
+            texture.get("flipY"), texture.get("version")});
+    };
+    row(rows, {"smaa", "lookup", lookup(area), lookup(search)});
+    call(area.get("image"), "onload");
+    call(search.get("image"), "onload");
+    row(rows, {"smaa", "loaded", area.get("version"), search.get("version")});
+    call(pass, "setSize", {12, 8});
+    const auto targetState = [](const JSValue& target) {
+        return array({target.get("width"), target.get("height"), target.get("depthBuffer"), target.get("texture").get("type")});
+    };
+    const auto edges = pass.get("_edgesRT"), weights = pass.get("_weightsRT");
+    const auto edgeMat = pass.get("_materialEdges"), weightsMat = pass.get("_materialWeights"), blendMat = pass.get("_materialBlend");
+    const auto resolution = [](const JSValue& material) { return call(uniform(material, "resolution"), "toArray"); };
+    row(rows, {"smaa", "size", targetState(edges), targetState(weights),
+        resolution(edgeMat), resolution(weightsMat), resolution(blendMat)});
+    renderer.set("render", JSValue::function(+[](const JSValue&, const Args& args, const Args& captured) -> JSValue {
+        const auto uniforms = args.at(0).get("material").get("uniforms");
+        const auto textureName = [&](const char* key) {
+            const auto value = uniforms.get(key);
+            return value.isUndefined() ? JSValue(nullptr) : value.get("value").get("name");
+        };
+        row(captured.at(0), {"smaa", "draw", textureName("tDiffuse"), textureName("tColor"),
+            textureName("tArea"), textureName("tSearch")});
+        return {};
+    }, {rows}));
+    pass.set("clear", true);
+    renderer.set("autoClear", true);
+    call(pass, "render", {renderer, write, read});
+    pass.set("renderToScreen", true);
+    call(pass, "render", {renderer, write, read});
+    int id = 0;
+    for (const auto& resource : {edges, weights, area, search, edgeMat, weightsMat, blendMat}) {
+        const auto listener = JSValue::function(+[](const JSValue&, const Args&, const Args& captured) -> JSValue {
+            row(captured.at(0), {"smaa", "dispose", captured.at(1)});
+            return {};
+        }, {rows, id++});
+        call(resource, "addEventListener", {"dispose", listener});
+    }
+    call(pass, "dispose");
+}
+
+void traceSsaa(JSValue renderer, const JSValue& rows, const JSValue& write, const JSValue& read) {
+    renderer.set("label", "ssaa");
+    renderer.set("autoClear", true);
+    call(renderer.get("clearColor"), "setRGB", {0.25, 0.5, 0.75});
+    renderer.set("clearAlpha", 0.75);
+    const auto scene = JSValue::object();
+    const auto camera = nativePerspectiveCameraConstructor().construct();
+    auto pass = nativeSSAARenderPassConstructor().construct({scene, camera});
+    const auto material = pass.get("_copyMaterial");
+    const auto uniforms = pass.get("_copyUniforms");
+    call(pass, "setSize", {3, 4});
+    row(rows, {"ssaa", "defaults", pass.get("sampleLevel"), pass.get("unbiased"), pass.get("stencilBuffer"),
+        pass.get("clearColor"), pass.get("clearAlpha"), pass.get("needsSwap"), pass.get("_sampleRenderTarget"),
+        material.get("transparent"), material.get("premultipliedAlpha"), material.get("depthTest"), material.get("depthWrite"),
+        material.get("blending"), material.get("uniforms").strictEquals(uniforms)});
+    pass.set("sampleLevel", 1);
+    pass.set("stencilBuffer", true);
+    pass.set("clearColor", color(0.5, 0.25, 0.125));
+    pass.set("clearAlpha", 0.5);
+    call(camera, "setViewOffset", {32, 16, 6, 3, 16, 8});
+    renderer.set("render", JSValue::function(+[](const JSValue& self, const Args& args, const Args& captures) -> JSValue {
+        const auto& rows = captures[0];
+        const auto& scene = captures[1];
+        const auto& camera = captures[2];
+        const auto& material = captures[3];
+        const auto& uniforms = captures[4];
+        if (args.at(0).strictEquals(scene)) {
+            Args record{"ssaa", "scene", self.get("autoClear"), args.at(1).strictEquals(camera)};
+            const auto view = camera.get("view");
+            for (const auto* key : {"enabled", "fullWidth", "fullHeight", "offsetX", "offsetY", "width", "height"})
+                record.push_back(view.get(key));
+            row(rows, record);
+        } else {
+            row(rows, {"ssaa", "copy", self.get("autoClear"), args.at(0).get("material").strictEquals(material),
+                uniforms.get("tDiffuse").get("value").get("name"), uniforms.get("opacity").get("value")});
+        }
+        return {};
+    }, {rows, scene, camera, material, uniforms}));
+
+    call(pass, "render", {renderer, write, read});
+    const auto target = pass.get("_sampleRenderTarget");
+    const auto view = camera.get("view");
+    row(rows, {"ssaa", "restored", view.get("enabled"), view.get("fullWidth"), view.get("fullHeight"),
+        view.get("offsetX"), view.get("offsetY"), view.get("width"), view.get("height"),
+        renderer.get("autoClear"), rgb(renderer.get("clearColor")), renderer.get("clearAlpha")});
+    row(rows, {"ssaa", "sample target", target.get("width"), target.get("height"),
+        target.get("stencilBuffer"), target.get("texture").get("type")});
+
+    pass.set("stencilBuffer", false);
+    pass.set("sampleLevel", -2);
+    pass.set("unbiased", false);
+    pass.set("renderToScreen", true);
+    call(camera, "clearViewOffset");
+    call(pass, "setSize", {12, 6});
+    call(pass, "render", {renderer, write, read});
+    row(rows, {"ssaa", "reused", target.strictEquals(pass.get("_sampleRenderTarget")),
+        target.get("width"), target.get("height"), target.get("stencilBuffer"), camera.get("view").get("enabled")});
+    track(target, renderer, rows, "target");
+    track(material, renderer, rows, "material");
+    auto quad = pass.get("_fsQuad");
+    quad.set("dispose", JSValue::function(+[](const JSValue& self, const Args&, const Args& captures) {
+        row(captures[0], {"ssaa", "dispose", "quad"});
+        return captures[1].call(self);
+    }, {rows, quad.get("dispose")}));
+    call(pass, "dispose");
+    row(rows, {"ssaa", "disposed target", pass.get("_sampleRenderTarget")});
+}
+
+void traceTaa(const JSValue& rows, const JSValue& write, const JSValue& read) {
+    const auto scene = JSValue::object();
+    auto camera = JSValue::object();
+    camera.set("view", nullptr);
+    auto pass = nativeTAARenderPassConstructor().construct({scene, camera});
+    const auto events = JSValue::array();
+    const auto state = JSValue::object();
+    camera.set("setViewOffset", JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+        row(captures[0], {"view", args.at(0), args.at(1), args.at(2), args.at(3)});
+        return {};
+    }, {events}));
+    camera.set("clearViewOffset", JSValue::function(+[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+        row(captures[0], {"clear view"});
+        return {};
+    }, {events}));
+    auto renderer = JSValue::object();
+    renderer.set("autoClear", true);
+    renderer.set("clearColor", color(0.25, 0.5, 0.75));
+    renderer.set("clearAlpha", 0.75);
+    renderer.set("setRenderTarget", JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+        auto state = captures[0];
+        state.set("target", args.at(0).get("texture").get("name"));
+        return {};
+    }, {state}));
+    renderer.set("clear", JSValue::function(+[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+        row(captures[0], {"clear", captures[1].get("target")});
+        return {};
+    }, {events, state}));
+    renderer.set("getClearColor", JSValue::function(+[](const JSValue& self, const Args& args, const Args&) {
+        return call(args.at(0), "copy", {self.get("clearColor")});
+    }));
+    renderer.set("getClearAlpha", JSValue::function(+[](const JSValue& self, const Args&, const Args&) {
+        return self.get("clearAlpha");
+    }));
+    renderer.set("setClearColor", JSValue::function(+[](const JSValue& self, const Args& args, const Args&) -> JSValue {
+        call(self.get("clearColor"), "set", {args.at(0)});
+        auto renderer = self;
+        renderer.set("clearAlpha", args.at(1));
+        return {};
+    }));
+    renderer.set("render", JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+        const auto object = args.at(0);
+        const auto target = captures[1].get("target");
+        if (object.strictEquals(captures[2])) {
+            row(captures[0], {"scene", target});
+        } else {
+            const auto material = object.get("material");
+            row(captures[0], {"copy", target, uniform(material, "opacity"), uniform(material, "tDiffuse").get("name")});
+        }
+        return {};
+    }, {events, state, scene}));
+    row(rows, {"taa", "defaults", pass.get("sampleLevel"), pass.get("accumulate"),
+        pass.get("accumulateIndex"), pass.get("_holdRenderTarget")});
+    const auto record = [&](const char* stage) {
+        call(pass, "render", {renderer, write, read, 0.25});
+        row(rows, {"taa", stage, pass.get("accumulateIndex"), renderer.get("autoClear"),
+            rgb(renderer.get("clearColor")), renderer.get("clearAlpha"), call(events, "splice", {0})});
+    };
+    pass.set("accumulate", true);
+    pass.set("sampleLevel", 1);
+    record("first");
+    record("second");
+    const auto sample = pass.get("_sampleRenderTarget");
+    const auto hold = pass.get("_holdRenderTarget");
+    row(rows, {"taa", "targets", sample.get("depthBuffer"), hold.get("depthBuffer"),
+        sample.get("texture").get("type"), hold.get("texture").get("type")});
+    pass.set("sampleLevel", 5);
+    record("finish");
+    record("complete");
+    call(pass, "setSize", {8, 4});
+    row(rows, {"taa", "resize", sample.get("width"), sample.get("height"), hold.get("width"), hold.get("height")});
+    pass.set("accumulate", false);
+    pass.set("sampleLevel", 0);
+    record("fallback");
+    const auto pair = [&](const JSValue& resource, const char* label) {
+        auto listener = JSValue::function(+[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+            row(captures[0], {"taa", "dispose", captures[1]});
+            return {};
+        }, {rows, label});
+        call(resource, "addEventListener", {"dispose", listener});
+    };
+    pair(sample, "sample");
+    pair(hold, "hold");
+    pair(pass.get("_copyMaterial"), "material");
+    call(pass, "dispose");
+    row(rows, {"taa", "disposed", pass.get("_sampleRenderTarget").isNull(),
+        pass.get("_holdRenderTarget").strictEquals(hold)});
+}
+
+void traceUnrealBloom(JSValue renderer, const JSValue& rows, const JSValue& write, const JSValue& read) {
+    const auto ctor = nativeUnrealBloomPassConstructor();
+    const auto resolution = nativeVector2Constructor().construct({31, 19});
+    auto pass = ctor.construct({resolution, JSValue{}, 0.25, 0.75});
+    const auto vec2 = [](const JSValue& v) { return array({v.get("x"), v.get("y")}); };
+    const auto shape = [](const JSValue& t) {
+        const auto texture = t.get("texture");
+        return array({t.get("width"), t.get("height"), texture.get("type"),
+            t.get("depthBuffer"), texture.get("generateMipmaps")});
+    };
+    const auto elements = [](const JSValue& values) {
+        Args result;
+        const auto count = values.get("length").toNumber();
+        for (int i = 0; i < count; ++i) result.push_back(values.get(JSValue(i)));
+        return result;
+    };
+    const auto shapes = [&](const char* name) {
+        Args shapes;
+        for (const auto& target : elements(pass.get(name))) shapes.push_back(shape(target));
+        return array(shapes);
+    };
+    const auto materials = [&] {
+        Args list;
+        for (const auto& m : elements(pass.get("separableBlurMaterials"))) {
+            Args row{m.get("defines").get("KERNEL_PAIRS"), vec2(uniform(m, "invSize")),
+                std::round(uniform(m, "centerWeight").toNumber() * 1e10)};
+            for (const auto* name : {"gaussianOffsets", "gaussianWeights"}) {
+                for (const auto& v : elements(uniform(m, name))) row.emplace_back(std::round(v.toNumber() * 1e10));
+            }
+            list.push_back(array(row));
+        }
+        return array(list);
+    };
+    renderer.set("label", "unreal bloom");
+    row(rows, {"unreal bloom", "initial", pass.get("needsSwap"), pass.get("strength"), pass.get("radius"), pass.get("threshold"),
+        !pass.get("resolution").strictEquals(resolution), vec2(pass.get("resolution")), rgb(pass.get("clearColor")), pass.get("nMips"),
+        shape(pass.get("renderTargetBright")), shapes("renderTargetsHorizontal"), shapes("renderTargetsVertical"),
+        uniform(pass.get("compositeMaterial"), "bloomTintColors").strictEquals(pass.get("bloomTintColors")),
+        pass.get("blendMaterial").get("premultipliedAlpha"), pass.get("blendMaterial").get("transparent")});
+    row(rows, {"unreal bloom", "kernel", materials()});
+    call(pass, "setSize", {27, 13});
+    row(rows, {"unreal bloom", "size", shape(pass.get("renderTargetBright")), shapes("renderTargetsHorizontal"), materials()});
+    pass.set("strength", 0.5);
+    pass.set("radius", 0.125);
+    pass.set("threshold", 0.625);
+    auto stencil = JSValue::object();
+    stencil.set("setTest", JSValue::function(+[](const JSValue&, const Args& args, const Args& captured) -> JSValue {
+        row(captured[0], {"unreal bloom", "stencil", args.at(0)});
+        return {};
+    }, {rows}));
+    auto buffers = JSValue::object();
+    buffers.set("stencil", stencil);
+    auto state = JSValue::object();
+    state.set("buffers", buffers);
+    renderer.set("state", state);
+    renderer.set("render", JSValue::function(+[](const JSValue&, const Args& args, const Args& captured) -> JSValue {
+        const auto m = args.at(0).get("material");
+        const auto& pass = captured[1];
+        if (m.strictEquals(pass.get("_basic"))) {
+            row(captured[0], {"unreal bloom", "background", m.get("map").get("name")});
+        } else if (m.strictEquals(pass.get("materialHighPassFilter"))) {
+            row(captured[0], {"unreal bloom", "highpass", uniform(m, "tDiffuse").get("name"), uniform(m, "luminosityThreshold")});
+        } else if (m.strictEquals(pass.get("compositeMaterial"))) {
+            Args values{"unreal bloom", "combine", uniform(m, "bloomStrength"), uniform(m, "bloomRadius")};
+            for (const auto* name : {"blurTexture1", "blurTexture2", "blurTexture3", "blurTexture4", "blurTexture5"})
+                values.push_back(uniform(m, name).get("name"));
+            row(captured[0], values);
+        } else if (m.strictEquals(pass.get("blendMaterial"))) {
+            row(captured[0], {"unreal bloom", "blend", uniform(m, "tDiffuse").get("name")});
+        } else {
+            row(captured[0], {"unreal bloom", "blur", uniform(m, "colorTexture").get("name"),
+                uniform(m, "direction").strictEquals(captured[2].get("BlurDirectionX")) ? "X" : "Y"});
+        }
+        return {};
+    }, {rows, pass, ctor}));
+    call(pass, "render", {renderer, write, read, 0, true});
+    row(rows, {"unreal bloom", "restored", renderer.get("autoClear"), rgb(renderer.get("clearColor")), renderer.get("clearAlpha")});
+    pass.set("renderToScreen", true);
+    call(pass, "render", {renderer, write, read, 0, false});
+    for (const auto* list : {"renderTargetsHorizontal", "renderTargetsVertical"}) {
+        for (const auto& resource : elements(pass.get(list))) {
+            const auto label = resource.get("texture").get("name").string();
+            track(resource, renderer, rows, label.c_str());
+        }
+    }
+    track(pass.get("renderTargetBright"), renderer, rows, "UnrealBloomPass.bright");
+    int index = 0;
+    for (const auto& material : elements(pass.get("separableBlurMaterials"))) {
+        const auto label = "blur" + std::to_string(index++);
+        track(material, renderer, rows, label.c_str());
+    }
+    track(pass.get("materialHighPassFilter"), renderer, rows, "highpass material");
+    track(pass.get("compositeMaterial"), renderer, rows, "composite material");
+    track(pass.get("blendMaterial"), renderer, rows, "blend material");
+    track(pass.get("_basic"), renderer, rows, "basic material");
+    auto quad = pass.get("_fsQuad");
+    quad.set("dispose", JSValue::function(+[](const JSValue& self, const Args&, const Args& captured) -> JSValue {
+        row(captured[0], {"unreal bloom", "dispose", "quad"});
+        return captured[1].call(self);
+    }, {rows, quad.get("dispose")}));
+    call(pass, "dispose");
+}
 } // namespace
 
 int main() {
@@ -643,6 +961,10 @@ int main() {
         traceBokeh(renderer, rows, write, read);
         traceRenderPixelatedPass(renderer, rows, write, read);
         traceGlitchAndCube(renderer, rows, write, read);
+        traceSmaa(renderer, rows, write, read);
+        traceSsaa(renderer, rows, write, read);
+        traceTaa(rows, write, read);
+        traceUnrealBloom(renderer, rows, write, read);
         std::cout << call(nativeGlobalBinding("JSON"), "stringify", {rows}).string() << '\n';
     } catch (const std::exception& error) {
         std::cerr << "Postprocessing parity probe failed: " << error.what() << '\n';

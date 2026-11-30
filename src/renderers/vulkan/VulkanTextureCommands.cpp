@@ -337,10 +337,27 @@ JSValue storageCommand(const std::shared_ptr<State>& c,const Args& a,bool is3D){
 }
 JSValue imageCommand(const std::shared_ptr<State>& c,const Args& a,bool is3D,bool sub){
     const std::size_t explicitCount=is3D?10:9;
-    if(a.size()<explicitCount)throw JSTypeError("Native texture commands do not support browser image-source overloads");
+    const bool imageSource = !is3D && a.size() == (sub ? 7u : 6u);
+    if (a.size() < explicitCount && !imageSource) throw JSTypeError("Invalid native texture upload signature");
     const auto target=unsignedInteger(a[0]);const int level=integer(a[1]);
     int x=0,y=0,z=0,width,height,depth=1;std::uint32_t internalFormat=0,format,type;std::size_t dataIndex;
-    if(sub){
+    if (imageSource) {
+        dataIndex = sub ? 6 : 5;
+        const auto& image = a[dataIndex];
+        if (!image.isObject() || !image.has("width") || !image.has("height") || !image.has("data")) {
+            throw JSTypeError("Texture upload requires a native image with width, height and pixel data");
+        }
+        width = integer(image.get("width"));
+        height = integer(image.get("height"));
+        if (sub) {
+            x = integer(a[2]);
+            y = integer(a[3]);
+        } else {
+            internalFormat = unsignedInteger(a[2]);
+        }
+        format = unsignedInteger(a[dataIndex - 2]);
+        type = unsignedInteger(a[dataIndex - 1]);
+    } else if(sub){
         x=integer(a[2]);y=integer(a[3]);if(is3D){z=integer(a[4]);width=integer(a[5]);height=integer(a[6]);depth=integer(a[7]);format=unsignedInteger(a[8]);type=unsignedInteger(a[9]);dataIndex=10;}
         else{width=integer(a[4]);height=integer(a[5]);format=unsignedInteger(a[6]);type=unsignedInteger(a[7]);dataIndex=8;}
     }else{
@@ -349,8 +366,10 @@ JSValue imageCommand(const std::shared_ptr<State>& c,const Args& a,bool is3D,boo
         if(border!=0){c->error(invalidValue);return {};}
     }
     requireArgs(a,dataIndex+1);
-    const bool nullData=arg(a,dataIndex).isNull();std::optional<View> source;
-    if(!nullData)source=view(arg(a,dataIndex));
+    const auto data = imageSource ? a[dataIndex].get("data") : a[dataIndex];
+    const bool nullData = !imageSource && data.isNull();
+    std::optional<View> source;
+    if (!nullData) source = view(data);
     const auto sourceOffset=a.size()>dataIndex+1?unsignedInteger(a[dataIndex+1]):0u;c->requireOpen();
     if(!isImageTarget(target,is3D)){c->error(invalidEnum);return {};}
     const auto t=bound(*c,target);if(!t)return {};
@@ -368,6 +387,10 @@ JSValue imageCommand(const std::shared_ptr<State>& c,const Args& a,bool is3D,boo
         internalFormat=l.internalFormat;
     }
     const auto pixelBytes=pixelSize(format,type);if(!pixelBytes){c->error(invalidEnum);return {};}
+    if (imageSource && (format != 0x1908 || type != 0x1401)) {
+        c->error(invalidOperation);
+        return {};
+    }
     const bool packed24=internalFormat==0x84f9||internalFormat==0x88f0;
     const bool packed32=internalFormat==0x8cad;
     if(packed24||packed32||format==0x84f9){
@@ -377,7 +400,17 @@ JSValue imageCommand(const std::shared_ptr<State>& c,const Args& a,bool is3D,boo
         }
     }
     std::vector<std::byte> bytes;
-    const auto unpack=c->unpack;
+    auto unpack = c->unpack;
+    if (imageSource) {
+        // Native image decoders return tightly packed RGBA8 rows. Flip and
+        // premultiply still apply when the storage converts the source pixels.
+        unpack.alignment = 1;
+        unpack.rowLength = 0;
+        unpack.imageHeight = 0;
+        unpack.skipRows = 0;
+        unpack.skipPixels = 0;
+        unpack.skipImages = 0;
+    }
     if(source){
         const auto requiredType=type==0x140b||type==0x8033||type==0x8034||type==0x8363?0x1403u:
             type==0x8368||type==0x8c3b||type==0x8c3e||type==0x84fa?0x1405u:type;

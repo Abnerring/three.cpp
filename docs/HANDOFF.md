@@ -1,3 +1,9 @@
+# 2026-12-01 传统 Vulkan 后处理的采样与多级高光
+
+移植 SMAAPass、SSAARenderPass、TAARenderPass 和 UnrealBloomPass。SMAA 保留普通 Texture。原生宿主在事件任务中解码固定版的两张内嵌 PNG，并通知纹理更新。应用可用 drainHostTasks 推进加载。如果注入了 Image 构造器，则由它处理加载。
+
+Vulkan 新增原生 RGBA8 图片记录上传。后处理差分共 418 条，四个 Pass 的 GPU 像素检查通过 Windows Vulkan 验证层。审计尚缺 297 个扩展，其中五个属于传统后处理。
+
 # 2026-12-01 传统 Vulkan 的景深、立方体贴图、故障、LUT 和像素化
 
 移植 BokehPass、CubeTexturePass、GlitchPass、LUTPass 和 RenderPixelatedPass。保留上游着色器和渲染顺序。LUTPass 复用 ShaderPass，CubeTexturePass 复用 ShaderLib，GlitchPass 按上游顺序生成位移纹理和触发随机数。

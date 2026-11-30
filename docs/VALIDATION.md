@@ -1,3 +1,10 @@
+# 2026-12-01 传统 Vulkan 的 SMAA、SSAA、TAA 和 UnrealBloom
+
+- 418 条后处理差分记录与固定版 three.js 一致，本轮新增 188 条，覆盖相机抖动、采样权重、材质和目标顺序、清屏状态及资源释放。
+- Windows Vulkan 像素检查通过 Khronos 验证层。覆盖 SMAA 斜边混合、SSAA 部分像素覆盖、TAA 跨帧混色及累积上限、UnrealBloom 亮度阈值。SMAA 的 RGBA8 查找表与独立解码的参考散列一致。
+- Vulkan 的普通图片上传支持原生 RGBA8 图片记录的 6 参数 texImage2D 和 7 参数 texSubImage2D。命令测试覆盖尺寸、字节范围和翻转、预乘标记的传递。
+- 12 项 CTest 通过。审计共 1,251 项，扩展缺失 297 项，AST 解析错误为 0。日志位于 D:/Temp/surui/threecpp-four-passes-ctest.log 和 threecpp-four-passes-vvl.log。
+
 # 2026-12-01 传统 Vulkan 的景深、立方体贴图、故障、LUT 和像素化
 
 - 230 条后处理差分记录与固定版 three.js 一致，本轮新增 93 条。覆盖深度和法线覆盖材质、LUT 的纹理身份缓存、故障随机数顺序、立方体贴图的相机朝向、目标尺寸及资源释放。

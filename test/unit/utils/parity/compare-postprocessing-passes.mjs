@@ -445,6 +445,204 @@ suppliedLut.dispose();
     cube.dispose();
 }
 
+{
+    const SMAAPass = await load('SMAAPass');
+    const oldImage = globalThis.Image;
+    globalThis.Image = class Image {};
+    const pass = new SMAAPass();
+    if (oldImage === undefined) delete globalThis.Image;
+    else globalThis.Image = oldImage;
+    renderer.label = 'smaa';
+    const area = pass._areaTexture, search = pass._searchTexture;
+    const lookup = texture => [texture.name, texture.image.src.length, texture.magFilter, texture.minFilter,
+        texture.generateMipmaps, texture.flipY, texture.version];
+    rows.push(['smaa', 'lookup', lookup(area), lookup(search)]);
+    area.image.onload();
+    search.image.onload();
+    rows.push(['smaa', 'loaded', area.version, search.version]);
+    pass.setSize(12, 8);
+    const targets = [pass._edgesRT, pass._weightsRT];
+    const materials = [pass._materialEdges, pass._materialWeights, pass._materialBlend];
+    rows.push(['smaa', 'size', ...targets.map(target => [target.width, target.height,
+        target.depthBuffer, target.texture.type]), ...materials.map(material => material.uniforms.resolution.value.toArray())]);
+    renderer.render = quad => {
+        const { tDiffuse, tColor, tArea, tSearch } = quad.material.uniforms;
+        rows.push(['smaa', 'draw', tDiffuse.value.name, tColor?.value.name ?? null,
+            tArea?.value.name ?? null, tSearch?.value.name ?? null]);
+    };
+    pass.clear = true;
+    renderer.autoClear = true;
+    pass.render(renderer, write, read);
+    pass.renderToScreen = true;
+    pass.render(renderer, write, read);
+    [...targets, area, search, ...materials].forEach((resource, i) => track(resource, i));
+    pass.dispose();
+}
+
+{
+    const SSAARenderPass = await load('SSAARenderPass');
+    renderer.label = 'ssaa';
+    renderer.autoClear = true;
+    renderer.clearColor.setRGB(0.25, 0.5, 0.75);
+    renderer.clearAlpha = 0.75;
+    const scene = {};
+    const camera = new THREE.PerspectiveCamera();
+    const pass = new SSAARenderPass(scene, camera);
+    const material = pass._copyMaterial;
+    const uniforms = pass._copyUniforms;
+    pass.setSize(3, 4);
+    rows.push(['ssaa', 'defaults', pass.sampleLevel, pass.unbiased, pass.stencilBuffer,
+        pass.clearColor, pass.clearAlpha, pass.needsSwap, pass._sampleRenderTarget,
+        material.transparent, material.premultipliedAlpha, material.depthTest, material.depthWrite,
+        material.blending, material.uniforms === uniforms]);
+    pass.sampleLevel = 1;
+    pass.stencilBuffer = true;
+    pass.clearColor = new THREE.Color(0.5, 0.25, 0.125);
+    pass.clearAlpha = 0.5;
+    camera.setViewOffset(32, 16, 6, 3, 16, 8);
+    const view = () => {
+        const { enabled, fullWidth, fullHeight, offsetX, offsetY, width, height } = camera.view;
+        return [enabled, fullWidth, fullHeight, offsetX, offsetY, width, height];
+    };
+    renderer.render = (object, activeCamera) => {
+        if (object === scene) {
+            rows.push(['ssaa', 'scene', renderer.autoClear, activeCamera === camera, ...view()]);
+        } else {
+            rows.push(['ssaa', 'copy', renderer.autoClear, object.material === material,
+                uniforms.tDiffuse.value.name, uniforms.opacity.value]);
+        }
+    };
+    pass.render(renderer, write, read);
+    const target = pass._sampleRenderTarget;
+    rows.push(['ssaa', 'restored', ...view(), renderer.autoClear, rgba(renderer.clearColor), renderer.clearAlpha]);
+    rows.push(['ssaa', 'sample target', target.width, target.height, target.stencilBuffer, target.texture.type]);
+
+    pass.stencilBuffer = false;
+    pass.sampleLevel = -2;
+    pass.unbiased = false;
+    pass.renderToScreen = true;
+    camera.clearViewOffset();
+    pass.setSize(12, 6);
+    pass.render(renderer, write, read);
+    rows.push(['ssaa', 'reused', target === pass._sampleRenderTarget,
+        target.width, target.height, target.stencilBuffer, camera.view.enabled]);
+    target.addEventListener('dispose', () => rows.push(['ssaa', 'dispose', 'target']));
+    material.addEventListener('dispose', () => rows.push(['ssaa', 'dispose', 'material']));
+    const quad = pass._fsQuad, original = quad.dispose;
+    quad.dispose = function () { rows.push(['ssaa', 'dispose', 'quad']); return original.call(this); };
+    pass.dispose();
+    rows.push(['ssaa', 'disposed target', pass._sampleRenderTarget]);
+}
+
+{
+    const TAARenderPass = await load('TAARenderPass');
+    const scene = {};
+    const camera = { view: null };
+    const pass = new TAARenderPass(scene, camera);
+    const events = [];
+    let target;
+    camera.setViewOffset = (width, height, x, y) => events.push(['view', width, height, x, y]);
+    camera.clearViewOffset = () => events.push(['clear view']);
+    const taaRenderer = {
+        autoClear: true,
+        clearColor: new THREE.Color(0.25, 0.5, 0.75),
+        clearAlpha: 0.75,
+        setRenderTarget(value) { target = value.texture.name; },
+        clear() { events.push(['clear', target]); },
+        getClearColor(color) { return color.copy(this.clearColor); },
+        getClearAlpha() { return this.clearAlpha; },
+        setClearColor(color, alpha) { this.clearColor.set(color); this.clearAlpha = alpha; },
+        render(object) {
+            if (object === scene) events.push(['scene', target]);
+            else {
+                const { opacity, tDiffuse } = object.material.uniforms;
+                events.push(['copy', target, opacity.value, tDiffuse.value.name]);
+            }
+        },
+    };
+    rows.push(['taa', 'defaults', pass.sampleLevel, pass.accumulate, pass.accumulateIndex, pass._holdRenderTarget]);
+    const record = stage => {
+        pass.render(taaRenderer, write, read, 0.25);
+        rows.push(['taa', stage, pass.accumulateIndex, taaRenderer.autoClear,
+            rgba(taaRenderer.clearColor), taaRenderer.clearAlpha, events.splice(0)]);
+    };
+    pass.accumulate = true;
+    pass.sampleLevel = 1;
+    record('first');
+    record('second');
+    const sample = pass._sampleRenderTarget, hold = pass._holdRenderTarget;
+    rows.push(['taa', 'targets', sample.depthBuffer, hold.depthBuffer, sample.texture.type, hold.texture.type]);
+    pass.sampleLevel = 5;
+    record('finish');
+    record('complete');
+    pass.setSize(8, 4);
+    rows.push(['taa', 'resize', sample.width, sample.height, hold.width, hold.height]);
+    pass.accumulate = false;
+    pass.sampleLevel = 0;
+    record('fallback');
+    for (const [resource, label] of [[sample, 'sample'], [hold, 'hold'], [pass._copyMaterial, 'material']]) {
+        resource.addEventListener('dispose', () => rows.push(['taa', 'dispose', label]));
+    }
+    pass.dispose();
+    rows.push(['taa', 'disposed', pass._sampleRenderTarget === null, pass._holdRenderTarget === hold]);
+}
+
+{
+    const UnrealBloomPass = await load('UnrealBloomPass');
+    const resolution = new THREE.Vector2(31, 19);
+    const pass = new UnrealBloomPass(resolution, undefined, 0.25, 0.75);
+    const v2 = v => [v.x, v.y];
+    const shape = t => [t.width, t.height, t.texture.type, t.depthBuffer, t.texture.generateMipmaps];
+    const materialList = () => pass.separableBlurMaterials.map(m => [
+        m.defines.KERNEL_PAIRS, v2(m.uniforms.invSize.value),
+        Math.round(m.uniforms.centerWeight.value * 1e10),
+        ...m.uniforms.gaussianOffsets.value.map(v => Math.round(v * 1e10)),
+        ...m.uniforms.gaussianWeights.value.map(v => Math.round(v * 1e10))
+    ]);
+    renderer.label = 'unreal bloom';
+    rows.push([renderer.label, 'initial', pass.needsSwap, pass.strength, pass.radius, pass.threshold,
+        pass.resolution !== resolution, v2(pass.resolution), rgba(pass.clearColor), pass.nMips,
+        shape(pass.renderTargetBright), pass.renderTargetsHorizontal.map(shape), pass.renderTargetsVertical.map(shape),
+        pass.compositeMaterial.uniforms.bloomTintColors.value === pass.bloomTintColors,
+        pass.blendMaterial.premultipliedAlpha, pass.blendMaterial.transparent]);
+    rows.push([renderer.label, 'kernel', materialList()]);
+    pass.setSize(27, 13);
+    rows.push([renderer.label, 'size', shape(pass.renderTargetBright), pass.renderTargetsHorizontal.map(shape), materialList()]);
+    pass.strength = 0.5;
+    pass.radius = 0.125;
+    pass.threshold = 0.625;
+    renderer.state = { buffers: { stencil: { setTest(value) { rows.push([renderer.label, 'stencil', value]); } } } };
+    renderer.render = mesh => {
+        const m = mesh.material;
+        if (m === pass._basic) rows.push([renderer.label, 'background', m.map.name]);
+        else if (m === pass.materialHighPassFilter) rows.push([renderer.label, 'highpass',
+            m.uniforms.tDiffuse.value.name, m.uniforms.luminosityThreshold.value]);
+        else if (m === pass.compositeMaterial) rows.push([renderer.label, 'combine',
+            m.uniforms.bloomStrength.value, m.uniforms.bloomRadius.value,
+            ...[1, 2, 3, 4, 5].map(i => m.uniforms['blurTexture' + i].value.name)]);
+        else if (m === pass.blendMaterial) rows.push([renderer.label, 'blend', m.uniforms.tDiffuse.value.name]);
+        else rows.push([renderer.label, 'blur', m.uniforms.colorTexture.value.name,
+            m.uniforms.direction.value === UnrealBloomPass.BlurDirectionX ? 'X' : 'Y']);
+    };
+    pass.render(renderer, write, read, 0, true);
+    rows.push([renderer.label, 'restored', renderer.autoClear, rgba(renderer.clearColor), renderer.clearAlpha]);
+    pass.renderToScreen = true;
+    pass.render(renderer, write, read, 0, false);
+    for (const resource of [...pass.renderTargetsHorizontal, ...pass.renderTargetsVertical, pass.renderTargetBright])
+        track(resource, resource.texture.name);
+    pass.separableBlurMaterials.forEach((m, i) => track(m, 'blur' + i));
+    track(pass.materialHighPassFilter, 'highpass material');
+    track(pass.compositeMaterial, 'composite material');
+    track(pass.blendMaterial, 'blend material');
+    track(pass._basic, 'basic material');
+    const originalDispose = pass._fsQuad.dispose;
+    pass._fsQuad.dispose = function () {
+        rows.push([renderer.label, 'dispose', 'quad']);
+        return originalDispose.call(this);
+    };
+    pass.dispose();
+}
+
 if (probe === '--oracle-only') {
     console.log(JSON.stringify(rows));
 } else {

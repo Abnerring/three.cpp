@@ -4,6 +4,8 @@
 #include "materials/MeshBasicMaterial.h"
 #include "objects/Mesh.h"
 #include "core/JSGlobal.h"
+#include "core/JSJobs.h"
+#include "core/NativeArray.h"
 #include "postprocessing/AfterimagePass.h"
 #include "postprocessing/BloomPass.h"
 #include "postprocessing/BokehPass.h"
@@ -22,8 +24,12 @@
 #include "postprocessing/RenderPass.h"
 #include "postprocessing/RenderPixelatedPass.h"
 #include "postprocessing/SavePass.h"
+#include "postprocessing/SMAAPass.h"
+#include "postprocessing/SSAARenderPass.h"
+#include "postprocessing/TAARenderPass.h"
 #include "postprocessing/ShaderPass.h"
 #include "postprocessing/TexturePass.h"
+#include "postprocessing/UnrealBloomPass.h"
 #include "renderers/VulkanRenderer.h"
 #include "renderers/WebGLRenderTarget.h"
 #include "scenes/Scene.h"
@@ -521,6 +527,145 @@ void renderCubeTexture(bool validation) {
     for (const auto& message : gpu.getValidationMessages()) throw std::runtime_error(message);
 }
 
+void renderSmaa(bool validation) {
+    VulkanRenderer gpu({size, size, validation});
+    auto renderer = gpu.object();
+    renderer.set("outputColorSpace", LinearSRGBColorSpace);
+    const auto composer = nativeEffectComposerConstructor().construct({renderer});
+    const auto input = nativeShaderPassConstructor().construct({fields({
+        {"uniforms", fields({})},
+        {"vertexShader", "varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position, 1.0); }"},
+        {"fragmentShader", "varying vec2 vUv; void main() { gl_FragColor = vUv.x > 0.8 * vUv.y ? vec4(1,0,0,1) : vec4(0,0,1,1); }"}
+    })});
+    const auto pass = nativeSMAAPassConstructor().construct();
+    const auto area = pass.get("_areaTexture"), search = pass.get("_searchTexture");
+    require(area.get("version").strictEquals(0) && search.get("version").strictEquals(0),
+        "SMAA defers lookup texture uploads until the image load tasks");
+    require(drainHostTasks(2) == 2, "Both SMAA lookup image tasks ran");
+    const auto checkLookup = [](const JSValue& texture, int width, int height, std::uint32_t expected) {
+        const auto image = texture.get("image");
+        require(image.get("width").strictEquals(width) && image.get("height").strictEquals(height) &&
+                texture.get("version").strictEquals(1), "SMAA loads the expected lookup texture");
+        const auto rgba = std::get<Uint8Array>(NativeArray_detail::unwrap(image.get("data")).storage());
+        std::uint32_t hash = 2166136261u;
+        for (auto byte : rgba) hash = (hash ^ byte) * 16777619u;
+        // Reference hashes from the pinned PNGs decoded to RGBA8.
+        require(hash == expected, "SMAA lookup pixels match the upstream PNG");
+    };
+    checkLookup(area, 160, 560, 0x89bc3c65u);
+    checkLookup(search, 66, 33, 0xfb38e405u);
+    call(composer, "addPass", {input});
+    call(composer, "addPass", {pass});
+    call(composer, "render", {0.25});
+    const auto pixels = gpu.readPixels();
+    expectPixel(pixels, 2, blue);
+    expectPixel(pixels, 20, {255, 0, 0, 255});
+    bool hasBlendedEdge = false;
+    for (std::size_t i = 0; i < pixels.size(); i += 4) {
+        if (pixels[i] > 5 && pixels[i + 2] > 5) hasBlendedEdge = true;
+    }
+    require(hasBlendedEdge, "SMAA blends the diagonal edge");
+    require(call(call(renderer, "getContext"), "getError").strictEquals(0), "SMAA reported a GL error");
+    for (const auto& resource : {pass, input, composer}) call(resource, "dispose");
+    for (const auto& message : gpu.getValidationMessages()) throw std::runtime_error(message);
+}
+
+void renderSupersampling(bool validation) {
+    VulkanRenderer gpu({size, size, validation});
+    auto renderer = gpu.object();
+    renderer.set("outputColorSpace", LinearSRGBColorSpace);
+    const auto scene = makePlane(0xff0000, true);
+    const auto mesh = scene.get("children").get(JSValue(0));
+    mesh.get("position").set("x", -0.5 + 1.0 / size);
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+    camera.get("position").set("z", 3);
+    const auto composer = nativeEffectComposerConstructor().construct({renderer});
+    auto pass = nativeSSAARenderPassConstructor().construct({scene, camera, 0x0000ff, 1});
+    pass.set("sampleLevel", 1);
+    pass.set("unbiased", false);
+    call(composer, "addPass", {pass});
+    call(composer, "render", {0.25});
+    const auto pixels = gpu.readPixels();
+    expectPixel(pixels, 4, {255, 0, 0, 255});
+    expectPixel(pixels, size / 2, {128, 0, 128, 255});
+    expectPixel(pixels, 20, blue);
+    require(camera.get("view").get("enabled").strictEquals(false), "SSAA clears the jitter view");
+    require(call(call(renderer, "getContext"), "getError").strictEquals(0), "SSAA reported a GL error");
+    for (const auto& resource : {pass, composer}) call(resource, "dispose");
+    for (const auto& message : gpu.getValidationMessages()) throw std::runtime_error(message);
+}
+
+void renderTemporalSampling(bool validation) {
+    VulkanRenderer gpu({size, size, validation});
+    auto renderer = gpu.object();
+    renderer.set("outputColorSpace", LinearSRGBColorSpace);
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+    camera.get("position").set("z", 3);
+    // Overscan to avoid edge coverage variation while testing frame accumulation.
+    const auto fullScene = [](int color) {
+        auto scene = makePlane(color);
+        call(scene.get("children").get(JSValue(0)).get("scale"), "setScalar", {2});
+        return scene;
+    };
+    const auto composer = nativeEffectComposerConstructor().construct({renderer});
+    auto pass = nativeTAARenderPassConstructor().construct({fullScene(0xff0000), camera});
+    pass.set("sampleLevel", 4);
+    pass.set("unbiased", false);
+    pass.set("accumulate", true);
+    const auto copy = nativeShaderPassConstructor().construct({CopyShader::nativeCopyShader().get("CopyShader")});
+    call(composer, "addPass", {pass});
+    call(composer, "addPass", {copy});
+    call(composer, "render", {0.25});
+    expectPixel(gpu.readPixels(), size / 2, {255, 0, 0, 255});
+    require(pass.get("accumulateIndex").strictEquals(16), "TAA accumulates 16 samples per frame");
+
+    pass.set("scene", fullScene(0x00ff00));
+    call(composer, "render", {0.25});
+    expectPixel(gpu.readPixels(), size / 2, {128, 128, 0, 255});
+    require(pass.get("accumulateIndex").strictEquals(32), "TAA completes its jitter pattern");
+
+    pass.set("scene", fullScene(0x0000ff));
+    call(composer, "render", {0.25});
+    expectPixel(gpu.readPixels(), size / 2, {128, 128, 0, 255});
+    pass.set("sampleLevel", 0);
+    pass.set("accumulate", false);
+    call(composer, "render", {0.25});
+    expectPixel(gpu.readPixels(), size / 2, blue);
+    require(pass.get("accumulateIndex").strictEquals(-1), "TAA resets after fallback to SSAA");
+    require(call(call(renderer, "getContext"), "getError").strictEquals(0), "TAA reported a GL error");
+    for (const auto& resource : {copy, pass, composer}) call(resource, "dispose");
+    for (const auto& message : gpu.getValidationMessages()) throw std::runtime_error(message);
+}
+
+void renderUnrealBloom(bool validation) {
+    VulkanRenderer gpu({size, size, validation});
+    auto renderer = gpu.object();
+    renderer.set("outputColorSpace", LinearSRGBColorSpace);
+    renderer.set("autoClear", false);
+    const auto composer = nativeEffectComposerConstructor().construct({renderer});
+    const auto input = nativeShaderPassConstructor().construct({fields({
+        {"uniforms", fields({})},
+        {"vertexShader", "void main() { gl_Position = vec4(position, 1.0); }"},
+        {"fragmentShader", "void main() { gl_FragColor = vec4(0.25, 0.25, 0.25, 1.0); }"}
+    })});
+    auto bloom = nativeUnrealBloomPassConstructor().construct({JSValue{}, 0.5, 0, 0.75});
+    call(composer, "addPass", {input});
+    call(composer, "addPass", {bloom});
+
+    call(composer, "render", {0.25});
+    expectPixel(gpu.readPixels(), size / 2, {64, 64, 64, 255});
+
+    bloom.set("threshold", 0.1);
+    call(composer, "render", {0.25});
+    const auto pixels = gpu.readPixels();
+    const auto offset = (size / 2 * size + size / 2) * 4;
+    require(pixels.at(offset) > 80 && pixels.at(offset) == pixels.at(offset + 1) &&
+            pixels.at(offset) == pixels.at(offset + 2), "UnrealBloom composites the bright pixels");
+    require(call(call(renderer, "getContext"), "getError").strictEquals(0), "UnrealBloom reported a GL error");
+    for (const auto& resource : {bloom, input, composer}) call(resource, "dispose");
+    for (const auto& message : gpu.getValidationMessages()) throw std::runtime_error(message);
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -540,6 +685,10 @@ int main(int argc, char** argv) {
         renderPixelation(validation);
         renderGlitch(validation);
         renderCubeTexture(validation);
+        renderSmaa(validation);
+        renderSupersampling(validation);
+        renderTemporalSampling(validation);
+        renderUnrealBloom(validation);
         std::cout << "Vulkan EffectComposer scenarios passed\n";
     } catch (const std::exception& error) {
         std::cerr << "Vulkan EffectComposer failed: " << error.what() << '\n';
