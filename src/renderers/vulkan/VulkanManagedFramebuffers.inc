@@ -347,7 +347,7 @@ void requireTypedFramebuffer(){
 unsigned managedFramebufferDepthBits(){
     const auto handle=managedTextureCommands->boundFramebuffer(0x8ca9);
     if(handle.isNull()){
-        switch(depthFormat){case VK_FORMAT_D16_UNORM:case VK_FORMAT_D16_UNORM_S8_UINT:return 16;case VK_FORMAT_X8_D24_UNORM_PACK32:case VK_FORMAT_D24_UNORM_S8_UINT:return 24;case VK_FORMAT_UNDEFINED:case VK_FORMAT_S8_UINT:return 0;default:return 32;}
+        switch(screenDepthFormat){case VK_FORMAT_D16_UNORM:case VK_FORMAT_D16_UNORM_S8_UINT:return 16;case VK_FORMAT_X8_D24_UNORM_PACK32:case VK_FORMAT_D24_UNORM_S8_UINT:return 24;case VK_FORMAT_UNDEFINED:case VK_FORMAT_S8_UINT:return 0;default:return 32;}
     }
     const auto fb=std::dynamic_pointer_cast<ManagedFramebufferStorage>(managedTextureCommands->framebufferStorage(handle));
     if(!fb)return 0;const auto depth=fb->depth();if(!depth)return 0;
@@ -357,7 +357,7 @@ unsigned managedFramebufferDepthBits(){
 }
 unsigned managedFramebufferStencilBits(){
     const auto handle=managedTextureCommands->boundFramebuffer(0x8ca9);
-    if(handle.isNull())return depthStencilAspects(depthFormat)&VK_IMAGE_ASPECT_STENCIL_BIT?8:0;
+    if(handle.isNull())return depthStencilAspects(screenDepthFormat)&VK_IMAGE_ASPECT_STENCIL_BIT?8:0;
     const auto fb=std::dynamic_pointer_cast<ManagedFramebufferStorage>(managedTextureCommands->framebufferStorage(handle));
     const auto stencil=fb?fb->stencil():nullptr;
     if(!stencil)return 0;
@@ -861,22 +861,36 @@ std::uint32_t blitManagedFramebuffer(const VulkanTextureCommands::Blit& blit){
     const auto commandScreenColor = screen ? managedScreenColor(*screen) : ManagedTransferColor{};
     const bool initializeScreen=copyColor&&screen&&!(screen->initializedLayers&1u);
     if(initializeScreen){
-        if(!screen->screenColorInitialized)managedTransferColorBarrier(commandBufferForBlit,commandScreenColor,
-            VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,0,
-            managedTransferAttachmentAccess,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,managedTransferAttachmentStage);
-        if(!screen->screenDepthInitialized)managedFramebufferBarrier(screen->depth.image,VK_IMAGE_ASPECT_DEPTH_BIT,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
-            0,VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-            VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,0,0,commandBufferForBlit);
-        VkRenderPassBeginInfo pass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-        pass.renderPass=renderPassFor(screen->colorFormat);pass.framebuffer=screen->framebuffer;
-        pass.renderArea.extent={screen->width,screen->height};
-        api.vkCmdBeginRenderPass(commandBufferForBlit,&pass,VK_SUBPASS_CONTENTS_INLINE);
-        VkClearAttachment clear[2]{};clear[0].aspectMask=VK_IMAGE_ASPECT_COLOR_BIT;clear[1].aspectMask=VK_IMAGE_ASPECT_DEPTH_BIT;
-        clear[1].clearValue.depthStencil.depth=reversedDepth?0.f:1.f;
-        VkClearRect rectangle{};rectangle.rect=pass.renderArea;rectangle.layerCount=1;
-        api.vkCmdClearAttachments(commandBufferForBlit,screen->screenColorInitialized?1:2,
-            screen->screenColorInitialized?clear+1:clear,1,&rectangle);
-        api.vkCmdEndRenderPass(commandBufferForBlit);
+        std::array<VkClearAttachment, 2> clears{};
+        std::uint32_t clearCount = 0;
+        if (!screen->screenColorInitialized) {
+            managedTransferColorBarrier(commandBufferForBlit, commandScreenColor,
+                VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0,
+                managedTransferAttachmentAccess, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, managedTransferAttachmentStage);
+            clears[clearCount++].aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+        }
+        const auto aspects = depthStencilAspects(screen->depthAttachmentFormat);
+        if (aspects && !screen->screenDepthInitialized) {
+            managedFramebufferBarrier(screen->depth.image, aspects, VK_IMAGE_LAYOUT_UNDEFINED,
+                VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0,
+                VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,
+                0, 0, commandBufferForBlit);
+            auto& clear = clears[clearCount++];
+            clear.aspectMask = aspects;
+            clear.clearValue.depthStencil = {reversedDepth ? 0.f : 1.f, 0};
+        }
+        if (clearCount) {
+            VkRenderPassBeginInfo pass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+            pass.renderPass = renderPassFor(screen->colorFormat, screen->depthAttachmentFormat);
+            pass.framebuffer = screen->framebuffer;
+            pass.renderArea.extent = {screen->width, screen->height};
+            api.vkCmdBeginRenderPass(commandBufferForBlit, &pass, VK_SUBPASS_CONTENTS_INLINE);
+            const VkClearRect rectangle{pass.renderArea, 0, 1};
+            api.vkCmdClearAttachments(commandBufferForBlit, clearCount, clears.data(), 1, &rectangle);
+            api.vkCmdEndRenderPass(commandBufferForBlit);
+        }
     }
     constexpr auto shaderStage=managedTransferShaderStage;
     constexpr auto transferStage=managedTransferStage;

@@ -165,7 +165,9 @@ JSValue managedNativeGL(const std::string& name,const std::vector<JSValue>& args
     if(name=="getContextAttributes") {
         auto result=JSValue::object();
         managedOwn(result,"alpha",managedContextAlpha);managedOwn(result,"premultipliedAlpha",managedPremultipliedAlpha);
-        managedOwn(result,"depth",true);managedOwn(result,"stencil",false);managedOwn(result,"antialias",false);
+        managedOwn(result,"depth",true);
+        managedOwn(result,"stencil",(depthStencilAspects(screenDepthFormat) & VK_IMAGE_ASPECT_STENCIL_BIT) != 0);
+        managedOwn(result,"antialias",false);
         return result;
     }
     if(name=="getShaderPrecisionFormat") {

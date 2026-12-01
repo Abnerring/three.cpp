@@ -1452,6 +1452,177 @@ void runFirstRenderTargetDepthInitialization(WebGPURenderer& renderer) {
     renderer.setRenderTarget(previousTarget, previousFace, previousMip);
 }
 
+void expectFramebufferCopyFormatMismatch(WebGPURenderer& renderer, const JSValue& destination, const char* message) {
+    const auto previousConsole = ThreeUtils::getConsoleFunction();
+    const auto diagnostic = JSValue::object();
+    ThreeUtils::setConsoleFunction(JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+        if (args.size() >= 2 && args[0].strictEquals("error") && args[1].toString().find("format") != std::string::npos) {
+            auto state = captures[0];
+            state.set("formatMismatch", true);
+        }
+        return {};
+    }, {diagnostic}));
+    try {
+        renderer.copyFramebufferToTexture(destination);
+    } catch (...) {
+        ThreeUtils::setConsoleFunction(previousConsole);
+        throw;
+    }
+    ThreeUtils::setConsoleFunction(previousConsole);
+    require(diagnostic.get("formatMismatch").strictEquals(true), message);
+}
+
+void runDefaultFramebufferStencil(bool validation) {
+    VulkanRendererParameters parameters{size, size, validation};
+    parameters.stencil = true;
+    WebGPURenderer renderer(parameters);
+    await(renderer.init());
+    auto& backend = renderer.vulkanBackend();
+    require(!validation || backend.getInfo().validationEnabled, "Khronos validation layer was not enabled");
+
+    auto runtime = renderer.object();
+    runtime.set("autoClear", false);
+    renderer.setClearDepth(.625);
+    renderer.setClearStencil(0xa0);
+    require(renderer.getClearStencil() == 0xa0, "Clear stencil getter lost its reference value");
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
+    call(camera.get("position"), "set", {.1, 0, 4});
+    const auto vec4 = nativeTSLBase().get("vec4");
+    const auto half = nativePlaneGeometryConstructor().construct({1, 2});
+    const auto full = nativePlaneGeometryConstructor().construct({2, 2});
+    const auto writer = quad(half, vec4.call({}, {1, 1, 1, 1}), -.4, 2, 0);
+    auto writerMaterial = writer.get("material");
+    writerMaterial.set("colorWrite", false);
+    writerMaterial.set("stencilWrite", true);
+    writerMaterial.set("stencilFunc", AlwaysStencilFunc);
+    writerMaterial.set("stencilRef", 0x05);
+    writerMaterial.set("stencilWriteMask", 0x0f);
+    writerMaterial.set("stencilZPass", ReplaceStencilOp);
+    const auto writerScene = nativeSceneConstructor().construct();
+    call(writerScene, "add", {writer});
+
+    const auto expectScreen = [&](RGB left, RGB right, const char* message) {
+        const auto pixels = backend.readPixels();
+        expectPixel(pixels, size / 4, left, message);
+        expectPixel(pixels, size * 3 / 4, right, message);
+    };
+
+    const auto probe = [&](Args color, int reference, int compareMask, bool depthTest, double z, int order) {
+        const auto mesh = quad(full, vec4.call({}, color), .1, z, order);
+        auto material = mesh.get("material");
+        material.set("depthTest", depthTest);
+        material.set("depthWrite", false);
+        material.set("stencilWrite", true);
+        material.set("stencilFunc", EqualStencilFunc);
+        material.set("stencilRef", reference);
+        material.set("stencilFuncMask", compareMask);
+        material.set("stencilWriteMask", 0);
+        return mesh;
+    };
+    const auto maskScene = nativeSceneConstructor().construct();
+    // The writer preserves the high bits of 0xa0, leaving 0xa5 on the left and 0xa0 on the right.
+    call(maskScene, "add", {probe({1, 0, 0, 1}, 0xa5, 0xff, false, 0, 0),
+                            probe({0, 0, 1, 1}, 0xb0, 0x0f, false, 0, 1)});
+
+    const auto depthProbe = nativeSceneConstructor().construct();
+    call(depthProbe, "add", {quad(full, vec4.call({}, {0, 1, 0, 1}), .1, 1, 0)});
+
+    auto packed = nativeDepthTextureConstructor().construct({size, size, UnsignedInt248Type});
+    packed.set("format", DepthStencilFormat);
+    auto targetOptions = JSValue::object();
+    targetOptions.set("depthTexture", packed);
+    targetOptions.set("stencilBuffer", true);
+    const auto copyTarget = nativeRenderTargetConstructor().construct({size, size, targetOptions});
+    const auto expectCopyTarget = [&](RGB left, RGB right, const char* message) {
+        const auto width = static_cast<unsigned>(copyTarget.get("width").toNumber());
+        const auto height = static_cast<unsigned>(copyTarget.get("height").toNumber());
+        const auto expect = [&](unsigned x, RGB expected) {
+            const auto bytes = await(renderer.readRenderTargetPixelsAsync(copyTarget, x, height / 2, 1, 1));
+            require(bytes.get("length").strictEquals(4), "Unexpected packed depth-stencil copy readback length");
+            for (std::size_t channel = 0; channel < expected.size(); ++channel)
+                require(bytes.get(JSValue(channel)).strictEquals(expected[channel]), message);
+        };
+        expect(width / 4, left);
+        expect(width * 3 / 4, right);
+    };
+    const auto zeroScene = nativeSceneConstructor().construct();
+    const auto zeroDepth = quad(half, vec4.call({}, {0, 1, 0, 1}), .6, 3, 1);
+    zeroDepth.get("material").set("depthFunc", EqualDepth);
+    // Red on the left requires stencil zero. Green on the right requires depth exactly zero.
+    call(zeroScene, "add", {probe({1, 0, 0, 1}, 0, 0xff, false, 0, 0), zeroDepth});
+    const auto expectColdCopy = [&](const char* message) {
+        runtime.set("autoClear", false);
+        renderer.setRenderTarget(copyTarget);
+        renderer.clear();
+        renderer.setRenderTarget(nullptr);
+        renderer.copyFramebufferToTexture(packed);
+        renderer.setRenderTarget(copyTarget);
+        renderer.render(zeroScene, camera);
+        expectCopyTarget(red, green, message);
+        renderer.setRenderTarget(nullptr);
+    };
+    expectColdCopy("Cold default framebuffer copy overwrites nonzero depth and stencil with zeros");
+
+    renderer.clear();
+    renderer.render(writerScene, camera);
+    expectScreen(black, black, "Stencil writer must obey the color write mask");
+    renderer.render(maskScene, camera);
+    expectScreen(red, blue, "Default stencil reference, read mask and write mask");
+
+    renderer.setRenderTarget(copyTarget);
+    renderer.clear();
+    renderer.setRenderTarget(nullptr);
+    renderer.copyFramebufferToTexture(packed);
+    const auto gl = call(backend.object(), "getContext");
+    if (call(gl, "getParameter", {gl.get("DEPTH_BITS")}).strictEquals(32)) {
+        // depth24plus-stencil8 and depth32float-stencil8 share D32S8 storage on this device.
+        auto floatPacked = nativeDepthTextureConstructor().construct({size, size, FloatType});
+        floatPacked.set("format", DepthStencilFormat);
+        auto floatOptions = JSValue::object();
+        floatOptions.set("depthTexture", floatPacked);
+        floatOptions.set("stencilBuffer", true);
+        renderer.setRenderTarget(nativeRenderTargetConstructor().construct({size, size, floatOptions}));
+        renderer.clear();
+        expectFramebufferCopyFormatMismatch(renderer, packed, "Packed D32S8 copies must compare logical depth types");
+    }
+    renderer.setRenderTarget(copyTarget);
+    renderer.render(maskScene, camera);
+    expectCopyTarget(red, blue, "Packed framebuffer copy transfers the stencil values");
+    renderer.render(depthProbe, camera);
+    expectCopyTarget(red, green, "Packed framebuffer copy transfers the depth values");
+
+    renderer.setRenderTarget(nullptr);
+    renderer.setClearStencil(0x32);
+    renderer.clearStencil();
+    expectScreen(red, blue, "Manual stencil clear preserves the default color");
+    renderer.render(depthProbe, camera);
+    expectScreen(red, green, "Manual stencil clear preserves the default depth");
+
+    runtime.set("autoClear", true);
+    runtime.set("autoClearColor", false);
+    runtime.set("autoClearDepth", false);
+    runtime.set("autoClearStencil", false);
+    renderer.setClearStencil(0x76);
+    const auto keepScene = nativeSceneConstructor().construct();
+    call(keepScene, "add", {probe({1, 1, 0, 1}, 0x32, 0xff, false, 0, 0)});
+    renderer.render(keepScene, camera);
+    expectScreen(yellow, yellow, "Disabled automatic stencil clear retains the manually cleared stencil");
+
+    runtime.set("autoClearStencil", true);
+    const auto clearScene = nativeSceneConstructor().construct();
+    call(clearScene, "add", {probe({0, 1, 0, 1}, 0x76, 0xff, true, 1.5, 0)});
+    renderer.render(clearScene, camera);
+    expectScreen(yellow, green, "Automatic stencil-only clear preserves default color and depth");
+
+    constexpr unsigned resizedWidth = 32, resizedHeight = 24;
+    backend.setSize(resizedWidth, resizedHeight);
+    require(backend.getWidth() == resizedWidth && backend.getHeight() == resizedHeight,
+            "The default framebuffer must change size before testing the replacement attachment");
+    call(copyTarget, "setSize", {resizedWidth, resizedHeight});
+    expectColdCopy("Resized default framebuffer copy overwrites nonzero depth and stencil with zeros");
+    for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
+}
+
 void runMultisampledRenderTargetStore(WebGPURenderer& renderer) {
     const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
     call(camera.get("position"), "set", {.1, 0, 4});
@@ -2145,23 +2316,7 @@ void runDefaultDepthFramebufferCopies(WebGPURenderer& renderer) {
         mesh.get("position").set("z", 2.5);
         renderer.setRenderTarget(floatDepth);
         renderer.render(scene, camera);
-        const auto previousConsole = ThreeUtils::getConsoleFunction();
-        const auto diagnostic = JSValue::object();
-        ThreeUtils::setConsoleFunction(JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
-            if (args.size() >= 2 && args[0].strictEquals("error") && args[1].toString().find("format") != std::string::npos) {
-                auto state = captures[0];
-                state.set("formatMismatch", true);
-            }
-            return {};
-        }, {diagnostic}));
-        try {
-            renderer.copyFramebufferToTexture(copy);
-        } catch (...) {
-            ThreeUtils::setConsoleFunction(previousConsole);
-            throw;
-        }
-        ThreeUtils::setConsoleFunction(previousConsole);
-        require(diagnostic.get("formatMismatch").strictEquals(true), "Copying depth32float to depth24plus must report a format mismatch");
+        expectFramebufferCopyFormatMismatch(renderer, copy, "Copying depth32float to depth24plus must report a format mismatch");
         expectCopy(sources[order.back()].expected, "Incompatible float depth must preserve the cached default depth");
     };
     exercise({0, 1, 2});
@@ -2419,6 +2574,7 @@ void run(bool validation) {
     runFramebufferCopies(renderer, camera);
     runDefaultDepthFramebufferCopies(renderer);
     runColdDefaultFramebufferDepthCopy(validation);
+    runDefaultFramebufferStencil(validation);
     runMultisampledFramebufferDepthCopy(renderer);
     for (const std::uint32_t samples : {0u, 4u}) {
         runFramebufferCopyToDepthAttachment(renderer, samples);

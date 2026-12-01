@@ -304,6 +304,7 @@ static std::uint32_t nodeDepthAttachmentFormat(const JSValue& texture) {
 }
 
 std::uint32_t nodeDepthStorageFormat(std::uint32_t format) const {
+    if (format == 0x88f0 && packedNodeDepthFormat == VK_FORMAT_D32_SFLOAT_S8_UINT) return 0x8cad;
     return format == 0x81a6 && depthFormat == VK_FORMAT_D32_SFLOAT ? 0x8cacu : format;
 }
 
@@ -1280,7 +1281,9 @@ void copyNodeFramebufferToTexture(const JSValue& target, const VulkanNodeRender:
             sourceSamples = sourceTexture->samples;
         }
     } else {
-        sourceFormat = depth ? depthFormat : sourceSurface->colorFormat;
+        sourceFormat = depth ? sourceSurface->depthAttachmentFormat : sourceSurface->colorFormat;
+        if (depth && (depthStencilAspects(sourceFormat) & VK_IMAGE_ASPECT_STENCIL_BIT))
+            sourceDepthType = UnsignedInt248Type;
         sourceImage = depth ? sourceSurface->depth.image : sourceSurface->color.image;
         sourceWidth = sourceSurface->width;
         sourceHeight = sourceSurface->height;
@@ -1535,6 +1538,50 @@ TextureRef nodeTextureBinding(const JSValue& texture, VkDescriptorType kind,
     throw std::invalid_argument("Vulkan node texture does not match its reflected descriptor kind");
 }
 
+std::optional<VkStencilOpState> nodeStencilState(const JSValue& material) const {
+    if (!(activeDepthStencilAttachments() & VK_IMAGE_ASPECT_STENCIL_BIT) || !material.isObject() ||
+        !material.get("stencilWrite").strictEquals(true)) return {};
+
+    const auto unsignedValue = [&](const char* name, std::uint32_t fallback) {
+        const auto value = material.get(name);
+        if (value.isUndefined()) return fallback;
+        const auto number = std::trunc(value.toNumber());
+        if (!std::isfinite(number) || number < 0 || number > UINT32_MAX)
+            throw JSTypeError(std::string("WebGPURenderer: Invalid ") + name);
+        return std::uint32_t(number);
+    };
+    const auto operation = [&](const char* name) {
+        const auto value = material.get(name);
+        if (value.isUndefined()) return VK_STENCIL_OP_KEEP;
+        if (value.type() == JSValue::Type::Number) {
+            const auto number = value.toNumber();
+            if (number >= 0 && number <= UINT32_MAX && std::trunc(number) == number) {
+                if (const auto result = managedStencilOperation(std::uint32_t(number))) return *result;
+            }
+        }
+        ThreeUtils::error({"WebGPURenderer: Invalid stencil operation.", value});
+        return VK_STENCIL_OP_KEEP;
+    };
+    auto compare = VK_COMPARE_OP_ALWAYS;
+    const auto func = material.get("stencilFunc");
+    if (!func.isUndefined()) {
+        const auto number = func.type() == JSValue::Type::Number ? func.toNumber() : -1;
+        if (number >= NeverStencilFunc && number <= AlwaysStencilFunc && std::trunc(number) == number)
+            compare = managedTextureCompare(number);
+        else
+            ThreeUtils::error({"WebGPURenderer: Invalid stencil function.", func});
+    }
+    return VkStencilOpState{
+        .failOp = operation("stencilFail"),
+        .passOp = operation("stencilZPass"),
+        .depthFailOp = operation("stencilZFail"),
+        .compareOp = compare,
+        .compareMask = unsignedValue("stencilFuncMask", 0xffu) & 0xffu,
+        .writeMask = unsignedValue("stencilWriteMask", 0xffu) & 0xffu,
+        .reference = unsignedValue("stencilRef", 0) & 0xffu
+    };
+}
+
 void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::PassState& pass) {
     if (!command.instanceCount) return;
     if (rendering || recording || computing || disposing)
@@ -1711,12 +1758,15 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::P
             if (texture.texture.isHostObject("three.Texture")) addTexture(texture, nodeGraphicsTexture(texture.texture));
         }
         if (command.mode == 2) throw std::invalid_argument("WebGPU node graphics has no line-loop topology");
+        snapshot.nodeStencil = nodeStencilState(command.material);
         managedProgramDescriptors(snapshot, *draw);
         const auto pipeline = managedProgramPipeline(snapshot, *draw->gpu, command.mode, vertexBindings, vertexAttributes);
         managedProgramPrepared.push_back(draw);
         for (const auto& buffer : draw->buffers) buffer->usedEpoch = recordingEpoch;
         applyViewportAndScissor(true, command.viewport ? &*command.viewport : nullptr);
         api.vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        if (snapshot.nodeStencil)
+            api.vkCmdSetStencilReference(commandBuffer, VK_STENCIL_FACE_FRONT_AND_BACK, snapshot.nodeStencil->reference);
         // Reapply the renderer pass value because each draw records a new Vulkan pass.
         auto blendConstants = pass.blendConstants;
         if (command.material.isObject() && command.material.get("blending").strictEquals(CustomBlending)) {

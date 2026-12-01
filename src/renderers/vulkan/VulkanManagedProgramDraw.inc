@@ -30,6 +30,7 @@ struct ManagedProgramDrawSnapshot {
     std::map<VulkanProgramUniforms::Key, BufferRef> storage;
     std::map<VulkanProgramUniforms::Key, StorageImage> storageImages;
     std::vector<VkPipelineColorBlendAttachmentState> nodeBlends;
+    std::optional<VkStencilOpState> nodeStencil;
 };
 struct ManagedProgramPrepared {
     std::shared_ptr<VulkanProgramCommands::LinkedProgram> program;
@@ -154,6 +155,7 @@ VkPipeline stencilClearPipeline(ManagedStencilClearGpu& gpu) {
     return pipeline;
 }
 void clearManagedStencilMasked(std::uint32_t stencil, std::uint32_t writeMask) {
+    if (!(activeDepthStencilAttachments() & VK_IMAGE_ASPECT_STENCIL_BIT)) return;
     const auto rectangle = scissorRectangle();
     if (!rectangle.extent.width || !rectangle.extent.height) return;
     auto& gpu = stencilClearResources();
@@ -447,7 +449,7 @@ static VkFormat managedFloatVertexFormat(unsigned components) {
     default: throw std::invalid_argument("Invalid managed floating vertex shape");
     }
 }
-static VkStencilOp managedStencilOperation(std::uint32_t operation) {
+static std::optional<VkStencilOp> managedStencilOperation(std::uint32_t operation) {
     switch (operation) {
     case 0: return VK_STENCIL_OP_ZERO;
     case 0x1e00: return VK_STENCIL_OP_KEEP;
@@ -457,12 +459,15 @@ static VkStencilOp managedStencilOperation(std::uint32_t operation) {
     case 0x150a: return VK_STENCIL_OP_INVERT;
     case 0x8507: return VK_STENCIL_OP_INCREMENT_AND_WRAP;
     case 0x8508: return VK_STENCIL_OP_DECREMENT_AND_WRAP;
-    default: throw std::logic_error("Invalid managed stencil operation");
+    default: return std::nullopt;
     }
 }
 static VkStencilOpState managedStencilFace(const NativeStencilState& state) {
-    return {managedStencilOperation(state.fail), managedStencilOperation(state.pass),
-        managedStencilOperation(state.depthFail), managedTextureCompare(state.func),
+    const auto fail = managedStencilOperation(state.fail);
+    const auto pass = managedStencilOperation(state.pass);
+    const auto depthFail = managedStencilOperation(state.depthFail);
+    if (!fail || !pass || !depthFail) throw std::logic_error("Invalid managed stencil operation");
+    return {*fail, *pass, *depthFail, managedTextureCompare(state.func),
         state.compareMask & 0xffu, state.writeMask & 0xffu,
         std::uint32_t(std::clamp(state.reference, 0, 255))};
 }
@@ -478,7 +483,8 @@ VkPipeline managedProgramPipeline(const ManagedProgramDrawSnapshot& draw, Manage
     raster.depthBiasConstantFactor = float(state.polygonOffsetUnits);
     raster.depthBiasSlopeFactor = float(state.polygonOffsetFactor);
     VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-    const bool hasDepth = !active->managedAttachment || (active->managedDepthAttachments & VK_IMAGE_ASPECT_DEPTH_BIT);
+    const auto depthAspects = activeDepthStencilAttachments();
+    const bool hasDepth = (depthAspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
     depth.depthTestEnable = hasDepth && state.depthTest;
     depth.depthWriteEnable = hasDepth && state.depthWrite;
     VkPipelineColorBlendAttachmentState blend{};
@@ -498,7 +504,7 @@ VkPipeline managedProgramPipeline(const ManagedProgramDrawSnapshot& draw, Manage
             VK_COMPARE_OP_LESS_OR_EQUAL, VK_COMPARE_OP_GREATER, VK_COMPARE_OP_NOT_EQUAL,
             VK_COMPARE_OP_GREATER_OR_EQUAL, VK_COMPARE_OP_ALWAYS};
         depth.depthCompareOp = compare[state.nativeDepthFunc - 0x0200];
-        if (state.nativeStencilTest && (active->managedDepthAttachments & VK_IMAGE_ASPECT_STENCIL_BIT)) {
+        if (state.nativeStencilTest && (depthAspects & VK_IMAGE_ASPECT_STENCIL_BIT)) {
             depth.stencilTestEnable = VK_TRUE;
             depth.front = managedStencilFace(state.nativeStencilFront);
             depth.back = managedStencilFace(state.nativeStencilBack);
@@ -521,6 +527,10 @@ VkPipeline managedProgramPipeline(const ManagedProgramDrawSnapshot& draw, Manage
         const bool clockwise = draw.frontFaceCW != (backSide && draw.nodeCoordinates);
         raster.frontFace = clockwise ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
         depth.depthCompareOp = depthCompare(state.depthFunc, draw.reversed);
+        if (draw.nodeStencil) {
+            depth.stencilTestEnable = VK_TRUE;
+            depth.front = depth.back = *draw.nodeStencil;
+        }
     }
     auto blends = state.nativeGL ? std::vector(managedColorOutputCount(), blend) : draw.nodeBlends;
     bool hasBlendedAttachment = false;
@@ -558,7 +568,8 @@ VkPipeline managedProgramPipeline(const ManagedProgramDrawSnapshot& draw, Manage
     if (depth.stencilTestEnable) {
         for (const auto& stencil : {depth.front, depth.back}) {
             add(stencil.failOp); add(stencil.passOp); add(stencil.depthFailOp); add(stencil.compareOp);
-            add(stencil.compareMask); add(stencil.writeMask); add(stencil.reference);
+            add(stencil.compareMask); add(stencil.writeMask);
+            if (state.nativeGL) add(stencil.reference);
         }
     }
     add(color.attachmentCount);
@@ -581,9 +592,9 @@ VkPipeline managedProgramPipeline(const ManagedProgramDrawSnapshot& draw, Manage
     VkPipelineMultisampleStateCreateInfo multisample{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     multisample.rasterizationSamples = active->samples;
     constexpr VkDynamicState dynamicStates[]{VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,
-        VK_DYNAMIC_STATE_BLEND_CONSTANTS};
+        VK_DYNAMIC_STATE_BLEND_CONSTANTS, VK_DYNAMIC_STATE_STENCIL_REFERENCE};
     VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-    dynamic.dynamicStateCount = state.nativeGL ? 2 : 3;
+    dynamic.dynamicStateCount = state.nativeGL ? 2 : draw.nodeStencil ? 4 : 3;
     dynamic.pDynamicStates = dynamicStates;
     VkGraphicsPipelineCreateInfo create{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
     create.stageCount = std::uint32_t(stages.size()); create.pStages = stages.data();

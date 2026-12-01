@@ -1059,7 +1059,7 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     object_.set("_activeCubeFace", 0);
     object_.set("_activeMipmapLevel", 0);
     object_.set("alpha", parameters.alpha);
-    object_.set("stencil", false);
+    object_.set("stencil", backend ? VulkanNodeRender::defaultStencil(*backend) : parameters.stencil);
     object_.set("reversedDepthBuffer", false);
     object_.set("_clearDepth", 1);
     object_.set("_clearStencil", 0);

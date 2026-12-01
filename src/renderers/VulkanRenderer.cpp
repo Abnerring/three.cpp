@@ -203,7 +203,7 @@ void check(VkResult result, const char* operation) {
                         vkAllocateCommandBuffers) X(vkFreeCommandBuffers) X(vkResetCommandBuffer) X(vkBeginCommandBuffer)  \
                         X(vkEndCommandBuffer) X(vkCmdPipelineBarrier) X(vkCmdBeginRenderPass)      \
                             X(vkCmdEndRenderPass) X(vkCmdClearAttachments) X(vkCmdSetViewport)     \
-                                X(vkCmdSetScissor) X(vkCmdSetBlendConstants)                       \
+                                X(vkCmdSetScissor) X(vkCmdSetBlendConstants) X(vkCmdSetStencilReference) \
                                 X(vkCmdBindPipeline) X(vkCmdBindVertexBuffers)                     \
                                     X(vkCmdBindIndexBuffer) X(vkCmdPushConstants) X(vkCmdDraw)     \
                                         X(vkCmdDrawIndexed) X(vkCmdCopyImageToBuffer)              \
@@ -448,6 +448,8 @@ struct VulkanRenderer::Impl {
         }
     }
     VkFormat depthFormat = VK_FORMAT_UNDEFINED;
+    VkFormat packedNodeDepthFormat = VK_FORMAT_UNDEFINED;
+    VkFormat screenDepthFormat = VK_FORMAT_UNDEFINED;
     VkRenderPass renderPass = VK_NULL_HANDLE;
     std::map<std::vector<std::uint32_t>, VkRenderPass> targetRenderPasses;
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
@@ -533,6 +535,7 @@ struct VulkanRenderer::Impl {
         VkSampler sampler = VK_NULL_HANDLE;
         Image color, depth;
         VkFormat colorFormat = VK_FORMAT_R8G8B8A8_UNORM;
+        VkFormat depthAttachmentFormat = VK_FORMAT_UNDEFINED;
         VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
         VkFramebuffer framebuffer = VK_NULL_HANDLE;
         VkImageView faceView = VK_NULL_HANDLE;
@@ -1365,6 +1368,20 @@ struct VulkanRenderer::Impl {
         }
         if (depthFormat == VK_FORMAT_UNDEFINED)
             throw std::runtime_error("No supported Vulkan depth attachment format");
+        for (const auto format : {VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT}) {
+            VkFormatProperties properties{};
+            api.vkGetPhysicalDeviceFormatProperties(physicalDevice, format, &properties);
+            constexpr VkFormatFeatureFlags required = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+                VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+                VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+            if ((properties.optimalTilingFeatures & required) == required) {
+                packedNodeDepthFormat = format;
+                break;
+            }
+        }
+        if (parameters.stencil && packedNodeDepthFormat == VK_FORMAT_UNDEFINED)
+            throw std::runtime_error("No supported Vulkan depth-stencil attachment format");
+        screenDepthFormat = parameters.stencil ? packedNodeDepthFormat : depthFormat;
         VkCommandPoolCreateInfo poolCreate{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         poolCreate.queueFamilyIndex = queueFamily;
         poolCreate.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -1438,7 +1455,7 @@ struct VulkanRenderer::Impl {
                   "vkCreateSampler(pmrem)");
         }
         // Exercise the per target builder once so it cannot rot unnoticed.
-        spareTarget = createGpuTarget(4, 4, 1);
+        spareTarget = createGpuTarget(4, 4, 1, VK_FORMAT_R8G8B8A8_UNORM, depthFormat);
         createPmremPipeline(VK_FORMAT_R8G8B8A8_UNORM);
         // Blur program: same construction path, its own reflected layout.
         const auto blurVertexWords = readShader("pmrem_blur.vert.spv");
@@ -2834,7 +2851,7 @@ struct VulkanRenderer::Impl {
         check(api.vkCreateImageView(device, &view, nullptr, &replacementView), "vkCreateImageView(face)");
         const VkImageView attachments[] = {replacementView, active->depth.view};
         VkFramebufferCreateInfo create{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-        create.renderPass = renderPassFor(active->colorFormat);
+        create.renderPass = activeRenderPass();
         create.attachmentCount = 2;
         create.pAttachments = attachments;
         create.width = width;
@@ -2856,7 +2873,7 @@ struct VulkanRenderer::Impl {
     std::shared_ptr<GpuTarget> createGpuTarget(std::uint32_t targetWidth,
                                               std::uint32_t targetHeight,
                                               std::uint32_t targetLayerCount,
-                                              VkFormat colorFormat = VK_FORMAT_R8G8B8A8_UNORM) {
+                                              VkFormat colorFormat, VkFormat targetDepthFormat) {
         auto target = std::shared_ptr<GpuTarget>(new GpuTarget{}, [this](GpuTarget* value) {
             destroyGpuTarget(*value);
             delete value;
@@ -2865,19 +2882,20 @@ struct VulkanRenderer::Impl {
         target->height = targetHeight;
         target->layers = targetLayerCount;
         target->colorFormat = colorFormat;
+        target->depthAttachmentFormat = targetDepthFormat;
         validateColorStorage(colorFormat, targetWidth, targetHeight, targetLayerCount);
         try {
         createImage(target->color, colorFormat,
                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                     VK_IMAGE_ASPECT_COLOR_BIT, targetLayerCount, targetWidth, targetHeight);
-        createImage(target->depth, depthFormat,
+        createImage(target->depth, targetDepthFormat,
                     VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                         VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                    VK_IMAGE_ASPECT_DEPTH_BIT, 1, targetWidth, targetHeight);
+                    depthStencilAspects(targetDepthFormat), 1, targetWidth, targetHeight);
         const VkImageView views[] = {target->color.view, target->depth.view};
         VkFramebufferCreateInfo create{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
-        create.renderPass = renderPassFor(colorFormat);
+        create.renderPass = renderPassFor(colorFormat, targetDepthFormat);
         create.attachmentCount = 2;
         create.pAttachments = views;
         create.width = targetWidth;
@@ -2914,8 +2932,10 @@ struct VulkanRenderer::Impl {
         if (newWidth > properties.limits.maxFramebufferWidth ||
             newHeight > properties.limits.maxFramebufferHeight)
             throw std::invalid_argument("Renderer dimensions exceed Vulkan device limits");
+        const auto targetDepthFormat = renderTarget ? depthFormat : screenDepthFormat;
         if (active && newWidth == active->width && newHeight == active->height &&
-            layers == active->layers && active->colorFormat == colorFormat) {
+            layers == active->layers && active->colorFormat == colorFormat &&
+            active->depthAttachmentFormat == targetDepthFormat) {
             width = newWidth;
             height = newHeight;
             const auto bytes = static_cast<VkDeviceSize>(width) * height * colorPixelBytes(colorFormat);
@@ -2927,7 +2947,7 @@ struct VulkanRenderer::Impl {
             return;
         }
         check(api.vkDeviceWaitIdle(device), "vkDeviceWaitIdle");
-        auto replacement = createGpuTarget(newWidth, newHeight, layers, colorFormat);
+        auto replacement = createGpuTarget(newWidth, newHeight, layers, colorFormat, targetDepthFormat);
         Buffer replacementReadback;
         try { replacementReadback = createBuffer(static_cast<VkDeviceSize>(newWidth) * newHeight * colorPixelBytes(colorFormat),
                                                 VK_BUFFER_USAGE_TRANSFER_DST_BIT); }
@@ -2937,8 +2957,13 @@ struct VulkanRenderer::Impl {
         active = std::move(replacement);
         readback = replacementReadback;
     }
+    VkImageAspectFlags activeDepthStencilAttachments() const {
+        return active->managedAttachment ? active->managedDepthAttachments :
+            depthStencilAspects(active->depthAttachmentFormat);
+    }
     VkRenderPass activeRenderPass() {
-        return active->nativeRenderPass ? active->nativeRenderPass : renderPassFor(active->colorFormat);
+        return active->nativeRenderPass ? active->nativeRenderPass :
+            renderPassFor(active->colorFormat, active->depthAttachmentFormat);
     }
     VkRenderPass renderPassFor(VkFormat colorFormat) { return renderPassFor(colorFormat, depthFormat); }
     VkRenderPass renderPassFor(VkFormat colorFormat, VkFormat attachmentDepth,
@@ -3042,7 +3067,8 @@ struct VulkanRenderer::Impl {
             (std::uint64_t(fog) << 50) | (std::uint64_t(colorSize == 4) << 51);
         const std::string key = std::to_string(baseKey) + ":" + std::to_string(mapSize) + ":" +
             std::to_string(alphaSize) + ":" + std::to_string(mapUv) + ":" + std::to_string(alphaUv) + ":" +
-            std::to_string(active->colorFormat) + ":" + std::to_string(state.polygonOffset) + ":" +
+            std::to_string(active->colorFormat) + ":" + std::to_string(active->depthAttachmentFormat) + ":" +
+            std::to_string(state.polygonOffset) + ":" +
             std::to_string(state.polygonOffsetFactor) + ":" + std::to_string(state.polygonOffsetUnits);
         if (auto found = pipelines.find(key); found != pipelines.end())
             return found->second;
@@ -3136,7 +3162,7 @@ struct VulkanRenderer::Impl {
         create.pColorBlendState = &colorBlend;
         create.pDynamicState = &dynamic;
         create.layout = pipelineLayout;
-        create.renderPass = renderPassFor(active->colorFormat);
+        create.renderPass = activeRenderPass();
         VkPipeline result;
         check(api.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &create, nullptr, &result),
               "vkCreateGraphicsPipelines");
@@ -3527,6 +3553,7 @@ struct VulkanRenderer::Impl {
         const bool initializeAttachments = (active->initializedLayers & (1u << activeCubeFace)) == 0;
         const bool initializeColor = initializeAttachments && !(activeCubeFace == 0 && active->screenColorInitialized);
         const bool initializeDepthLayout = initializeAttachments && !(activeCubeFace == 0 && active->screenDepthInitialized);
+        const auto depthAspects = depthStencilAspects(active->depthAttachmentFormat);
         const bool zeroDepth = depthInitialization == DepthInitialization::Zero;
         const bool initializeDepth = zeroDepth ? initializeDepthLayout : initializeAttachments;
         if (initializeColor) {
@@ -3537,7 +3564,7 @@ struct VulkanRenderer::Impl {
                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, activeCubeFace);
         }
         if (initializeDepthLayout) {
-            imageBarrier(active->depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+            imageBarrier(active->depth.image, depthAspects, VK_IMAGE_LAYOUT_UNDEFINED,
                          VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0,
                          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
                              VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
@@ -3546,7 +3573,7 @@ struct VulkanRenderer::Impl {
                              VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT);
         }
         VkRenderPassBeginInfo render{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
-        render.renderPass = renderPassFor(active->colorFormat);
+        render.renderPass = activeRenderPass();
         render.framebuffer = active->layers > 1 && active->faceFramebuffer ? active->faceFramebuffer : active->framebuffer;
         render.renderArea.extent = {active->width, active->height};
         api.vkCmdBeginRenderPass(commandBuffer, &render, VK_SUBPASS_CONTENTS_INLINE);
@@ -3556,7 +3583,9 @@ struct VulkanRenderer::Impl {
         // separately so a first scissored clear cannot expose undefined pixels.
         if (initializeAttachments)
             clearAttachments(initializeColor, initializeDepth, Color(0, 0, 0), 0, false, false,
-                             zeroDepth ? std::optional(0.f) : std::nullopt);
+                             zeroDepth ? std::optional(0.f) : std::nullopt,
+                             initializeDepthLayout && (depthAspects & VK_IMAGE_ASPECT_STENCIL_BIT) ?
+                                 std::optional(0u) : std::nullopt);
         clearAttachments(clearColorAttachment, clearDepthAttachment, color, alpha, srgb);
         applyViewportAndScissor();
     }
@@ -3588,7 +3617,7 @@ struct VulkanRenderer::Impl {
             else
                 appendColor(0, active->colorFormat);
         }
-        const auto depthAspects = active->managedAttachment ? active->managedDepthAspects : depthStencilAspects(depthFormat);
+        const auto depthAspects = activeDepthStencilAttachments();
         const bool clearDepth = clearDepthAttachment && (depthAspects & VK_IMAGE_ASPECT_DEPTH_BIT);
         const bool clearStencil = nativeStencilClear && (depthAspects & VK_IMAGE_ASPECT_STENCIL_BIT);
         if (active->depth.image && (clearDepth || clearStencil)) {
@@ -3714,6 +3743,10 @@ void VulkanNodeRender::begin(VulkanRenderer& renderer, PassState& pass, bool col
 void VulkanNodeRender::clear(VulkanRenderer& renderer, const JSValue& target, bool color, bool depth, bool stencil,
                             const std::array<double, 4>& clearColor, double clearDepth, std::uint32_t clearStencil) {
     renderer.impl->clearNodeRenderTarget(target, color, depth, stencil, clearColor, clearDepth, clearStencil);
+}
+
+bool VulkanNodeRender::defaultStencil(const VulkanRenderer& renderer) {
+    return renderer.impl->depthStencilAspects(renderer.impl->screenDepthFormat) & VK_IMAGE_ASPECT_STENCIL_BIT;
 }
 
 VulkanNodeRender::FramebufferCopy VulkanNodeRender::prepareFramebufferCopy(

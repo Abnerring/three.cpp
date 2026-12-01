@@ -220,6 +220,8 @@ void nativeQueriesAndDrawBufferMask(bool validation){
     std::cout<<"nativeQueriesAndDrawBufferMask"<<std::endl;VulkanRenderer renderer({64,64,validation});Validation layer(renderer,validation);linear(renderer);
     auto facade=renderer.object();const auto view=camera(),gl=call(facade,"getContext"),rt=target();
     const auto query=[&](unsigned name){return call(gl,"getParameter",{name});};
+    require(call(gl,"getContextAttributes").get("stencil").strictEquals(false) && query(0x0d57).strictEquals(0),
+        "the default context reports no stencil attribute or screen stencil bits");
     bind(facade,rt);render(renderer,scene({mesh(paint(0xff0000))}),view);
     const auto framebuffer=query(0x8ca6);
     require(!framebuffer.isNull()&&query(0x8ca6).sameValue(framebuffer)&&query(0x8caa).sameValue(framebuffer),"public draw/read framebuffer queries return the exact source target handle");
@@ -251,6 +253,25 @@ void nativeQueriesAndDrawBufferMask(bool validation){
     call(gl,"drawBuffers",{list({0x0405})});require(query(0x8825).strictEquals(0x0405),"screen draw buffer restores BACK");
     render(renderer,scene({mesh(paint(0x0000ff))}),view);expect(renderer,{0,0,255},"screen color writes recover after restoring BACK");
     require(call(gl,"getError").strictEquals(0),"legal framebuffer queries and read/draw buffer commands leave no GL error");layer.verify();
+}
+void contextStencilAndFramebufferBits(bool validation){
+    VulkanRendererParameters parameters{64,64,validation};
+    parameters.stencil = true;
+    VulkanRenderer renderer(parameters);
+    Validation layer(renderer,validation);
+    const auto facade = renderer.object(), gl = call(facade,"getContext");
+    const auto check = [&](int expectedBits){
+        require(call(gl,"getContextAttributes").get("stencil").strictEquals(true),
+            "the requested context stencil attribute persists across framebuffer bindings");
+        require(call(gl,"getParameter",{gl.get("STENCIL_BITS")}).strictEquals(expectedBits),
+            "STENCIL_BITS reports the precision of the bound draw framebuffer");
+    };
+    check(8);
+    bind(facade,target());
+    check(0);
+    bind(facade);
+    check(8);
+    layer.verify();
 }
 JSValue lodMaterial(JSValue texture,double level){
     auto uniforms=JSValue::object(),sampler=JSValue::object(),lod=JSValue::object(),options=JSValue::object();sampler.set("value",texture);lod.set("value",level);
@@ -504,6 +525,7 @@ int main(int argc,char** argv){
         defaultsAndSampling(validation);depthAttachments(validation);quadrantOrientation(validation);viewportScissorAndStateOrder(validation);
         resizeAndDisposeIdentity(validation);callbacksKeepTargetSwitches(validation);sceneCallbacksSwitchBeforeClear(validation);sameFrameReuseAndRetirement(validation);feedbackErrorsAndRecovery(validation);
         nativeQueriesAndDrawBufferMask(validation);activeMipUsesScratchFramebuffer(validation);incompleteFramebufferNoOpAndRecovery(validation);
+        contextStencilAndFramebufferBits(validation);
         fragmentCoordinatesAndDerivativeGoldens(validation);nativeFramebufferCompletenessBoundaries(validation);typedEntrypointsRejectRawFramebuffer(validation);crossMipFeedbackRangeAndPixels(validation);
         reducedColorFormatGoldens(validation);typedViewportPreservesCanonicalSurfaceSize(validation);
         std::cout<<"managed render targets assertions="<<assertions<<" renders="<<images<<" validation_requested="<<validationRequested<<" validation_enabled="<<validationEnabled<<" validation_messages="<<validationMessages<<'\n';

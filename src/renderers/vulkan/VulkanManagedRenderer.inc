@@ -159,7 +159,8 @@ void initializeManagedRenderer() {
         {"morphtargets",managedMorphtargets->object()},{"uniformsGroups",managedUniformsGroups->object()},
         {"geometries",geometries->object()},{"attributes",managedAttributes},
         {"bufferRenderer",managedBufferRenderer->object()},{"indexedBufferRenderer",managedIndexedBufferRenderer->object()},
-        {"getDFGLUT",nativeGetDFGLUTFunction()},{"_height",height},{"_width",width},{"canvas",managedGLCanvas},{"stencil",false}})
+        {"getDFGLUT",nativeGetDFGLUTFunction()},{"_height",height},{"_width",width},{"canvas",managedGLCanvas},
+        {"stencil",bool(depthStencilAspects(screenDepthFormat) & VK_IMAGE_ASPECT_STENCIL_BIT)}})
         managedOwn(bindings, name, value);
     managedScenePipeline = nativeWebGLRendererScenePipeline(bindings);
     managedViewport=managedCell("_viewport");
