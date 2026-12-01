@@ -1055,6 +1055,219 @@ void generateNodeStorageMipmaps(TextureResource& texture) {
     texture.storageMipmapsDirty = false;
 }
 
+VulkanNodeRender::FramebufferCopy prepareNodeFramebufferCopy(
+    JSValue texture, const JSValue& target, std::array<std::uint32_t, 4> rectangle) {
+    const bool framebuffer = texture.isObject() && texture.get("isFramebufferTexture").strictEquals(true);
+    const bool depth = texture.isObject() && texture.get("isDepthTexture").strictEquals(true);
+    if (!framebuffer && !depth)
+        throw std::invalid_argument("copyFramebufferToTexture requires a FramebufferTexture or DepthTexture");
+    ensureBoundTarget();
+    auto entry = nodeDataTexture(texture);
+    const auto version = texture.get("version").toNumber();
+    const bool generate = texture.get("generateMipmaps").strictEquals(true);
+    if (!entry->image || entry->version != version) {
+        if (!entry->depthImage.isUndefined())
+            throw std::invalid_argument("Copying to an attached Vulkan DepthTexture requires a separate destination");
+        if (framebuffer) {
+            const auto type = target.isObject() ? target.get("texture").get("type") : JSValue(UnsignedByteType);
+            texture.set("type", type);
+        }
+        const auto image = texture.get("image");
+        auto config = depth ? managedTextureFormat(nodeDepthAttachmentFormat(texture)) : TextureConfig{};
+        if (depth && config.format == VK_FORMAT_X8_D24_UNORM_PACK32 &&
+            (!target.isObject() || !target.get("depthTexture").isObject())) {
+            // WebGPU's default depth24plus format does not prescribe the physical representation.
+            const auto implicitFormat = target.isObject() ? active->managedDepthFormat : depthFormat;
+            if (implicitFormat == VK_FORMAT_D32_SFLOAT || implicitFormat == VK_FORMAT_D16_UNORM)
+                config.format = implicitFormat;
+        }
+        if (framebuffer) {
+            config.format = target.isObject() ? active->managedColors.front().format : active->colorFormat;
+            config.type = texture.get("type").toNumber();
+        }
+        config.width = nodeTextureDimension(image.get("width"), maxTextureSize);
+        config.height = nodeTextureDimension(image.get("height"), maxTextureSize);
+        const auto mips = texture.get("mipmaps").length();
+        const auto maxLevels = std::uint32_t(std::bit_width(std::max(config.width, config.height)));
+        if (mips > maxLevels || (depth && (generate || mips > 1)))
+            throw std::invalid_argument("Unsupported framebuffer copy texture mip count");
+        config.levels = generate ? maxLevels : std::max(1u, mips);
+        config.mipFilter = config.levels > 1;
+        entry->image = createManagedTextureResource(config, {}, {}, {}, {});
+        entry->placeholder = false;
+        entry->version = version;
+    }
+    const auto image = entry->image;
+    return {rectangle, image, generate && image->config.levels > 1 &&
+        texture.get("mipmapsAutoUpdate").strictEquals(true)};
+}
+
+void copyNodeFramebufferToTexture(const JSValue& target, const VulkanNodeRender::FramebufferCopy& copy,
+                                  std::uint32_t layer, bool resolveColor) {
+    if (recording || rendering || computing || disposing)
+        throw std::logic_error("Cannot interrupt a Vulkan command recording to copy a framebuffer");
+    const auto destination = std::static_pointer_cast<TextureResource>(copy.destination);
+    const auto aspect = managedTextureAspect(destination->config.format);
+    const bool depth = aspect & VK_IMAGE_ASPECT_DEPTH_BIT;
+    const auto [x, y, copyWidth, copyHeight] = copy.rectangle;
+    ensureBoundTarget();
+    auto sourceSurface = active;
+    TextureRef sourceTexture;
+    std::shared_ptr<ManagedRenderbufferImage> sourceDepthBuffer;
+    VkImage sourceImage = VK_NULL_HANDLE;
+    VkFormat sourceFormat = VK_FORMAT_UNDEFINED;
+    auto sourceSamples = VK_SAMPLE_COUNT_1_BIT;
+    std::uint32_t sourceWidth = 0, sourceHeight = 0, sourceLayer = 0;
+    int sourceZ = 0;
+    bool sourceVolume = false;
+
+    if (target.isObject()) {
+        const auto entry = std::ranges::find_if(nodeRenderTargets, [&](const auto& candidate) {
+            return candidate.ownsDrawFramebuffer(nodeRenderFramebuffer);
+        });
+        if (entry == nodeRenderTargets.end())
+            throw std::logic_error("Missing Vulkan node framebuffer for texture copy");
+        if (depth) {
+            if (!entry->depthImage.isUndefined()) {
+                const auto storage = std::dynamic_pointer_cast<ManagedTextureStorage>(
+                    managedTextureCommands->storage(entry->depthImage));
+                sourceTexture = storage->resource;
+                sourceLayer = entry->useArrayDepth ? layer : 0;
+            } else {
+                auto buffer = entry->depth;
+                if (entry->useArrayDepth && layer) {
+                    const auto selected = entry->subresourceFramebuffers.find({0, layer});
+                    if (selected != entry->subresourceFramebuffers.end()) buffer = selected->second.depth;
+                    else buffer = {};
+                }
+                if (!buffer.isUndefined()) {
+                    const auto storage = std::dynamic_pointer_cast<ManagedRenderbufferStorage>(
+                        managedTextureCommands->renderbufferStorage(buffer));
+                    sourceDepthBuffer = storage->image;
+                    sourceFormat = sourceDepthBuffer->format;
+                    sourceImage = sourceDepthBuffer->image.image;
+                    sourceWidth = sourceDepthBuffer->width;
+                    sourceHeight = sourceDepthBuffer->height;
+                    sourceSamples = sourceDepthBuffer->samples;
+                }
+            }
+        } else {
+            if (resolveColor && entry->samples > 1) resolveNodeRenderColor(*entry);
+            const auto storage = std::dynamic_pointer_cast<ManagedTextureStorage>(
+                managedTextureCommands->storage(entry->images.front()));
+            const auto color = managedTransferTextureColor(*storage, 0, layer);
+            sourceTexture = color.texture;
+            sourceLayer = color.layer;
+            sourceZ = color.z;
+            sourceVolume = color.volume;
+        }
+        if (sourceTexture) {
+            sourceFormat = sourceTexture->config.format;
+            sourceImage = sourceTexture->image.image;
+            sourceWidth = sourceTexture->config.width;
+            sourceHeight = sourceTexture->config.height;
+            sourceSamples = sourceTexture->samples;
+        }
+    } else {
+        sourceFormat = depth ? depthFormat : sourceSurface->colorFormat;
+        sourceImage = depth ? sourceSurface->depth.image : sourceSurface->color.image;
+        sourceWidth = sourceSurface->width;
+        sourceHeight = sourceSurface->height;
+    }
+
+    if (!sourceImage || sourceFormat != destination->config.format) {
+        ThreeUtils::error({"Vulkan node framebuffer copy requires matching source and destination formats."});
+        return;
+    }
+    if (sourceSamples != destination->samples || sourceImage == destination->image.image)
+        throw std::invalid_argument("Invalid Vulkan node framebuffer copy sample count or image alias");
+    if (std::uint64_t(x) + copyWidth > sourceWidth || std::uint64_t(y) + copyHeight > sourceHeight ||
+        copyWidth > destination->config.width || copyHeight > destination->config.height)
+        throw std::out_of_range("Framebuffer copy rectangle exceeds its source or destination");
+    if (!copyWidth || !copyHeight) return;
+
+    const bool isScreen = !target.isObject();
+    const bool initialized = isScreen ? ((sourceSurface->initializedLayers & 1) || (!depth && sourceSurface->screenColorInitialized)) :
+        (!sourceDepthBuffer || sourceDepthBuffer->initialized);
+    // The default depth image is initialized by the first framebuffer pass.
+    if (isScreen && depth && !initialized) {
+        try {
+            beginFrame(false, false, activeClearColor, activeClearAlpha, false);
+            endFrame();
+        } catch (...) {
+            abortFrame();
+            throw;
+        }
+    }
+
+    constexpr auto shaderLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    constexpr auto readLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    constexpr auto writeLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
+    constexpr auto read = VK_ACCESS_TRANSFER_READ_BIT;
+    constexpr auto write = VK_ACCESS_TRANSFER_WRITE_BIT;
+    constexpr auto depthAccess = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
+    constexpr auto depthStages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+    const auto sourceLayout = sourceTexture ? shaderLayout :
+        depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    const auto sourceAccess = sourceTexture ? VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT :
+        depth ? depthAccess : managedTransferAttachmentAccess;
+    const auto sourceStages = sourceTexture ? nodeTextureShaderStages() | transfer :
+        depth ? depthStages : managedTransferAttachmentStage;
+    const auto shaderStages = nodeTextureShaderStages();
+    const auto commands = textureCommandBuffer;
+    check(api.vkResetCommandBuffer(commands, 0), "vkResetCommandBuffer(node framebuffer copy)");
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    check(api.vkBeginCommandBuffer(commands, &begin), "vkBeginCommandBuffer(node framebuffer copy)");
+    const auto transitionSource = [&](VkImageLayout oldLayout, VkImageLayout newLayout, VkAccessFlags src,
+                                       VkAccessFlags dst, VkPipelineStageFlags from, VkPipelineStageFlags to) {
+        managedFramebufferBarrier(sourceImage, aspect, oldLayout, newLayout, src, dst, from, to, 0, sourceLayer,
+                                  commands, sourceVolume ? VK_REMAINING_ARRAY_LAYERS : 1);
+    };
+    if (!initialized && !(isScreen && depth)) {
+        transitionSource(VK_IMAGE_LAYOUT_UNDEFINED, writeLayout, 0, write, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, transfer);
+        const VkImageSubresourceRange range{aspect, 0, 1, sourceLayer, 1};
+        if (depth) {
+            const VkClearDepthStencilValue zero{};
+            api.vkCmdClearDepthStencilImage(commands, sourceImage, writeLayout, &zero, 1, &range);
+        } else {
+            VkClearColorValue zero{};
+            zero.float32[3] = managedContextAlpha ? 0.f : 1.f;
+            api.vkCmdClearColorImage(commands, sourceImage, writeLayout, &zero, 1, &range);
+        }
+        transitionSource(writeLayout, readLayout, write, read, transfer, transfer);
+    } else {
+        transitionSource(sourceLayout, readLayout, sourceAccess, read, sourceStages, transfer);
+    }
+    managedFramebufferBarrier(destination->image.image, aspect, shaderLayout, writeLayout,
+        VK_ACCESS_SHADER_READ_BIT | write, write, shaderStages | transfer, transfer, 0, 0, commands);
+    std::array<VkImageCopy, 2> regions{};
+    std::uint32_t count = 0;
+    for (const auto plane : {VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_STENCIL_BIT}) {
+        if (!(aspect & plane)) continue;
+        auto& region = regions[count++];
+        region.srcSubresource = {VkImageAspectFlags(plane), 0, sourceLayer, 1};
+        region.srcOffset = {int(x), int(y), sourceZ};
+        region.dstSubresource = {VkImageAspectFlags(plane), 0, 0, 1};
+        region.extent = {copyWidth, copyHeight, 1};
+    }
+    api.vkCmdCopyImage(commands, sourceImage, readLayout, destination->image.image, writeLayout, count, regions.data());
+    managedFramebufferBarrier(destination->image.image, aspect, writeLayout, shaderLayout,
+        write, VK_ACCESS_SHADER_READ_BIT, transfer, shaderStages, 0, 0, commands);
+    transitionSource(readLayout, sourceLayout, read, sourceAccess, transfer, sourceStages);
+    check(api.vkEndCommandBuffer(commands), "vkEndCommandBuffer(node framebuffer copy)");
+    check(api.vkResetFences(device, 1, &textureFence), "vkResetFences(node framebuffer copy)");
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+    submit.commandBufferCount = 1;
+    submit.pCommandBuffers = &commands;
+    check(api.vkQueueSubmit(queue, 1, &submit, textureFence), "vkQueueSubmit(node framebuffer copy)");
+    check(api.vkWaitForFences(device, 1, &textureFence, VK_TRUE, UINT64_MAX), "vkWaitForFences(node framebuffer copy)");
+    if (sourceDepthBuffer) sourceDepthBuffer->initialized = true;
+    if (isScreen && !depth) sourceSurface->screenColorInitialized = true;
+    if (copy.generateMipmaps) generateNodeMipmaps(*destination, {}, 0);
+}
+
 void finishNodeRenderTarget(const JSValue& target, const VulkanNodeRender::PassState& pass, bool generateMipmaps) {
     if (!target.isObject()) return;
     const auto entry = std::ranges::find_if(nodeRenderTargets, [&](const auto& candidate) {
@@ -1176,6 +1389,7 @@ TextureRef nodeTextureBinding(const JSValue& texture, VkDescriptorType kind,
         const bool storage = isNodeStorageTexture(texture);
         if (!storage && (!texture.isObject() ||
             (!texture.get("isDataTexture").strictEquals(true) && !texture.get("isRenderTargetTexture").strictEquals(true) &&
+             !texture.get("isFramebufferTexture").strictEquals(true) &&
              !texture.get("isDepthTexture").strictEquals(true))))
             throw std::invalid_argument("Vulkan node texture binding requires a managed data, render target, or storage texture");
         snapshots.push_back({texture, nodeDataTexture(texture), {}, storage});
@@ -1189,6 +1403,7 @@ TextureRef nodeTextureBinding(const JSValue& texture, VkDescriptorType kind,
             if (state.storage) {
                 state.image = nodeStorageTextureImage(texture, *state.entry, true);
             } else if (texture.get("isRenderTargetTexture").strictEquals(true) ||
+                       texture.get("isFramebufferTexture").strictEquals(true) ||
                        texture.get("isDepthTexture").strictEquals(true)) {
                 state.image = state.entry->image;
                 if (!state.image)

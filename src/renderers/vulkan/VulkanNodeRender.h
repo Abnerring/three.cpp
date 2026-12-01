@@ -2,6 +2,7 @@
 
 #include "renderers/vulkan/VulkanCompute.h"
 #include <array>
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -28,6 +29,11 @@ struct VulkanNodeRender {
         std::array<float, 4> blendConstants{};
         bool multisampled = false;
         bool discardColor = false, discardDepth = false, discardStencil = false;
+    };
+    struct FramebufferCopy {
+        std::array<std::uint32_t, 4> rectangle;
+        std::shared_ptr<void> destination;
+        bool generateMipmaps = false;
     };
     struct Viewport {
         std::array<double, 4> rectangle;
@@ -57,6 +63,11 @@ struct VulkanNodeRender {
                       const JSValue& mrt, const std::array<double, 4>& clearColor);
     static void finish(VulkanRenderer& renderer, const JSValue& target, const PassState& pass,
                        bool generateMipmaps = true);
+    static FramebufferCopy prepareFramebufferCopy(VulkanRenderer& renderer, const JSValue& texture,
+                                                   const JSValue& renderTarget, std::array<std::uint32_t, 4> rectangle);
+    static void copyFramebufferToTexture(VulkanRenderer& renderer, const JSValue& renderTarget,
+                                         const FramebufferCopy& copy, std::uint32_t layer,
+                                         bool resolveColor);
     static JSValue readRenderTargetPixelsAsync(VulkanRenderer& renderer, const JSValue& target,
                                               std::uint32_t x, std::uint32_t y, std::uint32_t width,
                                               std::uint32_t height, std::uint32_t index, std::uint32_t face);

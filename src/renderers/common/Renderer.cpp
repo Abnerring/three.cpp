@@ -213,9 +213,14 @@ struct Renderer::State {
     };
 
     struct LayeredDraws {
+        struct CopyStage {
+            std::size_t drawCount;
+            VulkanNodeRender::FramebufferCopy copy;
+        };
         explicit LayeredDraws(std::uint32_t count) : layers(count) {}
         std::vector<std::vector<std::size_t>> layers;
         std::vector<PreparedDraw> draws;
+        std::vector<CopyStage> copies;
     };
 
     struct ViewState {
@@ -225,6 +230,48 @@ struct Renderer::State {
         std::optional<VulkanNodeRender::Viewport> viewport;
         std::optional<LayeredDraws> layered;
     };
+
+    struct RenderContext {
+        const RenderTargetSelection& target;
+        ViewState& views;
+        bool drawing = false;
+    };
+    RenderContext* currentRenderContext = nullptr;
+
+    void copyFramebufferToTexture(const JSValue& renderer, const JSValue& texture, const JSValue& rectangle) {
+        if (!backend || !renderer.get("_initialized").strictEquals(true))
+            throw std::logic_error("Renderer has not been initialized");
+        const auto area2 = rectangle.isObject() && rectangle.get("isVector2").strictEquals(true);
+        const auto area4 = rectangle.isObject() && rectangle.get("isVector4").strictEquals(true);
+        const auto whole = rectangle.isNull() || rectangle.isUndefined();
+        if (!whole && !area2 && !area4) {
+            ThreeUtils::error({"Renderer.copyFramebufferToTexture: Invalid rectangle."});
+            return;
+        }
+        const auto image = texture.get("image");
+        const auto dimension = [&](double value) {
+            return framebufferIndex(whole ? value : std::floor(value));
+        };
+        const std::array area{whole ? 0u : dimension(rectangle.get("x").toNumber()),
+            whole ? 0u : dimension(rectangle.get("y").toNumber()),
+            dimension(area4 ? rectangle.get("z").toNumber() : image.get("width").toNumber()),
+            dimension(area4 ? rectangle.get("w").toNumber() : image.get("height").toNumber())};
+        const auto current = currentRenderContext;
+        const auto selected = call(renderer, "getRenderTarget");
+        const RenderTargetSelection target = current ? current->target : RenderTargetSelection{
+            selected, call(renderer, "getMRT"), framebufferIndex(renderer.get("_activeCubeFace")),
+            framebufferIndex(renderer.get("_activeMipmapLevel"))};
+        target.bind(*backend);
+        auto copy = VulkanNodeRender::prepareFramebufferCopy(*backend, texture, target.target, area);
+        if (current && current->drawing && current->views.layered) {
+            auto& layered = *current->views.layered;
+            layered.copies.push_back({layered.draws.size(), std::move(copy)});
+        } else {
+            VulkanNodeRender::copyFramebufferToTexture(*backend, target.target, copy, 0,
+                current && current->drawing && target.face == 0 && target.mip == 0);
+        }
+        call(renderer.get("inspector"), "copyFramebufferToTexture", {texture});
+    }
 
     State(VulkanRendererParameters parameters, VulkanRenderer* backend) : parameters(parameters), backend(backend) {}
 
@@ -405,7 +452,8 @@ struct Renderer::State {
             };
             const auto cameras = arrayCamera ? camera.get("cameras") : JSValue{};
             if (views.layered) {
-                auto& [layers, draws] = *views.layered;
+                auto& layers = views.layered->layers;
+                auto& draws = views.layered->draws;
                 const auto objectLayers = object.get("layers");
                 if (cameras.length() != layers.size())
                     throw std::logic_error("Cannot change the number of array cameras while recording a layered render");
@@ -461,9 +509,11 @@ struct Renderer::State {
 
         struct Restore {
             State& state;
+            RenderContext* renderContext;
             JSValue renderId, renderer, material, camera, object, scene, compute;
             ~Restore() {
                 --state.renderDepth;
+                state.currentRenderContext = renderContext;
                 state.frame.renderId = renderId;
                 state.frame.renderer = renderer;
                 state.frame.material = material;
@@ -472,7 +522,7 @@ struct Renderer::State {
                 state.frame.scene = scene;
                 state.frame.compute = compute;
             }
-        } restore{*this, frame.renderId, frame.renderer, frame.material, frame.camera, frame.objectReference,
+        } restore{*this, currentRenderContext, frame.renderId, frame.renderer, frame.material, frame.camera, frame.objectReference,
                   frame.scene, frame.compute};
         const auto depth = renderDepth++;
         if (depth == renderLists.size()) renderLists.push_back(nativeRenderListsConstructor().construct());
@@ -489,6 +539,8 @@ struct Renderer::State {
         const RenderTargetSelection target{call(renderer, "getRenderTarget"), call(renderer, "getMRT"),
             framebufferIndex(renderer.get("_activeCubeFace")), framebufferIndex(renderer.get("_activeMipmapLevel"))};
         ViewState views;
+        RenderContext context{target, views};
+        currentRenderContext = &context;
         bool layeredDepth = false;
         double colorLayerCount = 1;
         if (arrayCamera) {
@@ -579,12 +631,14 @@ struct Renderer::State {
         VulkanNodeRender::PassState pass;
         const auto lights = list.get("lightsNode");
         const auto drawList = [&] {
+            context.drawing = true;
             for (const auto* bucket : {"opaque", "transparent"}) {
                 if (!renderer.get(bucket).strictEquals(true)) continue;
                 forEach(list.get(bucket), [&](const JSValue& item) {
                     drawObject(renderer, sceneRef, camera, item, lights, target, pass, views);
                 });
             }
+            context.drawing = false;
         };
         if (layeredDepth) {
             const auto layerCount = camera.get("cameras").length();
@@ -595,7 +649,7 @@ struct Renderer::State {
                 throw std::invalid_argument("ArrayCamera layered rendering requires one color attachment");
             views.layered.emplace(layerCount);
             // The layered path records each object once, then runs one pass per view.
-            auto& [layers, draws] = *views.layered;
+            auto& [layers, draws, copies] = *views.layered;
             try {
                 drawList();
                 for (std::uint32_t layer = 0; layer < layerCount; ++layer) {
@@ -609,10 +663,20 @@ struct Renderer::State {
                         views.viewport = VulkanNodeRender::Viewport{{viewport.x, viewport.y, viewport.z, viewport.w},
                                                                   views.minDepth, views.maxDepth};
                     }
-                    for (const auto index : layers[layer]) {
-                        draws[index].command.viewport = views.viewport;
-                        draws[index].submit(*backend, layerPass, layer);
+                    auto next = layers[layer].begin();
+                    const auto drawUpTo = [&](std::size_t drawCount) {
+                        while (next != layers[layer].end() && *next < drawCount) {
+                            auto& draw = draws[*next++];
+                            draw.command.viewport = views.viewport;
+                            draw.submit(*backend, layerPass, layer);
+                        }
+                    };
+                    for (const auto& stage : copies) {
+                        drawUpTo(stage.drawCount);
+                        VulkanNodeRender::copyFramebufferToTexture(*backend, target.target, stage.copy, layer,
+                            target.mip == 0);
                     }
+                    drawUpTo(draws.size());
                     VulkanNodeRender::finish(*backend, target.target, layerPass, layer + 1 == layerCount);
                 }
             } catch (...) {
@@ -626,6 +690,7 @@ struct Renderer::State {
             target.bind(*backend);
             VulkanNodeRender::finish(*backend, target.target, pass);
         }
+        currentRenderContext = restore.renderContext;
         frame.renderId = restore.renderId;
         call(sceneRef, "onAfterRender", {renderer, scene, camera, target.target});
         call(inspector, "finishRender", {timestamp});
@@ -924,7 +989,8 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     const auto token = JSValue::hostObject(weak, weak.get(), State::tokenType);
     for (const auto* name : {"init", "render", "compute", "computeAsync", "getArrayBufferAsync",
                              "setRenderTarget", "getRenderTarget", "getActiveCubeFace", "getActiveMipmapLevel", "hasCompatibility",
-                             "setMRT", "getMRT", "readRenderTargetPixelsAsync"}) {
+                             "setMRT", "getMRT", "getCanvasTarget", "getDrawingBufferSize",
+                             "copyFramebufferToTexture", "readRenderTargetPixelsAsync"}) {
         object_.set(name, JSValue::function(+[](const JSValue& renderer, const Args& args, const Args& c) -> JSValue {
             const auto method = c[1];
             if (method.strictEquals("init")) return State::init(renderer, c[0]);
@@ -936,6 +1002,13 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
             if (method.strictEquals("render"))
                 return state->render(renderer, argument(args, 0), argument(args, 1));
             if (method.strictEquals("getRenderTarget")) return renderer.get("_renderTarget");
+            if (method.strictEquals("getCanvasTarget")) return nullptr;
+            if (method.strictEquals("getDrawingBufferSize")) {
+                const auto result = argument(args, 0);
+                const auto width = state->backend ? state->backend->getWidth() : state->parameters.width;
+                const auto height = state->backend ? state->backend->getHeight() : state->parameters.height;
+                return call(result, "set", {width, height});
+            }
             if (method.strictEquals("getActiveCubeFace")) return renderer.get("_activeCubeFace");
             if (method.strictEquals("getActiveMipmapLevel")) return renderer.get("_activeMipmapLevel");
             if (method.strictEquals("hasCompatibility")) {
@@ -956,6 +1029,10 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
                 receiver.set("_mrt", argument(args, 0));
                 return renderer;
             }
+            if (method.strictEquals("copyFramebufferToTexture")) {
+                state->copyFramebufferToTexture(renderer, argument(args, 0), argument(args, 1, nullptr));
+                return {};
+            }
             if (method.strictEquals("readRenderTargetPixelsAsync")) {
                 try {
                     if (!state->backend || !renderer.get("_initialized").strictEquals(true))
@@ -971,7 +1048,8 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
             return state->readback(renderer, c[0], args);
         }, {token, name}, name, std::string_view(name) == "readRenderTargetPixelsAsync" ? 5 :
             std::string_view(name) == "render" ? 2 : name[0] == 'c' ||
-            std::string_view(name) == "getArrayBufferAsync" || std::string_view(name).starts_with("set") ? 1 : 0));
+            std::string_view(name) == "getArrayBufferAsync" || std::string_view(name) == "getDrawingBufferSize" ||
+            std::string_view(name).starts_with("set") ? 1 : 0));
     }
     for (const auto* name : {"currentColorSpace", "currentToneMapping", "currentSamples", "isOutputTarget"}) {
         JSPropertyDescriptor descriptor;
@@ -1023,6 +1101,10 @@ Renderer& Renderer::setMRT(JSValue mrt) {
 }
 
 JSValue Renderer::getMRT() const { return call(object_, "getMRT"); }
+
+void Renderer::copyFramebufferToTexture(JSValue texture, JSValue rectangle) {
+    call(object_, "copyFramebufferToTexture", {texture, rectangle});
+}
 
 JSValue Renderer::readRenderTargetPixelsAsync(JSValue target, std::uint32_t x, std::uint32_t y,
                                               std::uint32_t width, std::uint32_t height,

@@ -2870,7 +2870,8 @@ struct VulkanRenderer::Impl {
                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                     VK_IMAGE_ASPECT_COLOR_BIT, targetLayerCount, targetWidth, targetHeight);
-        createImage(target->depth, depthFormat, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+        createImage(target->depth, depthFormat,
+                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
                     VK_IMAGE_ASPECT_DEPTH_BIT, 1, targetWidth, targetHeight);
         const VkImageView views[] = {target->color.view, target->depth.view};
         VkFramebufferCreateInfo create{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
@@ -3696,6 +3697,16 @@ void VulkanNodeRender::finish(VulkanRenderer& renderer, const JSValue& target, c
 void VulkanNodeRender::begin(VulkanRenderer& renderer, PassState& pass, bool color, bool depth, bool stencil,
                             const JSValue& mrt, const std::array<double, 4>& clearColor) {
     renderer.impl->beginNodeRenderPass(pass, color, depth, stencil, mrt, clearColor);
+}
+
+VulkanNodeRender::FramebufferCopy VulkanNodeRender::prepareFramebufferCopy(
+    VulkanRenderer& renderer, const JSValue& texture, const JSValue& target, std::array<std::uint32_t, 4> rectangle) {
+    return renderer.impl->prepareNodeFramebufferCopy(texture, target, rectangle);
+}
+
+void VulkanNodeRender::copyFramebufferToTexture(VulkanRenderer& renderer, const JSValue& target,
+                                                 const FramebufferCopy& copy, std::uint32_t layer, bool resolveColor) {
+    renderer.impl->copyNodeFramebufferToTexture(target, copy, layer, resolveColor);
 }
 
 JSValue VulkanNodeRender::readRenderTargetPixelsAsync(VulkanRenderer& renderer, const JSValue& target,

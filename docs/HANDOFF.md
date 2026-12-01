@@ -1,3 +1,8 @@
+# 2026-12-01 现代 Vulkan 帧缓冲复制
+
+- 现代 Renderer 的 copyFramebufferToTexture 支持颜色和单采样深度。分层 ArrayCamera 按每个视图的绘制顺序重放复制，并保留请求当时的 mip 生成设置。
+- Windows GPU 像素、Khronos 同步验证和传统纹理复制回归通过。多采样深度复制、写入已用作附件的深度纹理及硬件多视图仍待补。
+
 # 2026-12-01 现代 Vulkan RenderTarget3D
 
 - 从固定版移植 managed 构造函数。现代 Vulkan 用同一个 3D 图像绘制指定 mip 和 Z 切片，支持多个颜色附件、从 mip 0 异步读回，以及 WGSL 纹理采样。默认同 mip 的切片共享深度。无显式深度纹理的目标调整尺寸时能释放并重建附件。

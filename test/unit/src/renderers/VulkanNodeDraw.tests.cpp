@@ -7,6 +7,7 @@
 #include "geometries/PlaneGeometry.h"
 #include "materials/nodes/MeshBasicNodeMaterial.h"
 #include "math/Vector4.h"
+#include "math/Vector2.h"
 #include "nodes/accessors/Camera.h"
 #include "nodes/accessors/CubeTextureNode.h"
 #include "nodes/accessors/Position.h"
@@ -32,6 +33,7 @@
 #include "scenes/Scene.h"
 #include "textures/DataTexture.h"
 #include "textures/DepthTexture.h"
+#include "textures/FramebufferTexture.h"
 
 #include <array>
 #include <chrono>
@@ -1688,6 +1690,93 @@ void runArrayCameraDepthLayers(WebGPURenderer& renderer, const JSValue& singleCa
     renderer.setRenderTarget(nullptr);
 }
 
+void runFramebufferCopies(WebGPURenderer& renderer, const JSValue& camera) {
+    const auto tsl = nativeTSLBase();
+    const auto vec4 = tsl.get("vec4");
+    const auto source = nativeRenderTargetConstructor().construct({16, 12});
+    const auto scene = nativeSceneConstructor().construct();
+    const auto geometry = nativePlaneGeometryConstructor().construct({1, 2});
+    call(scene, "add", {quad(geometry, vec4.call({}, {1, 0, 0, 1}), -.4, 0, 0),
+                        quad(geometry, vec4.call({}, {0, 1, 0, 1}), .6, 0, 1)});
+    renderer.setRenderTarget(source);
+    renderer.render(scene, camera);
+
+    const auto framebuffer = nativeFramebufferTextureConstructor().construct({4, 4});
+    renderer.copyFramebufferToTexture(framebuffer, nativeVector2Constructor().construct({10.8, 4.9}));
+    const auto sample = [&](const JSValue& node) {
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        material.set("fragmentNode", node);
+        renderer.setRenderTarget(nullptr);
+        renderer.render(textureScene(material), camera);
+        return renderer.vulkanBackend().readPixels();
+    };
+    const auto uv = tsl.get("vec2").call({}, {.5, .5});
+    const auto texture = nativeTextureNodeBinding("texture");
+    expectPixel(sample(texture.call({}, {framebuffer, uv})), 24, 24, green,
+                "Vector2 selects the copied origin and uses the destination size");
+
+    renderer.setRenderTarget(source);
+    renderer.copyFramebufferToTexture(framebuffer, nativeVector4Constructor().construct({2.2, 4.8, 4.7, 4.7}));
+    expectPixel(sample(texture.call({}, {framebuffer, uv})), 24, 24, red,
+                "Vector4 selects and floors the source rectangle");
+
+    const auto depth = nativeDepthTextureConstructor().construct({16, 12});
+    renderer.setRenderTarget(source);
+    renderer.copyFramebufferToTexture(depth);
+    const auto depthSample = texture.call({}, {depth, uv});
+    expectPixel(sample(vec4.call({}, {depthSample, 0, 0, 1})), 24, 24, {76, 0, 0},
+                "Framebuffer depth copy can be sampled without reading color", 1);
+}
+
+void runLayeredFramebufferCopy(WebGPURenderer& renderer, std::uint32_t samples) {
+    auto cameras = JSValue::array();
+    for (std::uint32_t layer = 0; layer < 2; ++layer) {
+        auto view = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
+        view.get("position").set("z", 4);
+        call(view, "updateMatrixWorld");
+        call(cameras, "push", {view});
+    }
+    const auto camera = nativeArrayCameraConstructor().construct({cameras});
+    auto options = JSValue::object();
+    options.set("depth", 2);
+    options.set("useArrayDepthTexture", true);
+    options.set("samples", samples);
+    options.set("storeMultisampledColorBuffer", false);
+    const auto target = nativeRenderTargetConstructor().construct({16, 12, options});
+    auto framebuffer = nativeFramebufferTextureConstructor().construct({4, 4});
+    framebuffer.set("minFilter", NearestMipmapNearestFilter);
+    const auto tsl = nativeTSLBase();
+    const auto index = tsl.get("float").call({}, {nativeCameraBinding("cameraIndex")});
+    const auto vec4 = tsl.get("vec4");
+    const auto geometry = nativePlaneGeometryConstructor().construct({1, 2});
+    const auto first = quad(geometry, vec4.call({}, {call(index, "oneMinus"), index, 0, 1}), -.5, 0, 0);
+    const auto sample = nativeTextureNodeBinding("textureLevel").call({}, {
+        framebuffer, tsl.get("vec2").call({}, {.5, .5}), 1});
+    auto second = quad(geometry, sample, .5, 0, 1);
+    const auto rectangle = nativeVector2Constructor().construct({2, 4});
+    auto counter = JSValue::object();
+    counter.set("copies", 0);
+    second.set("onBeforeRender", JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+        auto state = captures[2], texture = captures[0];
+        state.set("copies", state.get("copies").toNumber() + 1);
+        texture.set("generateMipmaps", true);
+        call(args[0], "copyFramebufferToTexture", {texture, captures[1]});
+        texture.set("generateMipmaps", false);
+        return {};
+    }, {framebuffer, rectangle, counter}));
+    const auto scene = nativeSceneConstructor().construct();
+    call(scene, "add", {first, second});
+    renderer.setRenderTarget(target, 1);
+    renderer.render(scene, camera);
+    for (std::uint32_t layer = 0; layer < 2; ++layer) {
+        const auto bytes = await(renderer.readRenderTargetPixelsAsync(target, 12, 6, 1, 1, 0, layer));
+        require(bytes.get(JSValue(layer)).strictEquals(255) && bytes.get(JSValue(1 - layer)).strictEquals(0),
+                "Each view samples its own preceding framebuffer copy, with mipmaps");
+    }
+    require(counter.get("copies").strictEquals(1), "A layered callback should record one framebuffer copy");
+    renderer.setRenderTarget(nullptr);
+}
+
 void runSrgbTextureNode(WebGPURenderer& renderer, const JSValue& camera) {
     const auto bytes = nativeGlobalBinding("Uint8Array").construct({4});
     setTexel(bytes, 0, {128, 64, 192});
@@ -1755,7 +1844,9 @@ void run(bool validation) {
     runLayeredRenderTargets(renderer, camera, 0);
     runLayeredRenderTargets(renderer, camera, 4);
     runVolumeRenderTargets(renderer, camera);
+    runFramebufferCopies(renderer, camera);
     for (const std::uint32_t samples : {0u, 4u}) {
+        runLayeredFramebufferCopy(renderer, samples);
         runArrayCameraDepthLayers(renderer, camera, samples, false);
         runArrayCameraDepthLayers(renderer, camera, samples, true);
     }

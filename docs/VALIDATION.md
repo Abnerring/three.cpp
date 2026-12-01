@@ -1,3 +1,8 @@
+# 2026-12-01 现代 Vulkan 帧缓冲复制
+
+- Windows GPU 像素覆盖默认帧缓冲的颜色与深度复制、矩形取整、分层 ArrayCamera 的复制顺序，以及四倍 MSAA 颜色解析和复制后的 mip 采样。
+- Khronos 同步验证、节点计算、传统纹理复制、渲染目标生命周期和 MRT 节点差分通过。
+
 # 2026-12-01 现代 Vulkan RenderTarget3D
 
 - Windows Vulkan GPU 验证不同 mip 和 Z 切片的绘制、多个颜色附件、mip 0 的异步切片读回，以及通过 WGSL 采样已绘制的非零 mip。覆盖切片越界、默认共享深度及调整目标尺寸。
