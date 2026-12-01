@@ -162,6 +162,14 @@ std::uint32_t framebufferIndex(const JSValue& value) {
     if (index > UINT32_MAX) throw JSRangeError("Invalid render target face or mip level");
     return static_cast<std::uint32_t>(index);
 }
+
+std::uint32_t stencilClearValue(const JSValue& value) {
+    const double number = value.toNumber();
+    if (!std::isfinite(number)) return 0;
+    constexpr double modulus = 4294967296.0;
+    const auto truncated = std::fmod(std::trunc(number), modulus);
+    return static_cast<std::uint32_t>(truncated < 0 ? truncated + modulus : truncated);
+}
 }
 
 struct Renderer::State {
@@ -170,6 +178,8 @@ struct Renderer::State {
     VulkanRendererParameters parameters;
     VulkanRenderer* backend;
     std::unique_ptr<VulkanRenderer> ownedBackend;
+    Color initialClearColor{0, 0, 0};
+    double initialClearAlpha;
     NodeFrame frame;
     JSWeakMap programs;
     JSWeakMap readbackTargets;
@@ -238,6 +248,39 @@ struct Renderer::State {
     };
     RenderContext* currentRenderContext = nullptr;
 
+    const Color& getClearColor() const { return backend ? backend->getClearColor() : initialClearColor; }
+    double getClearAlpha() const { return backend ? backend->getClearAlpha() : initialClearAlpha; }
+
+    void setClearColor(const Color& color, double alpha) {
+        if (backend) {
+            backend->setClearColor(color, alpha);
+        } else {
+            initialClearColor.copy(color);
+            initialClearAlpha = alpha;
+        }
+    }
+
+    std::array<double, 4> clearColorValue(const JSValue& renderer) const {
+        const auto& color = getClearColor();
+        const auto alpha = getClearAlpha();
+        const auto scale = renderer.get("alpha").strictEquals(true) ? alpha : 1;
+        return {color.r * scale, color.g * scale, color.b * scale, alpha};
+    }
+
+    void clear(const JSValue& renderer, const Args& args) {
+        if (!backend || !renderer.get("_initialized").strictEquals(true))
+            throw std::logic_error("THREE.Renderer: .clear() called before the backend is initialized. Use \"await renderer.init();\" before using this method.");
+        const RenderTargetSelection selected{call(renderer, "getRenderTarget"), nullptr,
+            framebufferIndex(call(renderer, "getActiveCubeFace")), framebufferIndex(call(renderer, "getActiveMipmapLevel"))};
+        selected.bind(*backend);
+        const bool offscreen = selected.target.isObject();
+        VulkanNodeRender::clear(*backend, selected.target, argument(args, 0, true).toBoolean(),
+            argument(args, 1, true).toBoolean() && (offscreen || renderer.get("depth").toBoolean()),
+            argument(args, 2, true).toBoolean() && (offscreen || renderer.get("stencil").toBoolean()),
+            clearColorValue(renderer), call(renderer, "getClearDepth").toNumber(),
+            stencilClearValue(call(renderer, "getClearStencil")));
+    }
+
     void copyFramebufferToTexture(const JSValue& renderer, const JSValue& texture, const JSValue& rectangle) {
         if (!backend || !renderer.get("_initialized").strictEquals(true))
             throw std::logic_error("Renderer has not been initialized");
@@ -274,7 +317,8 @@ struct Renderer::State {
         call(renderer.get("inspector"), "copyFramebufferToTexture", {texture});
     }
 
-    State(VulkanRendererParameters parameters, VulkanRenderer* backend) : parameters(parameters), backend(backend) {}
+    State(VulkanRendererParameters parameters, VulkanRenderer* backend)
+        : parameters(parameters), backend(backend), initialClearAlpha(parameters.alpha ? 0 : 1) {}
 
     static std::shared_ptr<State> lock(const JSValue& token) {
         const auto weak = std::static_pointer_cast<Token>(token.hostPayload(tokenType));
@@ -295,6 +339,7 @@ struct Renderer::State {
                 if (!state->backend) {
                     state->ownedBackend = std::make_unique<VulkanRenderer>(state->parameters);
                     state->backend = state->ownedBackend.get();
+                    state->setClearColor(state->initialClearColor, state->initialClearAlpha);
                 }
                 auto nodes = JSValue::object();
                 nodes.set("nodeFrame", state->frame.object());
@@ -329,6 +374,26 @@ struct Renderer::State {
                 return {};
             }, {renderer, nodes, size, capability.resolve, capability.reject});
             awaitNativePromise(renderer.get("init").call(renderer), begin, capability.reject);
+        } catch (...) {
+            capability.reject.call({}, {nativeExceptionValue(std::current_exception())});
+        }
+        return capability.promise;
+    }
+
+    static JSValue clearAsync(const JSValue& renderer, const Args& args) {
+        const auto capability = createNativePromiseCapability();
+        try {
+            auto clear = JSValue::function(+[](const JSValue&, const Args&, const Args& c) -> JSValue {
+                try {
+                    call(c[0], "clear", {c[1], c[2], c[3]});
+                    c[4].call({});
+                } catch (...) {
+                    c[5].call({}, {nativeExceptionValue(std::current_exception())});
+                }
+                return {};
+            }, {renderer, argument(args, 0, true), argument(args, 1, true), argument(args, 2, true),
+                capability.resolve, capability.reject});
+            awaitNativePromise(call(renderer, "init"), clear, capability.reject);
         } catch (...) {
             capability.reject.call({}, {nativeExceptionValue(std::current_exception())});
         }
@@ -604,9 +669,7 @@ struct Renderer::State {
         const bool backgroundColor = background.isObject() && background.get("isColor").strictEquals(true);
         target.bind(*backend);
         const bool autoClear = renderer.get("autoClear").strictEquals(true) || backgroundColor;
-        const auto& currentClearColor = backend->getClearColor();
-        std::array<double, 4> clearColor{currentClearColor.r, currentClearColor.g, currentClearColor.b,
-                                         backend->getClearAlpha()};
+        auto clearColor = clearColorValue(renderer);
         if (backgroundColor) {
             clearColor = {background.get("r").toNumber(), background.get("g").toNumber(),
                           background.get("b").toNumber(), 1};
@@ -623,11 +686,15 @@ struct Renderer::State {
             clearColor = saved;
         }
         const bool clearColorBuffer = autoClear && renderer.get("autoClearColor").toBoolean();
-        const bool clearDepthBuffer = autoClear && renderer.get("autoClearDepth").toBoolean();
-        const bool clearStencilBuffer = autoClear && renderer.get("autoClearStencil").toBoolean();
+        const bool clearDepthBuffer = autoClear && renderer.get("autoClearDepth").toBoolean() &&
+            (target.target.isObject() || renderer.get("depth").toBoolean());
+        const bool clearStencilBuffer = autoClear && renderer.get("autoClearStencil").toBoolean() &&
+            (target.target.isObject() || renderer.get("stencil").toBoolean());
+        const auto clearDepth = call(renderer, "getClearDepth").toNumber();
+        const auto clearStencil = stencilClearValue(call(renderer, "getClearStencil"));
         const auto beginPass = [&](VulkanNodeRender::PassState& pass) {
             VulkanNodeRender::begin(*backend, pass, clearColorBuffer, clearDepthBuffer, clearStencilBuffer,
-                                    target.mrt, clearColor);
+                                    target.mrt, clearColor, clearDepth, clearStencil);
         };
         VulkanNodeRender::PassState pass;
         const auto lights = list.get("lightsNode");
@@ -951,6 +1018,11 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     object_.set("_mrt", nullptr);
     object_.set("_activeCubeFace", 0);
     object_.set("_activeMipmapLevel", 0);
+    object_.set("alpha", parameters.alpha);
+    object_.set("stencil", false);
+    object_.set("reversedDepthBuffer", false);
+    object_.set("_clearDepth", 1);
+    object_.set("_clearStencil", 0);
     object_.set("coordinateSystem", WebGPUCoordinateSystem);
     for (const auto* name : {"depth", "autoClear", "autoClearColor", "autoClearDepth", "autoClearStencil",
                              "sortObjects", "opaque", "transparent"})
@@ -997,6 +1069,64 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     const auto inspector = nativeInspectorBaseConstructor().construct();
     inspector.get("setRenderer").call(inspector, {object_});
     object_.set("inspector", inspector);
+    for (const auto* name : {"getClearColor", "getClearAlpha", "getClearDepth", "getClearStencil",
+                             "setClearColor", "setClearAlpha", "setClearDepth", "setClearStencil",
+                             "clear", "clearColor", "clearDepth", "clearStencil",
+                             "clearAsync", "clearColorAsync", "clearDepthAsync", "clearStencilAsync"}) {
+        const std::string_view methodName(name);
+        const auto arity = methodName == "getClearColor" || methodName.starts_with("set") ? 1u : 0u;
+        object_.set(name, JSValue::function(+[](const JSValue& renderer, const Args& args, const Args& c) -> JSValue {
+            const auto method = c[1].toString();
+            if (method == "getClearDepth") {
+                const auto depth = renderer.get("_clearDepth");
+                return renderer.get("reversedDepthBuffer").strictEquals(true) ? JSValue(1 - depth.toNumber()) : depth;
+            }
+            if (method == "getClearStencil") return renderer.get("_clearStencil");
+            if (method == "setClearDepth" || method == "setClearStencil") {
+                auto receiver = renderer;
+                receiver.set(method == "setClearDepth" ? "_clearDepth" : "_clearStencil", argument(args, 0));
+                return {};
+            }
+            if (method.ends_with("Async")) {
+                const auto sync = method.substr(0, method.size() - 5);
+                ThreeUtils::warnOnce({"Renderer: \"" + method + "()\" has been deprecated. Use \"" + sync +
+                    "()\" and \"await renderer.init();\" when creating the renderer."});
+                if (method == "clearAsync") return State::clearAsync(renderer, args);
+                return asyncResult([&] {
+                    call(renderer, "clear", {sync == "clearColor", sync == "clearDepth", sync == "clearStencil"});
+                    return JSValue{};
+                });
+            }
+            if (method == "clearColor" || method == "clearDepth" || method == "clearStencil") {
+                call(renderer, "clear", {method == "clearColor", method == "clearDepth", method == "clearStencil"});
+                return {};
+            }
+            const auto state = State::lock(c[0]);
+            if (method == "clear") {
+                state->clear(renderer, args);
+                return {};
+            }
+            if (method == "getClearAlpha") return state->getClearAlpha();
+            if (method == "setClearAlpha") {
+                state->setClearColor(state->getClearColor(), argument(args, 0).toNumber());
+                return {};
+            }
+            const auto& color = state->getClearColor();
+            if (method == "getClearColor") {
+                auto source = JSValue::object();
+                source.set("r", color.r);
+                source.set("g", color.g);
+                source.set("b", color.b);
+                source.set("a", state->getClearAlpha());
+                return call(argument(args, 0), "copy", {source});
+            }
+            const auto value = nativeColorConstructor().construct({color.r, color.g, color.b});
+            call(value, "set", {argument(args, 0)});
+            state->setClearColor(Color(value.get("r").toNumber(), value.get("g").toNumber(), value.get("b").toNumber()),
+                argument(args, 1, 1).toNumber());
+            return {};
+        }, {token, name}, name, arity));
+    }
     for (const auto* name : {"init", "render", "compute", "computeAsync", "getArrayBufferAsync",
                              "setRenderTarget", "getRenderTarget", "getActiveCubeFace", "getActiveMipmapLevel", "hasCompatibility",
                              "setMRT", "getMRT", "getCanvasTarget", "getDrawingBufferSize",
@@ -1095,6 +1225,27 @@ JSValue Renderer::computeAsync(JSValue nodes, JSValue size) {
 JSValue Renderer::getArrayBufferAsync(JSValue attribute, JSValue target, JSValue offset, JSValue count) {
     return object_.get("getArrayBufferAsync").call(object_, {attribute, target, offset, count});
 }
+
+Color& Renderer::getClearColor(Color& target) const { return target.copy(state_->getClearColor()); }
+
+void Renderer::setClearColor(JSValue color, double alpha) { call(object_, "setClearColor", {color, alpha}); }
+void Renderer::setClearColor(const Color& color, double alpha) { state_->setClearColor(color, alpha); }
+double Renderer::getClearAlpha() const { return call(object_, "getClearAlpha").toNumber(); }
+void Renderer::setClearAlpha(double alpha) { call(object_, "setClearAlpha", {alpha}); }
+double Renderer::getClearDepth() const { return call(object_, "getClearDepth").toNumber(); }
+void Renderer::setClearDepth(double depth) { call(object_, "setClearDepth", {depth}); }
+std::uint32_t Renderer::getClearStencil() const { return stencilClearValue(call(object_, "getClearStencil")); }
+void Renderer::setClearStencil(std::uint32_t stencil) { call(object_, "setClearStencil", {stencil}); }
+void Renderer::clear(bool color, bool depth, bool stencil) { call(object_, "clear", {color, depth, stencil}); }
+void Renderer::clearColor() { call(object_, "clearColor"); }
+void Renderer::clearDepth() { call(object_, "clearDepth"); }
+void Renderer::clearStencil() { call(object_, "clearStencil"); }
+JSValue Renderer::clearAsync(bool color, bool depth, bool stencil) {
+    return call(object_, "clearAsync", {color, depth, stencil});
+}
+JSValue Renderer::clearColorAsync() { return call(object_, "clearColorAsync"); }
+JSValue Renderer::clearDepthAsync() { return call(object_, "clearDepthAsync"); }
+JSValue Renderer::clearStencilAsync() { return call(object_, "clearStencilAsync"); }
 
 void Renderer::setRenderTarget(JSValue target, std::uint32_t activeCubeFace, std::uint32_t activeMipmapLevel) {
     call(object_, "setRenderTarget", {target, double(activeCubeFace), double(activeMipmapLevel)});

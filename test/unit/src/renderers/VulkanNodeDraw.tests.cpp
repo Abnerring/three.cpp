@@ -6,6 +6,7 @@
 #include "core/RenderTarget3D.h"
 #include "geometries/PlaneGeometry.h"
 #include "materials/nodes/MeshBasicNodeMaterial.h"
+#include "math/Color.h"
 #include "math/Vector4.h"
 #include "math/Vector2.h"
 #include "nodes/accessors/Camera.h"
@@ -950,6 +951,19 @@ void runMultipleRenderTargets(WebGPURenderer& renderer, const JSValue& camera) {
         expectAttachment(1, size / 4, green);
         expectAttachment(1, size * 3 / 4, blue);
 
+        if (samples == 0) {
+            Color previousColor;
+            renderer.getClearColor(previousColor);
+            const auto previousAlpha = renderer.getClearAlpha();
+            renderer.setClearColor(Color(0, 1, 0));
+            renderer.setMRT(mrt).setRenderTarget(target, layer);
+            renderer.clearColor();
+            expectAttachment(0, size / 4, green);
+            expectAttachment(1, size / 4, black);
+            renderer.setMRT(nullptr).setRenderTarget(nullptr);
+            renderer.setClearColor(previousColor, previousAlpha);
+        }
+
         renderer.render(scene, camera);
         expectPixel(renderer.vulkanBackend().readPixels(), 24, 12, red, "Default framebuffer after clearing MRT state");
     }
@@ -1257,6 +1271,104 @@ void runMultisampledRenderTargetDepthTexture(WebGPURenderer& renderer) {
     const auto pixels = renderer.vulkanBackend().readPixels();
     expectPixel(pixels, 12, 24, {64, 64, 0}, "MSAA sample 0 from a written depth texel", 1);
     expectPixel(pixels, 36, 24, {255, 64, 0}, "MSAA sample 0 from cleared depth and a fixed written texel", 1);
+}
+
+void runManualClear(WebGPURenderer& renderer) {
+    auto runtime = renderer.object();
+    const auto previousTarget = renderer.getRenderTarget();
+    const auto previousFace = renderer.getActiveCubeFace();
+    const auto previousMip = renderer.getActiveMipmapLevel();
+    const auto previousAutoClear = runtime.get("autoClear");
+    const auto previousColor = call(runtime, "getClearColor", {nativeColorConstructor().construct()});
+    const auto previousAlpha = call(runtime, "getClearAlpha");
+    const auto previousDepth = call(runtime, "getClearDepth");
+    runtime.set("autoClear", false);
+
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
+    call(camera.get("position"), "set", {.1, 0, 4});
+    const auto tsl = nativeTSLBase();
+    const auto vec4 = tsl.get("vec4");
+    const auto geometry = nativePlaneGeometryConstructor().construct({2, 2});
+    const auto nearScene = nativeSceneConstructor().construct();
+    const auto farScene = nativeSceneConstructor().construct();
+    call(nearScene, "add", {quad(geometry, vec4.call({}, {1, 0, 0, 1}), .1, 2, 0)});
+    call(farScene, "add", {quad(geometry, vec4.call({}, {0, 0, 1, 1}), .1, 1, 0)});
+
+    const auto expectTarget = [&](const JSValue& target, std::uint32_t layer, RGB expected,
+                                  int alpha, const char* message) {
+        const auto bytes = await(renderer.readRenderTargetPixelsAsync(target, 8, 6, 1, 1, 0, layer));
+        require(bytes.get("length").strictEquals(4), "Unexpected manual clear readback length");
+        for (std::size_t channel = 0; channel < expected.size(); ++channel)
+            require(std::abs(bytes.get(JSValue(channel)).toNumber() - expected[channel]) <= 1, message);
+        require(std::abs(bytes.get("3").toNumber() - alpha) <= 1, message);
+    };
+
+    auto options = JSValue::object();
+    options.set("depthTexture", nativeDepthTextureConstructor().construct({16, 12, FloatType}));
+    const auto target = nativeRenderTargetConstructor().construct({16, 12, options});
+    const auto retainedDepth = nativeDepthTextureConstructor().construct({16, 12, FloatType});
+    const auto clearedDepth = nativeDepthTextureConstructor().construct({16, 12, FloatType});
+    renderer.setRenderTarget(target);
+    call(runtime, "setClearColor", {0x00ff00, 1});
+    call(runtime, "setClearDepth", {.625});
+    require(call(runtime, "getClearDepth").strictEquals(.625), "Clear depth getter lost the configured depth");
+    const auto previousReversedDepth = runtime.get("reversedDepthBuffer");
+    runtime.set("reversedDepthBuffer", true);
+    require(renderer.getClearDepth() == .375, "Reversed depth must return one minus the configured clear depth");
+    runtime.set("reversedDepthBuffer", previousReversedDepth);
+    call(runtime, "clear");
+    expectTarget(target, 0, green, 255, "Manual clear initializes a target without autoClear");
+
+    renderer.render(nearScene, camera);
+    expectTarget(target, 0, red, 255, "Near draw passes the manually cleared depth");
+    call(runtime, "setClearAlpha", {.5});
+    require(call(runtime, "getClearAlpha").strictEquals(.5), "Clear alpha getter lost the configured alpha");
+    call(runtime, "clearColor");
+    renderer.render(farScene, camera);
+    expectTarget(target, 0, green, 128, "Color-only clear changes RGBA and preserves depth");
+    renderer.copyFramebufferToTexture(retainedDepth);
+
+    call(runtime, "clearDepth");
+    expectTarget(target, 0, green, 128, "Depth-only clear preserves RGBA");
+    renderer.copyFramebufferToTexture(clearedDepth);
+    renderer.render(farScene, camera);
+    expectTarget(target, 0, blue, 255, "Far draw passes after depth-only clear");
+
+    renderer.setRenderTarget(nullptr);
+    const auto defaultDepth = nativeDepthTextureConstructor().construct({size, size});
+    call(runtime, "clearDepth");
+    renderer.copyFramebufferToTexture(defaultDepth);
+    call(runtime, "setClearAlpha", {1});
+    call(runtime, "clearColor");
+    expectPixel(renderer.vulkanBackend().readPixels(), size / 2, green, "Manual color clear reaches the default framebuffer");
+    const auto texel = tsl.get("ivec2").call({}, {8, 6});
+    const auto screenTexel = tsl.get("ivec2").call({}, {size / 2, size / 2});
+    const auto textureLoad = nativeTextureNodeBinding("textureLoad");
+    auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+    material.set("depthTest", false);
+    material.set("fragmentNode", vec4.call({}, {textureLoad.call({}, {retainedDepth, texel}),
+        textureLoad.call({}, {clearedDepth, texel}), textureLoad.call({}, {defaultDepth, screenTexel}), 1}));
+    renderer.render(textureScene(material), camera);
+    expectPixel(renderer.vulkanBackend().readPixels(), size / 2, size / 2, {64, 159, 159},
+        "GPU samples retained depth and manually cleared target and default depth", 1);
+
+    auto arrayOptions = JSValue::object();
+    arrayOptions.set("depth", 3);
+    arrayOptions.set("samples", 4);
+    arrayOptions.set("depthBuffer", false);
+    const auto array = nativeRenderTargetConstructor().construct({16, 12, arrayOptions});
+    renderer.setRenderTarget(array, 0);
+    renderer.render(nearScene, camera);
+    renderer.setRenderTarget(array, 2);
+    renderer.render(farScene, camera);
+    call(runtime, "clearColor");
+    expectTarget(array, 2, green, 255, "Manual clear resolves MSAA color to the selected layer");
+    expectTarget(array, 0, red, 255, "Manual MSAA clear preserves the other array layer");
+
+    call(runtime, "setClearColor", {previousColor, previousAlpha});
+    call(runtime, "setClearDepth", {previousDepth});
+    runtime.set("autoClear", previousAutoClear);
+    renderer.setRenderTarget(previousTarget, previousFace, previousMip);
 }
 
 void runMultisampledRenderTargetStore(WebGPURenderer& renderer) {
@@ -1834,6 +1946,29 @@ void runFramebufferCopies(WebGPURenderer& renderer, const JSValue& camera) {
 
 void runColdDefaultFramebufferDepthCopy(bool validation) {
     WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
+    for (const auto clear : {&WebGPURenderer::clearColorAsync, &WebGPURenderer::clearDepthAsync,
+                             &WebGPURenderer::clearStencilAsync}) {
+        const auto promise = (renderer.*clear)();
+        bool rejectedBeforeInit = false;
+        try {
+            await(promise);
+        } catch (const std::runtime_error& error) {
+            rejectedBeforeInit = std::string_view(error.what()).starts_with(
+                "Promise rejected: THREE.Renderer: .clear() called before the backend is initialized.");
+        }
+        require(rejectedBeforeInit, "Convenience async clear must reject before init");
+    }
+    const auto asyncTarget = nativeRenderTargetConstructor().construct({4, 4});
+    const auto previousAlpha = renderer.getClearAlpha();
+    renderer.setClearColor(Color(0, 1, 0));
+    renderer.setRenderTarget(asyncTarget);
+    require(await(renderer.clearAsync(true, false, false)).isUndefined(), "clearAsync should resolve to undefined");
+    const auto clearedPixel = await(renderer.readRenderTargetPixelsAsync(asyncTarget, 2, 2, 1, 1));
+    require(clearedPixel.get("length").strictEquals(4) && clearedPixel.get("0").strictEquals(0) &&
+            clearedPixel.get("1").strictEquals(255) && clearedPixel.get("2").strictEquals(0) &&
+            clearedPixel.get("3").strictEquals(255), "clearAsync must initialize and clear the selected target");
+    renderer.setRenderTarget(nullptr);
+    renderer.setClearColor(Color(0, 0, 0), previousAlpha);
     require(await(renderer.init()).strictEquals(renderer.object()), "init() did not resolve to the renderer");
     auto& backend = renderer.vulkanBackend();
     require(!validation || backend.getInfo().validationEnabled, "Khronos validation layer was not enabled");
@@ -2210,6 +2345,7 @@ void run(bool validation) {
         runArrayCameraDepthLayers(renderer, camera, samples, false);
         runArrayCameraDepthLayers(renderer, camera, samples, true);
     }
+    runManualClear(renderer);
     runMultisampledRenderTargetStore(renderer);
     runTextureGather(renderer);
     runSrgbTextureNode(renderer, camera);

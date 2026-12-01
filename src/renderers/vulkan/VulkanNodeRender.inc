@@ -795,8 +795,29 @@ void resolveNodeRenderColor(const NodeRenderTarget& target) {
     }
 }
 
+void clearNodeRenderAttachments(bool color, bool depth, bool stencil, const std::array<double, 4>& clearColor,
+                                double clearDepth, std::uint32_t clearStencil, bool useScissor,
+                                std::span<const std::array<HIGH_PRECISION, 4>> attachmentColors = {}) {
+    const Color colorValue{clearColor[0], clearColor[1], clearColor[2]};
+    const auto depthValue = static_cast<float>(clearDepth);
+    if (depth && !(depthValue >= 0.f && depthValue <= 1.f))
+        throw std::invalid_argument("Vulkan node clear depth must be between zero and one");
+    try {
+        beginFrame(false, false, colorValue, clearColor[3], activeClearSRGB, nullptr, false, DepthInitialization::Zero);
+        clearAttachments(color, depth, colorValue, clearColor[3],
+                         !active->managedAttachment && activeClearSRGB, useScissor,
+                         depth ? std::optional(depthValue) : std::nullopt,
+                         stencil ? std::optional(clearStencil & 0xffu) : std::nullopt, attachmentColors);
+        endFrame();
+    } catch (...) {
+        abortFrame();
+        throw;
+    }
+}
+
 void beginNodeRenderPass(VulkanNodeRender::PassState& pass, bool color, bool depth, bool stencil,
-                         const JSValue& mrt, const std::array<double, 4>& clearColor) {
+                         const JSValue& mrt, const std::array<double, 4>& clearColor,
+                         double clearDepth, std::uint32_t clearStencil) {
     std::vector<std::array<HIGH_PRECISION, 4>> attachmentColors;
     if (!nodeRenderFramebuffer.isNull()) {
         const auto framebuffer = nodeRenderFramebuffer;
@@ -816,8 +837,8 @@ void beginNodeRenderPass(VulkanNodeRender::PassState& pass, bool color, bool dep
                 }
             }
             color |= pass.discardColor;
-            depth |= pass.discardDepth;
-            stencil |= pass.discardStencil;
+            depth = current->depthAttached && (depth || pass.discardDepth);
+            stencil = current->stencilAttached && (stencil || pass.discardStencil);
             if (color) {
                 const auto textures = current->textures;
                 attachmentColors.resize(textures.size(), {0, 0, 0, 1});
@@ -840,17 +861,37 @@ void beginNodeRenderPass(VulkanNodeRender::PassState& pass, bool color, bool dep
         }
     }
     if (!color && !depth && !stencil) return;
-    const Color colorValue{clearColor[0], clearColor[1], clearColor[2]};
-    try {
-        beginFrame(false, false, colorValue, clearColor[3], activeClearSRGB, nullptr, false, DepthInitialization::Zero);
-        clearAttachments(color, depth, colorValue, clearColor[3],
-                         !active->managedAttachment && activeClearSRGB, !pass.multisampled, {},
-                         stencil ? std::optional(0u) : std::nullopt, attachmentColors);
-        endFrame();
-    } catch (...) {
-        abortFrame();
-        throw;
+    clearNodeRenderAttachments(color, depth, stencil, clearColor, clearDepth, clearStencil,
+                               !pass.multisampled, attachmentColors);
+}
+
+void clearNodeRenderTarget(const JSValue& target, bool color, bool depth, bool stencil,
+                           const std::array<double, 4>& clearColor, double clearDepth, std::uint32_t clearStencil) {
+    if (rendering || recording || computing || disposing)
+        throw std::logic_error("Cannot clear a Vulkan node target during a pass");
+    std::vector<std::array<HIGH_PRECISION, 4>> attachmentColors;
+    auto current = nodeRenderTargets.end();
+    if (target.isObject()) {
+        current = std::ranges::find_if(nodeRenderTargets, [&](const auto& entry) {
+            const auto owner = entry.owner.lock();
+            return owner && owner->strictEquals(target) && entry.ownsDrawFramebuffer(nodeRenderFramebuffer);
+        });
+        if (current == nodeRenderTargets.end())
+            throw std::logic_error("Vulkan node clear target is not bound");
+        depth &= current->depthAttached;
+        stencil &= current->stencilAttached;
+        if (color) {
+            attachmentColors.resize(current->images.size(), {0, 0, 0, 1});
+            attachmentColors.front() = clearColor;
+        }
+    } else if (!nodeRenderFramebuffer.isNull()) {
+        throw std::logic_error("Vulkan node default clear target is not bound");
     }
+    // The offscreen clear pass still resolves its color attachments when it only loads them.
+    const bool resolve = current != nodeRenderTargets.end() && current->samples > 1 && current->resolveColor;
+    if (!color && !depth && !stencil && !resolve) return;
+    clearNodeRenderAttachments(color, depth, stencil, clearColor, clearDepth, clearStencil, false, attachmentColors);
+    if (resolve) resolveNodeRenderColor(*current);
 }
 
 TextureConfig nodeDataTextureFormat(const JSValue& texture) {

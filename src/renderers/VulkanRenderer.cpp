@@ -3706,8 +3706,14 @@ void VulkanNodeRender::finish(VulkanRenderer& renderer, const JSValue& target, c
 }
 
 void VulkanNodeRender::begin(VulkanRenderer& renderer, PassState& pass, bool color, bool depth, bool stencil,
-                            const JSValue& mrt, const std::array<double, 4>& clearColor) {
-    renderer.impl->beginNodeRenderPass(pass, color, depth, stencil, mrt, clearColor);
+                            const JSValue& mrt, const std::array<double, 4>& clearColor,
+                            double clearDepth, std::uint32_t clearStencil) {
+    renderer.impl->beginNodeRenderPass(pass, color, depth, stencil, mrt, clearColor, clearDepth, clearStencil);
+}
+
+void VulkanNodeRender::clear(VulkanRenderer& renderer, const JSValue& target, bool color, bool depth, bool stencil,
+                            const std::array<double, 4>& clearColor, double clearDepth, std::uint32_t clearStencil) {
+    renderer.impl->clearNodeRenderTarget(target, color, depth, stencil, clearColor, clearDepth, clearStencil);
 }
 
 VulkanNodeRender::FramebufferCopy VulkanNodeRender::prepareFramebufferCopy(

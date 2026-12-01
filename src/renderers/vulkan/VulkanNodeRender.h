@@ -60,7 +60,10 @@ struct VulkanNodeRender {
     static void setRenderTarget(VulkanRenderer& renderer, const JSValue& target,
                                 std::uint32_t face = 0, std::uint32_t mip = 0);
     static void begin(VulkanRenderer& renderer, PassState& pass, bool color, bool depth, bool stencil,
-                      const JSValue& mrt, const std::array<double, 4>& clearColor);
+                      const JSValue& mrt, const std::array<double, 4>& clearColor,
+                      double clearDepth = 1, std::uint32_t clearStencil = 0);
+    static void clear(VulkanRenderer& renderer, const JSValue& target, bool color, bool depth, bool stencil,
+                      const std::array<double, 4>& clearColor, double clearDepth, std::uint32_t clearStencil);
     static void finish(VulkanRenderer& renderer, const JSValue& target, const PassState& pass,
                        bool generateMipmaps = true);
     static FramebufferCopy prepareFramebufferCopy(VulkanRenderer& renderer, const JSValue& texture,

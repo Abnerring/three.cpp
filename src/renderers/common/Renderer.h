@@ -16,6 +16,23 @@ class Renderer {
     JSValue computeAsync(JSValue computeNodes, JSValue dispatchSize = nullptr);
     JSValue getArrayBufferAsync(JSValue attribute, JSValue target = nullptr,
                                 JSValue offset = JSValue(0), JSValue count = JSValue(-1));
+    Color& getClearColor(Color& target) const;
+    void setClearColor(JSValue color, double alpha = 1);
+    void setClearColor(const Color& color, double alpha = 1);
+    double getClearAlpha() const;
+    void setClearAlpha(double alpha);
+    double getClearDepth() const;
+    void setClearDepth(double depth);
+    std::uint32_t getClearStencil() const;
+    void setClearStencil(std::uint32_t stencil);
+    void clear(bool color = true, bool depth = true, bool stencil = true);
+    void clearColor();
+    void clearDepth();
+    void clearStencil();
+    JSValue clearAsync(bool color = true, bool depth = true, bool stencil = true);
+    JSValue clearColorAsync();
+    JSValue clearDepthAsync();
+    JSValue clearStencilAsync();
     void setRenderTarget(JSValue target, std::uint32_t activeCubeFace = 0, std::uint32_t activeMipmapLevel = 0);
     JSValue getRenderTarget() const;
     std::uint32_t getActiveCubeFace() const;
