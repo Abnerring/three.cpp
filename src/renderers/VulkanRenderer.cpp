@@ -1354,7 +1354,7 @@ struct VulkanRenderer::Impl {
             api.vkGetPhysicalDeviceProperties2(physicalDevice, &properties);
         }
         api.vkGetDeviceQueue(device, queueFamily, 0, &queue);
-        for (auto format : {VK_FORMAT_D32_SFLOAT, VK_FORMAT_D16_UNORM}) {
+        for (auto format : {VK_FORMAT_D32_SFLOAT, VK_FORMAT_X8_D24_UNORM_PACK32, VK_FORMAT_D16_UNORM}) {
             VkFormatProperties properties{};
             api.vkGetPhysicalDeviceFormatProperties(physicalDevice, format, &properties);
             if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {

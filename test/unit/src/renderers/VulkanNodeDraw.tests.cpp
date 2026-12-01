@@ -34,6 +34,7 @@
 #include "textures/DataTexture.h"
 #include "textures/DepthTexture.h"
 #include "textures/FramebufferTexture.h"
+#include "utils.h"
 
 #include <array>
 #include <chrono>
@@ -1831,6 +1832,84 @@ void runFramebufferCopies(WebGPURenderer& renderer, const JSValue& camera) {
                 "Framebuffer depth copy can be sampled without reading color", 1);
 }
 
+void runDefaultDepthFramebufferCopies(WebGPURenderer& renderer) {
+    const auto previousTarget = renderer.getRenderTarget();
+    const auto previousFace = renderer.getActiveCubeFace();
+    const auto previousMip = renderer.getActiveMipmapLevel();
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
+    call(camera.get("position"), "set", {.1, 0, 4});
+    const auto tsl = nativeTSLBase();
+    const auto vec4 = tsl.get("vec4");
+    const auto geometry = nativePlaneGeometryConstructor().construct({2, 2});
+    const auto scene = nativeSceneConstructor().construct();
+    const auto mesh = quad(geometry, vec4.call({}, {1, 1, 1, 1}), .1, 0, 0);
+    call(scene, "add", {mesh});
+
+    const auto implicit = nativeRenderTargetConstructor().construct({size, size});
+    auto options = JSValue::object();
+    options.set("depthTexture", nativeDepthTextureConstructor().construct({size, size}));
+    const auto explicitDepth = nativeRenderTargetConstructor().construct({size, size, options});
+    options.set("depthTexture", nativeDepthTextureConstructor().construct({size, size, FloatType}));
+    const auto floatDepth = nativeRenderTargetConstructor().construct({size, size, options});
+    const auto coord = tsl.get("ivec2").call({}, {size / 2, size / 2});
+    const auto textureLoad = nativeTextureNodeBinding("textureLoad");
+    struct CopySource {
+        JSValue target;
+        double z;
+        RGB expected;
+        const char* message;
+    };
+    const std::array sources{
+        CopySource{nullptr, 2, {64, 0, 0}, "Copy from default framebuffer depth"},
+        CopySource{implicit, 1, {128, 0, 0}, "Copy from implicit render target depth"},
+        CopySource{explicitDepth, 0, {191, 0, 0}, "Copy from explicit default render target depth"}
+    };
+    const auto exercise = [&](const std::array<unsigned, 3>& order) {
+        const auto copy = nativeDepthTextureConstructor().construct({size, size});
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        material.set("fragmentNode", vec4.call({}, {textureLoad.call({}, {copy, coord}), 0, 0, 1}));
+        const auto sampleScene = textureScene(material);
+        const auto expectCopy = [&](RGB expected, const char* message) {
+            renderer.setRenderTarget(nullptr);
+            renderer.render(sampleScene, camera);
+            expectPixel(renderer.vulkanBackend().readPixels(), size / 2, size / 2, expected, message, 1);
+        };
+        for (const auto index : order) {
+            const auto& source = sources[index];
+            mesh.get("position").set("z", source.z);
+            renderer.setRenderTarget(source.target);
+            renderer.render(scene, camera);
+            renderer.copyFramebufferToTexture(copy);
+            expectCopy(source.expected, source.message);
+        }
+
+        mesh.get("position").set("z", 2.5);
+        renderer.setRenderTarget(floatDepth);
+        renderer.render(scene, camera);
+        const auto previousConsole = ThreeUtils::getConsoleFunction();
+        const auto diagnostic = JSValue::object();
+        ThreeUtils::setConsoleFunction(JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+            if (args.size() >= 2 && args[0].strictEquals("error") && args[1].toString().find("format") != std::string::npos) {
+                auto state = captures[0];
+                state.set("formatMismatch", true);
+            }
+            return {};
+        }, {diagnostic}));
+        try {
+            renderer.copyFramebufferToTexture(copy);
+        } catch (...) {
+            ThreeUtils::setConsoleFunction(previousConsole);
+            throw;
+        }
+        ThreeUtils::setConsoleFunction(previousConsole);
+        require(diagnostic.get("formatMismatch").strictEquals(true), "Copying depth32float to depth24plus must report a format mismatch");
+        expectCopy(sources[order.back()].expected, "Incompatible float depth must preserve the cached default depth");
+    };
+    exercise({0, 1, 2});
+    exercise({2, 0, 1});
+    renderer.setRenderTarget(previousTarget, previousFace, previousMip);
+}
+
 void runMultisampledFramebufferDepthCopy(WebGPURenderer& renderer) {
     const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
     call(camera.get("position"), "set", {.1, 0, 4});
@@ -2079,6 +2158,7 @@ void run(bool validation) {
     runLayeredRenderTargets(renderer, camera, 4);
     runVolumeRenderTargets(renderer, camera);
     runFramebufferCopies(renderer, camera);
+    runDefaultDepthFramebufferCopies(renderer);
     runMultisampledFramebufferDepthCopy(renderer);
     for (const std::uint32_t samples : {0u, 4u}) {
         runFramebufferCopyToDepthAttachment(renderer, samples);
