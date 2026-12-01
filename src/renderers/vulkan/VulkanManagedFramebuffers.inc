@@ -428,7 +428,8 @@ static bool previousVolumeAttachmentSharesMip(std::span<const ManagedColorAttach
 }
 
 void beginManagedFramebufferFrame(bool clearColor,bool clearDepth,const Color& color,HIGH_PRECISION alpha,bool srgb,
-                                  bool storageAccess=false,VkRenderPass renderPass=VK_NULL_HANDLE){
+                                  bool storageAccess=false,VkRenderPass renderPass=VK_NULL_HANDLE,
+                                  DepthInitialization depthInitialization=DepthInitialization::Legacy){
     activeDescriptorPool=0;
     for(auto pool:descriptorPools)check(api.vkResetDescriptorPool(device,pool,0),"vkResetDescriptorPool");
     check(api.vkResetCommandBuffer(commandBuffer,0),"vkResetCommandBuffer(native framebuffer)");
@@ -476,7 +477,7 @@ void beginManagedFramebufferFrame(bool clearColor,bool clearDepth,const Color& c
         // clears and depth/stencil tests only use the attached aspects.
         VkClearAttachment clear{};
         clear.aspectMask=active->managedDepthAspects;
-        clear.clearValue.depthStencil={reversedDepth?0.f:1.f,0};
+        clear.clearValue.depthStencil={depthInitialization==DepthInitialization::Zero||reversedDepth?0.f:1.f,0};
         VkClearRect rectangle{};
         rectangle.rect=pass.renderArea;
         rectangle.layerCount=1;
@@ -863,7 +864,7 @@ std::uint32_t blitManagedFramebuffer(const VulkanTextureCommands::Blit& blit){
         if(!screen->screenColorInitialized)managedTransferColorBarrier(commandBufferForBlit,commandScreenColor,
             VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,0,
             managedTransferAttachmentAccess,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,managedTransferAttachmentStage);
-        managedFramebufferBarrier(screen->depth.image,VK_IMAGE_ASPECT_DEPTH_BIT,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        if(!screen->screenDepthInitialized)managedFramebufferBarrier(screen->depth.image,VK_IMAGE_ASPECT_DEPTH_BIT,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
             0,VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT|VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
             VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT|VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT,0,0,commandBufferForBlit);
         VkRenderPassBeginInfo pass{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};

@@ -539,6 +539,7 @@ struct VulkanRenderer::Impl {
         VkFramebuffer faceFramebuffer = VK_NULL_HANDLE;
         std::uint32_t initializedLayers = 0;
         bool screenColorInitialized = false;
+        bool screenDepthInitialized = false;
         bool initialized = false;
         bool memoryTracked = false;
         std::uint32_t selectedFace = std::numeric_limits<std::uint32_t>::max();
@@ -2871,7 +2872,8 @@ struct VulkanRenderer::Impl {
                         VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
                     VK_IMAGE_ASPECT_COLOR_BIT, targetLayerCount, targetWidth, targetHeight);
         createImage(target->depth, depthFormat,
-                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+                    VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                        VK_IMAGE_USAGE_TRANSFER_DST_BIT,
                     VK_IMAGE_ASPECT_DEPTH_BIT, 1, targetWidth, targetHeight);
         const VkImageView views[] = {target->color.view, target->depth.view};
         VkFramebufferCreateInfo create{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
@@ -3494,11 +3496,15 @@ struct VulkanRenderer::Impl {
             &barrier, 0, nullptr, 0, nullptr);
     }
 
+    enum class DepthInitialization { Legacy, Zero };
+
     void beginFrame(bool clearColorAttachment, bool clearDepthAttachment, const Color& color,
-                    HIGH_PRECISION alpha, bool srgb, GpuTarget* sampledCube = nullptr, bool storageAccess = false) {
+                    HIGH_PRECISION alpha, bool srgb, GpuTarget* sampledCube = nullptr, bool storageAccess = false,
+                    DepthInitialization depthInitialization = DepthInitialization::Legacy) {
         ensureBoundTarget();
         if (active->managedAttachment) {
-            beginManagedFramebufferFrame(clearColorAttachment, clearDepthAttachment, color, alpha, srgb, storageAccess);
+            beginManagedFramebufferFrame(clearColorAttachment, clearDepthAttachment, color, alpha, srgb, storageAccess,
+                                         VK_NULL_HANDLE, depthInitialization);
             return;
         }
         sampledTargets.clear();
@@ -3520,6 +3526,9 @@ struct VulkanRenderer::Impl {
                              VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, layer);
         const bool initializeAttachments = (active->initializedLayers & (1u << activeCubeFace)) == 0;
         const bool initializeColor = initializeAttachments && !(activeCubeFace == 0 && active->screenColorInitialized);
+        const bool initializeDepthLayout = initializeAttachments && !(activeCubeFace == 0 && active->screenDepthInitialized);
+        const bool zeroDepth = depthInitialization == DepthInitialization::Zero;
+        const bool initializeDepth = zeroDepth ? initializeDepthLayout : initializeAttachments;
         if (initializeColor) {
             imageBarrier(active->color.image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                          VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, 0,
@@ -3527,7 +3536,7 @@ struct VulkanRenderer::Impl {
                          VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                          VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, activeCubeFace);
         }
-        if (initializeAttachments) {
+        if (initializeDepthLayout) {
             imageBarrier(active->depth.image, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
                          VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, 0,
                          VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
@@ -3545,7 +3554,9 @@ struct VulkanRenderer::Impl {
         ++recordingEpoch;
         // WebGL allocations start with zero color. Initialize the whole image
         // separately so a first scissored clear cannot expose undefined pixels.
-        if (initializeAttachments) clearAttachments(initializeColor, true, Color(0, 0, 0), 0, false, false);
+        if (initializeAttachments)
+            clearAttachments(initializeColor, initializeDepth, Color(0, 0, 0), 0, false, false,
+                             zeroDepth ? std::optional(0.f) : std::nullopt);
         clearAttachments(clearColorAttachment, clearDepthAttachment, color, alpha, srgb);
         applyViewportAndScissor();
     }

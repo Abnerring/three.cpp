@@ -1832,6 +1832,49 @@ void runFramebufferCopies(WebGPURenderer& renderer, const JSValue& camera) {
                 "Framebuffer depth copy can be sampled without reading color", 1);
 }
 
+void runColdDefaultFramebufferDepthCopy(bool validation) {
+    WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
+    require(await(renderer.init()).strictEquals(renderer.object()), "init() did not resolve to the renderer");
+    auto& backend = renderer.vulkanBackend();
+    require(!validation || backend.getInfo().validationEnabled, "Khronos validation layer was not enabled");
+
+    const auto color = nativeFramebufferTextureConstructor().construct({size, size});
+    const auto firstDepth = nativeDepthTextureConstructor().construct({size, size});
+    const auto secondDepth = nativeDepthTextureConstructor().construct({size, size});
+    renderer.copyFramebufferToTexture(color);
+    renderer.copyFramebufferToTexture(firstDepth);
+    renderer.copyFramebufferToTexture(secondDepth);
+
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
+    call(camera.get("position"), "set", {.1, 0, 4});
+    const auto tsl = nativeTSLBase();
+    const auto vec4 = tsl.get("vec4");
+    const auto scene = nativeSceneConstructor().construct();
+    const auto geometry = nativePlaneGeometryConstructor().construct({2, 2});
+    call(scene, "add", {quad(geometry, vec4.call({}, {1, 0, 0, 1}), .1, 2, 0)});
+
+    renderer.object().set("autoClear", false);
+    renderer.render(scene, camera);
+    expectPixel(backend.readPixels(), size / 2, black, "Zero depth from the cold copy occludes the first draw");
+    renderer.object().set("autoClear", true);
+    renderer.render(scene, camera);
+    expectPixel(backend.readPixels(), size / 2, red, "Clearing default depth makes the draw visible");
+
+    auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+    const auto coord = tsl.get("ivec2").call({}, {size / 2, size / 2});
+    const auto textureLoad = nativeTextureNodeBinding("textureLoad");
+    material.set("fragmentNode", vec4.call({}, {
+        textureLoad.call({}, {firstDepth, coord}), textureLoad.call({}, {secondDepth, coord}), 1, 1}));
+    renderer.render(textureScene(material), camera);
+    expectPixel(backend.readPixels(), size / 2, blue, "First and repeated cold depth copies both sample zero");
+
+    material = nativeMeshBasicNodeMaterialConstructor().construct();
+    material.set("fragmentNode", textureLoad.call({}, {color, coord}));
+    renderer.render(textureScene(material), camera);
+    expectPixel(backend.readPixels(), size / 2, black, "Cold default color copy samples black");
+    for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
+}
+
 void runDefaultDepthFramebufferCopies(WebGPURenderer& renderer) {
     const auto previousTarget = renderer.getRenderTarget();
     const auto previousFace = renderer.getActiveCubeFace();
@@ -2159,6 +2202,7 @@ void run(bool validation) {
     runVolumeRenderTargets(renderer, camera);
     runFramebufferCopies(renderer, camera);
     runDefaultDepthFramebufferCopies(renderer);
+    runColdDefaultFramebufferDepthCopy(validation);
     runMultisampledFramebufferDepthCopy(renderer);
     for (const std::uint32_t samples : {0u, 4u}) {
         runFramebufferCopyToDepthAttachment(renderer, samples);

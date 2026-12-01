@@ -842,7 +842,7 @@ void beginNodeRenderPass(VulkanNodeRender::PassState& pass, bool color, bool dep
     if (!color && !depth && !stencil) return;
     const Color colorValue{clearColor[0], clearColor[1], clearColor[2]};
     try {
-        beginFrame(false, false, colorValue, clearColor[3], activeClearSRGB);
+        beginFrame(false, false, colorValue, clearColor[3], activeClearSRGB, nullptr, false, DepthInitialization::Zero);
         clearAttachments(color, depth, colorValue, clearColor[3],
                          !active->managedAttachment && activeClearSRGB, !pass.multisampled, {},
                          stencil ? std::optional(0u) : std::nullopt, attachmentColors);
@@ -1263,18 +1263,9 @@ void copyNodeFramebufferToTexture(const JSValue& target, const VulkanNodeRender:
     if (!copyWidth || !copyHeight) return;
 
     const bool isScreen = !target.isObject();
-    const bool initialized = isScreen ? ((sourceSurface->initializedLayers & 1) || (!depth && sourceSurface->screenColorInitialized)) :
+    const bool initialized = isScreen ? ((sourceSurface->initializedLayers & 1) ||
+        (depth ? sourceSurface->screenDepthInitialized : sourceSurface->screenColorInitialized)) :
         (!sourceDepthBuffer || sourceDepthBuffer->initialized);
-    // The default depth image is initialized by the first framebuffer pass.
-    if (isScreen && depth && !initialized) {
-        try {
-            beginFrame(false, false, activeClearColor, activeClearAlpha, false);
-            endFrame();
-        } catch (...) {
-            abortFrame();
-            throw;
-        }
-    }
 
     constexpr auto shaderLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     constexpr auto readLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -1302,7 +1293,7 @@ void copyNodeFramebufferToTexture(const JSValue& target, const VulkanNodeRender:
         managedFramebufferBarrier(sourceImage, aspect, oldLayout, newLayout, src, dst, from, to, 0, sourceLayer,
                                   commands, sourceVolume ? VK_REMAINING_ARRAY_LAYERS : 1);
     };
-    if (!initialized && !(isScreen && depth)) {
+    if (!initialized) {
         transitionSource(VK_IMAGE_LAYOUT_UNDEFINED, writeLayout, 0, write, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, transfer);
         const VkImageSubresourceRange range{aspect, 0, 1, sourceLayer, 1};
         if (depth) {
@@ -1341,7 +1332,10 @@ void copyNodeFramebufferToTexture(const JSValue& target, const VulkanNodeRender:
     check(api.vkQueueSubmit(queue, 1, &submit, textureFence), "vkQueueSubmit(node framebuffer copy)");
     check(api.vkWaitForFences(device, 1, &textureFence, VK_TRUE, UINT64_MAX), "vkWaitForFences(node framebuffer copy)");
     if (sourceDepthBuffer) sourceDepthBuffer->initialized = true;
-    if (isScreen && !depth) sourceSurface->screenColorInitialized = true;
+    if (isScreen) {
+        if (depth) sourceSurface->screenDepthInitialized = true;
+        else sourceSurface->screenColorInitialized = true;
+    }
     if (copy.generateMipmaps) generateNodeMipmaps(*destination, {}, 0);
 }
 
@@ -1367,7 +1361,8 @@ void finishNodeRenderTarget(const JSValue& target, const VulkanNodeRender::PassS
             for (const auto& attachment : active->managedColors) colorFormats.push_back(attachment.format);
             const auto renderPass = renderPassFor(colorFormats, active->managedDepthFormat, active->samples, discard);
             try {
-                beginManagedFramebufferFrame(false, false, activeClearColor, activeClearAlpha, false, false, renderPass);
+                beginManagedFramebufferFrame(false, false, activeClearColor, activeClearAlpha, false, false, renderPass,
+                                             DepthInitialization::Zero);
                 endFrame();
             } catch (...) {
                 abortFrame();
@@ -1670,7 +1665,7 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::P
     }
     try {
         beginFrame(false, false, activeClearColor, activeClearAlpha, false, nullptr,
-                   !snapshot.storage.empty() || !snapshot.storageImages.empty());
+                   !snapshot.storage.empty() || !snapshot.storageImages.empty(), DepthInitialization::Zero);
         for (const auto& texture : command.textures) {
             if (texture.texture.isHostObject("three.Texture")) addTexture(texture, nodeGraphicsTexture(texture.texture));
         }
