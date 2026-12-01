@@ -1,3 +1,8 @@
+# 2026-12-01 现代 Vulkan 四倍深度复制
+
+- copyFramebufferToTexture 可将二维四倍 MSAA 深度附件整幅复制到独立的深度纹理。首次分配按 currentSamples，后续复制及 WGSL 采样使用实际的采样数。
+- Windows GPU 像素和 Khronos 同步验证通过。分层 MSAA 深度、作为附件使用过的复制目标以及硬件多视图仍待移植。
+
 # 2026-12-01 Octree 和 TSL 扩展
 
 - 移植 Octree、curlNoise、voronoiNoise、Sepia、BleachBypass、GroundedSkybox、Raymarching 和 SoftParticles，接入 addons 构建。三项固定版差分通过，TSL 的 GPU 像素待验收。

@@ -54,11 +54,22 @@ bool isDepthTexture(const JSValue& texture) {
     return texture.get("isDepthTexture").strictEquals(true);
 }
 
-bool isMultisampledDepthTexture(const JSValue& texture) {
+bool isMultisampledDepthTexture(const JSValue& builder, const JSValue& texture) {
     if (!isDepthTexture(texture)) return false;
     const auto target = texture.get("renderTarget");
-    // WebGPU target sample counts below four are single-sampled.
-    return target.isObject() && target.get("samples").toNumber() >= 4;
+    if (target.isObject()) return target.get("samples").toNumber() >= 4;
+
+    const auto renderer = builder.get("renderer");
+    const auto backend = renderer.get("backend");
+    if (backend.isObject()) {
+        const auto lookup = backend.getInternalSlot("VulkanBackend.textureSampleCount");
+        if (lookup.isCallable()) {
+            // Standalone textures keep their allocated sample count when the active target changes.
+            const auto samples = lookup.call(backend, {texture});
+            if (!samples.isUndefined()) return samples.toNumber() > 1;
+        }
+    }
+    return renderer.get("currentSamples").toNumber() >= 4;
 }
 
 bool supportsTextureComparison(const JSValue& builder, const JSValue& texture) {
@@ -70,7 +81,7 @@ bool supportsTextureComparison(const JSValue& builder, const JSValue& texture) {
 }
 
 bool usesTextureLoad(const JSValue& builder, const JSValue& texture) {
-    if (isMultisampledDepthTexture(texture) || !call(builder, "getComponentTypeFromTexture", {texture}).strictEquals("float"))
+    if (isMultisampledDepthTexture(builder, texture) || !call(builder, "getComponentTypeFromTexture", {texture}).strictEquals("float"))
         return true;
     // The backend does not expose WebGPU's optional float32-filterable feature.
     const bool comparison = supportsTextureComparison(builder, texture);
@@ -103,7 +114,7 @@ const char* textureDimensionName(TextureDimension dimension) {
     throw std::logic_error("WGSLNodeBuilder: unknown texture dimension");
 }
 
-std::string_view requireTexture(const JSValue& texture, bool storageBinding = false) {
+std::string_view requireTexture(const JSValue& builder, const JSValue& texture, bool storageBinding = false) {
     if (!texture.isObject() || !texture.get("isTexture").strictEquals(true) ||
         texture.get("isCompressedTexture").toBoolean())
         throw std::invalid_argument("WGSLNodeBuilder: unsupported texture type");
@@ -113,7 +124,7 @@ std::string_view requireTexture(const JSValue& texture, bool storageBinding = fa
         throw std::invalid_argument("WGSLNodeBuilder: storage binding requires a StorageTexture");
     if (isDepthTexture(texture)) {
         const auto dimension = textureDimension(texture);
-        if (dimension == TextureDimension::TwoDArray && isMultisampledDepthTexture(texture))
+        if (dimension == TextureDimension::TwoDArray && isMultisampledDepthTexture(builder, texture))
             throw std::invalid_argument("WGSLNodeBuilder: WGSL does not support sampling multisampled depth arrays");
         if (dimension != TextureDimension::TwoD && dimension != TextureDimension::TwoDArray)
             throw std::invalid_argument("WGSLNodeBuilder: expected a 2D DepthTexture or depth array");
@@ -156,21 +167,22 @@ std::string textureLoad(const std::string& property, const std::string& uv, cons
     return "textureLoad( " + property + ", " + uv + layer + ", u32( " + level + " ) )";
 }
 
-std::string textureDimensions(const JSValue& texture, const std::string& property, const std::string& level) {
+std::string textureDimensions(const JSValue& builder, const JSValue& texture,
+                              const std::string& property, const std::string& level) {
     // Both sampled and storage views of a StorageTexture query the base extent.
-    if (texture.get("isStorageTexture").strictEquals(true) || isMultisampledDepthTexture(texture))
+    if (texture.get("isStorageTexture").strictEquals(true) || isMultisampledDepthTexture(builder, texture))
         return "textureDimensions( " + property + " )";
     return "textureDimensions( " + property + ", " + level + " )";
 }
 
-std::string nearestTextureSample(const JSValue& texture, const std::string& property,
+std::string nearestTextureSample(const JSValue& builder, const JSValue& texture, const std::string& property,
                                  std::string uv, const std::string& level, const std::string& layer,
                                  const JSValue& offset) {
     const bool is3D = textureDimension(texture) == TextureDimension::ThreeD;
     const std::string vectorType = is3D ? "vec3" : "vec2";
     const auto floatVector = vectorType + "<f32>";
     const auto uintVector = vectorType + "<u32>";
-    const auto dimensions = textureDimensions(texture, property, "u32( " + level + " )");
+    const auto dimensions = textureDimensions(builder, texture, property, "u32( " + level + " )");
     const auto extent = floatVector + "( " + dimensions + " )";
     if (offset.toBoolean()) uv += " + " + floatVector + "( " + offset.toString() + " ) / " + extent;
     auto wrapped = wrapCoordinate("( " + uv + " ).x", texture.get("wrapS")) + ", " +
@@ -185,7 +197,7 @@ std::string multisampledDepthGather(const JSValue& builder, const JSValue& textu
                                    const std::string& uv, const JSValue& offset) {
     const auto expression = nativeExpressionNodeConstructor();
     const auto variable = nativeVarNodeConstructor();
-    const auto extent = expression.construct({textureDimensions(texture, property, "0u"), "uvec2"});
+    const auto extent = expression.construct({textureDimensions(builder, texture, property, "0u"), "uvec2"});
     const auto dimensions = call(variable.construct({extent}), "build", {builder}).toString();
     auto coordSnippet = "vec2<i32>( floor( " + uv + " * vec2<f32>( " + dimensions + " ) - 0.5 ) )";
     if (offset.toBoolean()) coordSnippet += " + " + offset.toString();
@@ -314,7 +326,7 @@ std::string getBindings(const JSValue& builder, std::initializer_list<const char
                 throw std::logic_error("WGSLNodeBuilder: expected texture bindings");
             const auto texture = node.get("value");
             const bool storageImage = inputType == "storageTexture";
-            const auto storageFormat = requireTexture(texture, storageImage);
+            const auto storageFormat = requireTexture(builder, texture, storageImage);
             const std::string dimension = textureDimensionName(textureDimension(texture));
             if (std::find(textureNames.begin(), textureNames.end(), name) != textureNames.end()) continue;
             textureNames.push_back(name);
@@ -339,7 +351,7 @@ std::string getBindings(const JSValue& builder, std::initializer_list<const char
             const auto image = group.nextBinding++;
             const auto type = storageImage ?
                 "texture_storage_" + dimension + "<" + std::string(storageFormat) + ", " + storageTextureAccess(node, stage) + ">" :
-                isDepthTexture(texture) ? (isMultisampledDepthTexture(texture) ? "texture_depth_multisampled_2d" : "texture_depth_" + dimension) :
+                isDepthTexture(texture) ? (isMultisampledDepthTexture(builder, texture) ? "texture_depth_multisampled_2d" : "texture_depth_" + dimension) :
                 "texture_" + dimension + "<" + typeName(call(builder, "getComponentTypeFromTexture", {texture}).toString()) + ">";
             declarations += bindingDeclaration(groupIndex, image) + " var " + name + " : " + type + ";\n";
             textureBindings->push_back({groupIndex, image, sampler, node, mipLevel, comparison});
@@ -471,7 +483,7 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
     // WebGPU keeps the UV unchanged. The Vulkan upload handles the image's flipY flag.
     if (method == "isFlipY") return false;
     if (method == "generateStorageTextureLoad" || method == "generateTextureStore") {
-        requireTexture(a, true);
+        requireTexture(builder, a, true);
         const auto dimension = textureDimension(a);
         const auto property = arg(args, 1).toString();
         auto coord = arg(args, 2).toString();
@@ -492,7 +504,7 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
         return "textureLoad( " + property + ", " + coord + layer + " )";
     }
     if (method == "generateTextureGather" || method == "generateTextureGatherCompare") {
-        requireTexture(a);
+        requireTexture(builder, a);
         const auto dimension = textureDimension(a);
         if (dimension == TextureDimension::ThreeD)
             throw std::invalid_argument("WGSLNodeBuilder: texture gather requires a 2D texture or 2D texture array");
@@ -501,7 +513,7 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
         const auto layer = textureLayer(dimension, arg(args, 4));
         const auto offset = arg(args, 5);
         const bool compare = method == "generateTextureGatherCompare";
-        if (isMultisampledDepthTexture(a)) {
+        if (isMultisampledDepthTexture(builder, a)) {
             if (compare)
                 throw std::invalid_argument("WGSLNodeBuilder: multisampled depth textures cannot use a comparison sampler");
             return multisampledDepthGather(builder, a, property, uv, offset);
@@ -527,12 +539,12 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
     if (method == "generateTexture" || method == "generateTextureCompare" || method == "generateTextureLevel" ||
         method == "generateTextureBias" || method == "generateTextureGrad" ||
         method == "generateTextureSize" || method == "generateTextureLoad") {
-        requireTexture(a);
+        requireTexture(builder, a);
         const auto dimension = textureDimension(a);
         const auto property = arg(args, 1).toString();
         const auto coord = arg(args, 2).toString();
         if (method == "generateTextureSize") {
-            const auto size = textureDimensions(a, property, coord);
+            const auto size = textureDimensions(builder, a, property, coord);
             // TextureSizeNode's public result is uvec2 even for a 3D texture.
             return dimension == TextureDimension::ThreeD ? size + ".xy" : size;
         }
@@ -552,7 +564,7 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
         const auto layer = textureLayer(dimension, depth);
         const bool fragment = builder.get("shaderStage").strictEquals("fragment");
         if (method == "generateTextureCompare") {
-            if (isMultisampledDepthTexture(a))
+            if (isMultisampledDepthTexture(builder, a))
                 throw std::invalid_argument("WGSLNodeBuilder: multisampled depth textures cannot use a comparison sampler");
             if (!supportsTextureComparison(builder, a))
                 throw std::invalid_argument("WGSLNodeBuilder: depth comparison requires a DepthTexture with a comparison function");
@@ -575,7 +587,7 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
         }
         if (dimension == TextureDimension::Cube && offset.toBoolean())
             throw std::invalid_argument("WGSLNodeBuilder: a cube sample does not support a texel offset");
-        if (load) return nearestTextureSample(a, property, coord, level, layer, offset);
+        if (load) return nearestTextureSample(builder, a, property, coord, level, layer, offset);
         if (method == "generateTextureGrad" && dimension == TextureDimension::ThreeD)
             throw std::invalid_argument("WGSLNodeBuilder: 3D textures require three-component gradients");
 

@@ -64,7 +64,9 @@ struct VulkanNodeRender {
     static void finish(VulkanRenderer& renderer, const JSValue& target, const PassState& pass,
                        bool generateMipmaps = true);
     static FramebufferCopy prepareFramebufferCopy(VulkanRenderer& renderer, const JSValue& texture,
-                                                   const JSValue& renderTarget, std::array<std::uint32_t, 4> rectangle);
+                                                   const JSValue& renderTarget, std::array<std::uint32_t, 4> rectangle,
+                                                   std::uint32_t currentSamples);
+    static std::optional<std::uint32_t> textureSampleCount(VulkanRenderer& renderer, const JSValue& texture);
     static void copyFramebufferToTexture(VulkanRenderer& renderer, const JSValue& renderTarget,
                                          const FramebufferCopy& copy, std::uint32_t layer,
                                          bool resolveColor);

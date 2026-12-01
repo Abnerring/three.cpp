@@ -262,7 +262,8 @@ struct Renderer::State {
             selected, call(renderer, "getMRT"), framebufferIndex(renderer.get("_activeCubeFace")),
             framebufferIndex(renderer.get("_activeMipmapLevel"))};
         target.bind(*backend);
-        auto copy = VulkanNodeRender::prepareFramebufferCopy(*backend, texture, target.target, area);
+        const auto samples = renderer.get("currentSamples").toNumber() >= 4 ? 4u : 1u;
+        auto copy = VulkanNodeRender::prepareFramebufferCopy(*backend, texture, target.target, area, samples);
         if (current && current->drawing && current->views.layered) {
             auto& layered = *current->views.layered;
             layered.copies.push_back({layered.draws.size(), std::move(copy)});
@@ -979,14 +980,23 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     debug.set("onNodeBuilderCreated", nullptr);
     debug.set("onShaderError", nullptr);
     object_.set("debug", debug);
+    const auto weak = std::make_shared<State::Token>(state_);
+    const auto token = JSValue::hostObject(weak, weak.get(), State::tokenType);
     auto backendObject = JSValue::object();
     backendObject.set("isVulkanBackend", true);
+    backendObject.setInternalSlot("VulkanBackend.textureSampleCount", JSValue::function(
+        +[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+            const auto state = State::lock(captures[0]);
+            if (state->backend) {
+                const auto samples = VulkanNodeRender::textureSampleCount(*state->backend, argument(args, 0));
+                if (samples) return *samples;
+            }
+            return {};
+        }, {token}));
     object_.set("backend", backendObject);
     const auto inspector = nativeInspectorBaseConstructor().construct();
     inspector.get("setRenderer").call(inspector, {object_});
     object_.set("inspector", inspector);
-    const auto weak = std::make_shared<State::Token>(state_);
-    const auto token = JSValue::hostObject(weak, weak.get(), State::tokenType);
     for (const auto* name : {"init", "render", "compute", "computeAsync", "getArrayBufferAsync",
                              "setRenderTarget", "getRenderTarget", "getActiveCubeFace", "getActiveMipmapLevel", "hasCompatibility",
                              "setMRT", "getMRT", "getCanvasTarget", "getDrawingBufferSize",

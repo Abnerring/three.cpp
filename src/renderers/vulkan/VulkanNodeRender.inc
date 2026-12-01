@@ -1056,7 +1056,7 @@ void generateNodeStorageMipmaps(TextureResource& texture) {
 }
 
 VulkanNodeRender::FramebufferCopy prepareNodeFramebufferCopy(
-    JSValue texture, const JSValue& target, std::array<std::uint32_t, 4> rectangle) {
+    JSValue texture, const JSValue& target, std::array<std::uint32_t, 4> rectangle, std::uint32_t currentSamples) {
     const bool framebuffer = texture.isObject() && texture.get("isFramebufferTexture").strictEquals(true);
     const bool depth = texture.isObject() && texture.get("isDepthTexture").strictEquals(true);
     if (!framebuffer && !depth)
@@ -1093,7 +1093,8 @@ VulkanNodeRender::FramebufferCopy prepareNodeFramebufferCopy(
             throw std::invalid_argument("Unsupported framebuffer copy texture mip count");
         config.levels = generate ? maxLevels : std::max(1u, mips);
         config.mipFilter = config.levels > 1;
-        entry->image = createManagedTextureResource(config, {}, {}, {}, {});
+        const auto samples = depth && currentSamples >= 4 ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT;
+        entry->image = createManagedTextureResource(config, {}, {}, {}, {}, {}, false, samples);
         entry->placeholder = false;
         entry->version = version;
     }
@@ -1128,6 +1129,11 @@ void copyNodeFramebufferToTexture(const JSValue& target, const VulkanNodeRender:
         if (entry == nodeRenderTargets.end())
             throw std::logic_error("Missing Vulkan node framebuffer for texture copy");
         if (depth) {
+            // WebGPU renders MSAA array depth to separate images, while copies use
+            // the primary single-sampled array texture. This backend uses a different
+            // attachment representation and cannot copy that primary texture yet.
+            if (entry->samples > 1 && entry->useArrayDepth)
+                throw std::invalid_argument("Framebuffer copies from multisampled depth arrays are unsupported");
             if (!entry->depthImage.isUndefined()) {
                 const auto storage = std::dynamic_pointer_cast<ManagedTextureStorage>(
                     managedTextureCommands->storage(entry->depthImage));
@@ -1179,11 +1185,17 @@ void copyNodeFramebufferToTexture(const JSValue& target, const VulkanNodeRender:
         ThreeUtils::error({"Vulkan node framebuffer copy requires matching source and destination formats."});
         return;
     }
-    if (sourceSamples != destination->samples || sourceImage == destination->image.image)
-        throw std::invalid_argument("Invalid Vulkan node framebuffer copy sample count or image alias");
+    if (sourceSamples != destination->samples)
+        throw std::invalid_argument("Framebuffer copy requires matching source and destination sample counts");
+    if (sourceImage == destination->image.image)
+        throw std::invalid_argument("Cannot copy a framebuffer attachment to itself");
     if (std::uint64_t(x) + copyWidth > sourceWidth || std::uint64_t(y) + copyHeight > sourceHeight ||
         copyWidth > destination->config.width || copyHeight > destination->config.height)
         throw std::out_of_range("Framebuffer copy rectangle exceeds its source or destination");
+    if ((depth || sourceSamples > VK_SAMPLE_COUNT_1_BIT) &&
+        (x != 0 || y != 0 || copyWidth != sourceWidth || copyHeight != sourceHeight ||
+         copyWidth != destination->config.width || copyHeight != destination->config.height))
+        throw std::invalid_argument("Framebuffer depth and multisampled copies require the full source and destination");
     if (!copyWidth || !copyHeight) return;
 
     const bool isScreen = !target.isObject();

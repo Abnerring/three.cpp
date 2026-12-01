@@ -3700,8 +3700,16 @@ void VulkanNodeRender::begin(VulkanRenderer& renderer, PassState& pass, bool col
 }
 
 VulkanNodeRender::FramebufferCopy VulkanNodeRender::prepareFramebufferCopy(
-    VulkanRenderer& renderer, const JSValue& texture, const JSValue& target, std::array<std::uint32_t, 4> rectangle) {
-    return renderer.impl->prepareNodeFramebufferCopy(texture, target, rectangle);
+    VulkanRenderer& renderer, const JSValue& texture, const JSValue& target, std::array<std::uint32_t, 4> rectangle,
+    std::uint32_t currentSamples) {
+    return renderer.impl->prepareNodeFramebufferCopy(texture, target, rectangle, currentSamples);
+}
+
+std::optional<std::uint32_t> VulkanNodeRender::textureSampleCount(VulkanRenderer& renderer, const JSValue& texture) {
+    auto& backend = *renderer.impl;
+    const auto entry = backend.findNodeDataTexture(texture);
+    if (entry == backend.nodeDataTextures.end() || !(*entry)->image) return std::nullopt;
+    return std::uint32_t((*entry)->image->samples);
 }
 
 void VulkanNodeRender::copyFramebufferToTexture(VulkanRenderer& renderer, const JSValue& target,

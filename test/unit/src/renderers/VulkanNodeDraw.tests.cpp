@@ -1728,6 +1728,65 @@ void runFramebufferCopies(WebGPURenderer& renderer, const JSValue& camera) {
                 "Framebuffer depth copy can be sampled without reading color", 1);
 }
 
+void runMultisampledFramebufferDepthCopy(WebGPURenderer& renderer) {
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
+    call(camera.get("position"), "set", {.1, 0, 4});
+    const auto tsl = nativeTSLBase();
+    const auto vec4 = tsl.get("vec4");
+    const auto geometry = nativePlaneGeometryConstructor().construct({.8, 1.8});
+    const auto mesh = quad(geometry, vec4.call({}, {1, 1, 1, 1}), -.4, 1, 0);
+    const auto scene = nativeSceneConstructor().construct();
+    call(scene, "add", {mesh});
+
+    const auto makeDepth = [] { return nativeDepthTextureConstructor().construct({16, 12, FloatType}); };
+    const auto makeTarget = [&](unsigned samples) {
+        auto options = JSValue::object();
+        options.set("depthTexture", makeDepth());
+        options.set("samples", samples);
+        return nativeRenderTargetConstructor().construct({16, 12, options});
+    };
+    const auto singleCopy = makeDepth();
+    renderer.setRenderTarget(makeTarget(0));
+    renderer.render(scene, camera);
+    renderer.copyFramebufferToTexture(singleCopy);
+
+    const auto multisampledTarget = makeTarget(4);
+    const auto multisampledCopy = makeDepth();
+    mesh.get("position").set("z", 2);
+    renderer.setRenderTarget(multisampledTarget);
+    renderer.render(scene, camera);
+
+    bool mismatchedSamplesRejected = false;
+    try {
+        renderer.copyFramebufferToTexture(singleCopy);
+    } catch (const std::invalid_argument& error) {
+        mismatchedSamplesRejected = std::string_view(error.what()).find("sample count") != std::string_view::npos;
+    }
+    require(mismatchedSamplesRejected, "Copy must reject a standalone depth texture already allocated with one sample");
+
+    bool partialCopyRejected = false;
+    try {
+        renderer.copyFramebufferToTexture(multisampledCopy, nativeVector4Constructor().construct({0, 0, 15, 12}));
+    } catch (const std::invalid_argument& error) {
+        partialCopyRejected = std::string_view(error.what()).find("full source and destination") != std::string_view::npos;
+    }
+    require(partialCopyRejected, "A four-sample depth copy must cover both full extents");
+    renderer.copyFramebufferToTexture(multisampledCopy);
+
+    // Both standalone textures are used after switching to the single-sampled output target.
+    const auto coords = tsl.get("ivec2").call({}, {3, 5});
+    const auto load = nativeTextureNodeBinding("textureLoad");
+    const auto sample = nativeTextureNodeBinding("texture").call({}, {multisampledCopy});
+    auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+    material.set("fragmentNode", vec4.call({}, {sample, load.call({}, {multisampledCopy, coords}),
+        load.call({}, {singleCopy, coords}), 1}));
+    renderer.setRenderTarget(nullptr);
+    renderer.render(textureScene(material), camera);
+    const auto pixels = renderer.vulkanBackend().readPixels();
+    expectPixel(pixels, 12, 24, {64, 64, 128}, "MSAA depth copy preserved written depth and prior 1x copy", 1);
+    expectPixel(pixels, 36, 24, {255, 64, 128}, "MSAA depth copy preserved cleared depth", 1);
+}
+
 void runLayeredFramebufferCopy(WebGPURenderer& renderer, std::uint32_t samples) {
     auto cameras = JSValue::array();
     for (std::uint32_t layer = 0; layer < 2; ++layer) {
@@ -1845,6 +1904,7 @@ void run(bool validation) {
     runLayeredRenderTargets(renderer, camera, 4);
     runVolumeRenderTargets(renderer, camera);
     runFramebufferCopies(renderer, camera);
+    runMultisampledFramebufferDepthCopy(renderer);
     for (const std::uint32_t samples : {0u, 4u}) {
         runLayeredFramebufferCopy(renderer, samples);
         runArrayCameraDepthLayers(renderer, camera, samples, false);
