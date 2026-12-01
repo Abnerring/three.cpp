@@ -1371,6 +1371,87 @@ void runManualClear(WebGPURenderer& renderer) {
     renderer.setRenderTarget(previousTarget, previousFace, previousMip);
 }
 
+void runFirstRenderTargetDepthInitialization(WebGPURenderer& renderer) {
+    auto runtime = renderer.object();
+    const auto previousTarget = renderer.getRenderTarget();
+    const auto previousFace = renderer.getActiveCubeFace();
+    const auto previousMip = renderer.getActiveMipmapLevel();
+    const auto autoClear = runtime.get("autoClear");
+    const auto autoClearColor = runtime.get("autoClearColor");
+    const auto autoClearDepth = runtime.get("autoClearDepth");
+    const auto previousDepth = renderer.getClearDepth();
+    const auto previousAlpha = renderer.getClearAlpha();
+    Color previousColor;
+    renderer.getClearColor(previousColor);
+    runtime.set("autoClearColor", false);
+    renderer.setClearColor(Color(0, 1, 0));
+    renderer.setClearDepth(.625);
+
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
+    call(camera.get("position"), "set", {.1, 0, 4});
+    const auto vec4 = nativeTSLBase().get("vec4");
+    const auto half = nativePlaneGeometryConstructor().construct({1, 2});
+    const auto full = nativePlaneGeometryConstructor().construct({2, 2});
+    const auto splitScene = nativeSceneConstructor().construct();
+    // Depths .25 and .75 on the left and right straddle the clear depth of .625.
+    call(splitScene, "add", {quad(half, vec4.call({}, {1, 0, 0, 1}), -.4, 2, 0),
+                             quad(half, vec4.call({}, {0, 0, 1, 1}), .6, 0, 1)});
+    const auto middleScene = nativeSceneConstructor().construct();
+    call(middleScene, "add", {quad(full, vec4.call({}, {0, 1, 0, 1}), .1, 1, 0)});
+
+    const auto expectHalves = [&](const JSValue& target, RGB left, RGB right, const char* message) {
+        const auto width = static_cast<std::uint32_t>(target.get("width").toNumber());
+        const auto height = static_cast<std::uint32_t>(target.get("height").toNumber());
+        const auto expect = [&](std::uint32_t x, RGB expected) {
+            const auto bytes = await(renderer.readRenderTargetPixelsAsync(target, x, height / 2, 1, 1));
+            require(bytes.get("length").strictEquals(4), "Unexpected first depth readback length");
+            for (std::size_t channel = 0; channel < expected.size(); ++channel)
+                require(bytes.get(JSValue(channel)).strictEquals(expected[channel]), message);
+        };
+        expect(width / 4, left);
+        expect(width * 3 / 4, right);
+    };
+
+    for (const auto globalAutoClear : {false, true}) {
+        runtime.set("autoClear", globalAutoClear);
+        runtime.set("autoClearDepth", !globalAutoClear);
+        const auto target = nativeRenderTargetConstructor().construct({16, 12});
+        renderer.setRenderTarget(target);
+        renderer.render(splitScene, camera);
+        expectHalves(target, red, black, globalAutoClear ? "Disabled autoClearDepth must initialize fresh target depth"
+                                                         : "Disabled autoClear must initialize fresh target depth");
+        renderer.render(middleScene, camera);
+        expectHalves(target, red, green, "Subsequent draws must preserve the first render's depth");
+
+        if (globalAutoClear) {
+            call(target, "setSize", {24, 16});
+            renderer.render(splitScene, camera);
+            expectHalves(target, red, black, "Resize must reinitialize depth for the next draw");
+        } else {
+            call(target, "dispose");
+            renderer.render(splitScene, camera);
+            expectHalves(target, red, black, "Dispose must reinitialize depth for the next draw");
+        }
+    }
+
+    runtime.set("autoClear", false);
+    const auto colorCleared = nativeRenderTargetConstructor().construct({16, 12});
+    renderer.setRenderTarget(colorCleared);
+    renderer.clearColor();
+    renderer.render(splitScene, camera);
+    expectHalves(colorCleared, green, green, "Manual color clear skips automatic first depth initialization");
+    renderer.clearDepth();
+    renderer.render(splitScene, camera);
+    expectHalves(colorCleared, red, green, "Manual depth clear initializes the requested depth after a color-only clear");
+
+    renderer.setClearColor(previousColor, previousAlpha);
+    renderer.setClearDepth(previousDepth);
+    runtime.set("autoClear", autoClear);
+    runtime.set("autoClearColor", autoClearColor);
+    runtime.set("autoClearDepth", autoClearDepth);
+    renderer.setRenderTarget(previousTarget, previousFace, previousMip);
+}
+
 void runMultisampledRenderTargetStore(WebGPURenderer& renderer) {
     const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
     call(camera.get("position"), "set", {.1, 0, 4});
@@ -2346,6 +2427,7 @@ void run(bool validation) {
         runArrayCameraDepthLayers(renderer, camera, samples, true);
     }
     runManualClear(renderer);
+    runFirstRenderTargetDepthInitialization(renderer);
     runMultisampledRenderTargetStore(renderer);
     runTextureGather(renderer);
     runSrgbTextureNode(renderer, camera);

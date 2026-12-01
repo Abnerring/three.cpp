@@ -183,6 +183,7 @@ struct Renderer::State {
     NodeFrame frame;
     JSWeakMap programs;
     JSWeakMap readbackTargets;
+    JSWeakMap renderTargetData;
     JSValue initPromise;
     std::vector<JSValue> renderLists;
     // Three.js RenderContexts shares the background clear value for compatible passes.
@@ -193,9 +194,34 @@ struct Renderer::State {
     struct RenderTargetSelection {
         JSValue target, mrt;
         std::uint32_t face, mip;
-
-        void bind(VulkanRenderer& backend) const { VulkanNodeRender::setRenderTarget(backend, target, face, mip); }
     };
+
+    JSValue getRenderTargetData(const JSValue& target) {
+        auto data = renderTargetData.get(target);
+        if (data.isUndefined()) {
+            data = JSValue::object();
+            renderTargetData.set(target, data);
+        }
+        return data;
+    }
+
+    void bindTarget(const RenderTargetSelection& selection) {
+        const auto& target = selection.target;
+        VulkanNodeRender::setRenderTarget(*backend, target, selection.face, selection.mip);
+        if (!target.isObject()) return;
+
+        auto data = getRenderTargetData(target);
+        if (data.get("onDispose").isCallable()) return;
+        const auto map = std::make_shared<JSWeakValue>(renderTargetData.object());
+        const auto listener = JSValue::function(+[](const JSValue& target, const Args&, const Args& captures) -> JSValue {
+            call(target, "removeEventListener", {"dispose", captures[0].get("onDispose")});
+            const auto map = std::static_pointer_cast<JSWeakValue>(captures[1].hostPayload("Renderer.RenderTargetData"));
+            if (const auto value = map->lock()) JSWeakMap(*value).remove(target);
+            return {};
+        }, {data, JSValue::hostObject(map, map.get(), "Renderer.RenderTargetData")});
+        call(target, "addEventListener", {"dispose", listener});
+        data.set("onDispose", listener);
+    }
 
     // A draw can be submitted immediately or kept alive until its array layer is rendered.
     struct PreparedDraw {
@@ -272,13 +298,17 @@ struct Renderer::State {
             throw std::logic_error("THREE.Renderer: .clear() called before the backend is initialized. Use \"await renderer.init();\" before using this method.");
         const RenderTargetSelection selected{call(renderer, "getRenderTarget"), nullptr,
             framebufferIndex(call(renderer, "getActiveCubeFace")), framebufferIndex(call(renderer, "getActiveMipmapLevel"))};
-        selected.bind(*backend);
+        bindTarget(selected);
         const bool offscreen = selected.target.isObject();
+        const auto clearColor = clearColorValue(renderer);
+        const auto clearDepth = call(renderer, "getClearDepth").toNumber();
+        const auto clearStencil = stencilClearValue(call(renderer, "getClearStencil"));
+        if (offscreen && selected.target.get("depthBuffer").strictEquals(true))
+            getRenderTargetData(selected.target).set("depthInitialized", true);
         VulkanNodeRender::clear(*backend, selected.target, argument(args, 0, true).toBoolean(),
             argument(args, 1, true).toBoolean() && (offscreen || renderer.get("depth").toBoolean()),
             argument(args, 2, true).toBoolean() && (offscreen || renderer.get("stencil").toBoolean()),
-            clearColorValue(renderer), call(renderer, "getClearDepth").toNumber(),
-            stencilClearValue(call(renderer, "getClearStencil")));
+            clearColor, clearDepth, clearStencil);
     }
 
     void copyFramebufferToTexture(const JSValue& renderer, const JSValue& texture, const JSValue& rectangle) {
@@ -304,7 +334,7 @@ struct Renderer::State {
         const RenderTargetSelection target = current ? current->target : RenderTargetSelection{
             selected, call(renderer, "getMRT"), framebufferIndex(renderer.get("_activeCubeFace")),
             framebufferIndex(renderer.get("_activeMipmapLevel"))};
-        target.bind(*backend);
+        bindTarget(target);
         const auto samples = renderer.get("currentSamples").toNumber() >= 4 ? 4u : 1u;
         auto copy = VulkanNodeRender::prepareFramebufferCopy(*backend, texture, target.target, area, samples);
         if (current && current->drawing && current->views.layered) {
@@ -512,7 +542,7 @@ struct Renderer::State {
             };
             const auto submit = [&](std::uint32_t cameraIndex) {
                 command.viewport = views.viewport;
-                target.bind(*backend);
+                bindTarget(target);
                 draw.submit(*backend, pass, cameraIndex);
                 countDraw();
             };
@@ -591,6 +621,18 @@ struct Renderer::State {
         } restore{*this, currentRenderContext, frame.renderId, frame.renderer, frame.material, frame.camera, frame.objectReference,
                   frame.scene, frame.compute};
         const auto depth = renderDepth++;
+        const RenderTargetSelection target{call(renderer, "getRenderTarget"), call(renderer, "getMRT"),
+            framebufferIndex(renderer.get("_activeCubeFace")), framebufferIndex(renderer.get("_activeMipmapLevel"))};
+        if (target.target.isObject() && target.target.get("depthBuffer").strictEquals(true)) {
+            auto data = getRenderTargetData(target.target);
+            if (!data.get("depthInitialized").strictEquals(true)) {
+                const auto autoClear = renderer.get("autoClear");
+                if (autoClear.strictEquals(false) ||
+                    (autoClear.strictEquals(true) && renderer.get("autoClearDepth").strictEquals(false)))
+                    call(renderer, "clearDepth");
+                data.set("depthInitialized", true);
+            }
+        }
         if (depth == renderLists.size()) renderLists.push_back(nativeRenderListsConstructor().construct());
         const auto lists = renderLists[depth];
         auto info = renderer.get("info");
@@ -602,8 +644,6 @@ struct Renderer::State {
 
         const auto timestamp = "r:" + stats.get("frameCalls").toString() + ":f" + info.get("frame").toString();
         const auto inspector = renderer.get("inspector");
-        const RenderTargetSelection target{call(renderer, "getRenderTarget"), call(renderer, "getMRT"),
-            framebufferIndex(renderer.get("_activeCubeFace")), framebufferIndex(renderer.get("_activeMipmapLevel"))};
         ViewState views;
         RenderContext context{target, views};
         currentRenderContext = &context;
@@ -667,7 +707,7 @@ struct Renderer::State {
 
         const auto background = sceneRef.get("background");
         const bool backgroundColor = background.isObject() && background.get("isColor").strictEquals(true);
-        target.bind(*backend);
+        bindTarget(target);
         const bool autoClear = renderer.get("autoClear").strictEquals(true) || backgroundColor;
         auto clearColor = clearColorValue(renderer);
         if (backgroundColor) {
@@ -722,7 +762,7 @@ struct Renderer::State {
                 drawList();
                 for (std::uint32_t layer = 0; layer < layerCount; ++layer) {
                     const RenderTargetSelection selection{target.target, target.mrt, layer, target.mip};
-                    selection.bind(*backend);
+                    bindTarget(selection);
                     VulkanNodeRender::PassState layerPass;
                     beginPass(layerPass);
                     if (views.minDepth != 0 || views.maxDepth != 1) {
@@ -748,14 +788,14 @@ struct Renderer::State {
                     VulkanNodeRender::finish(*backend, target.target, layerPass, layer + 1 == layerCount);
                 }
             } catch (...) {
-                try { target.bind(*backend); } catch (...) {}
+                try { bindTarget(target); } catch (...) {}
                 throw;
             }
-            target.bind(*backend);
+            bindTarget(target);
         } else {
             beginPass(pass);
             drawList();
-            target.bind(*backend);
+            bindTarget(target);
             VulkanNodeRender::finish(*backend, target.target, pass);
         }
         currentRenderContext = restore.renderContext;

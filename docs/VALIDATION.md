@@ -1,3 +1,8 @@
+# 2026-12-01 现代 Vulkan 首次离屏深度初始化
+
+- Windows GPU 像素覆盖关闭 autoClear 或 autoClearDepth 后的首绘，验证自定义清除深度、后续绘制保存深度、手动颜色清除、dispose 和 resize。节点绘制通过 Khronos 同步验证。
+- 固定版移植审计通过。
+
 # 2026-12-01 现代 Vulkan 清除接口
 
 - Windows Vulkan 节点绘制通过 Khronos 同步验证。GPU 像素检查覆盖默认帧缓冲、颜色和深度的独立保留、MRT 次级附件的清除值、MSAA 清除解析到指定数组层。验证了异步初始化、初始化前拒绝及反向深度的清除值。
