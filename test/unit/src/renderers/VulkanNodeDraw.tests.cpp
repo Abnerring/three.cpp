@@ -1714,6 +1714,75 @@ void runArrayCameraDepthLayers(WebGPURenderer& renderer, const JSValue& singleCa
         expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, green, "Depth array comparison uses the selected layer");
     }
 
+    if (explicitDepth && samples == 4) {
+        const auto copiedDepth = nativeDepthTextureConstructor().construct({16, 12, FloatType});
+        const auto deferredDepth = nativeDepthTextureConstructor().construct({16, 12, FloatType});
+        auto copyOptions = JSValue::object();
+        copyOptions.set("depthTexture", copiedDepth);
+        const auto copyTarget = nativeRenderTargetConstructor().construct({16, 12, copyOptions});
+        renderer.setRenderTarget(copyTarget);
+        const auto layerZeroCamera = cameras.get("0");
+        renderer.render(sentinel, layerZeroCamera);
+        // The sentinel writes depth .75. A copy into the array writes primary layer zero.
+        renderer.copyFramebufferToTexture(depth);
+        renderer.copyFramebufferToTexture(deferredDepth);
+        renderer.render(nativeSceneConstructor().construct(), layerZeroCamera);
+
+        renderer.setRenderTarget(target, 2);
+        const auto multisampledCopy = nativeDepthTextureConstructor().construct({16, 12, FloatType});
+        bool mismatchedSamplesRejected = false;
+        try {
+            renderer.copyFramebufferToTexture(multisampledCopy);
+        } catch (const std::invalid_argument& error) {
+            mismatchedSamplesRejected = std::string_view(error.what()).find("sample count") != std::string_view::npos;
+        }
+        require(mismatchedSamplesRejected, "The primary depth array cannot be copied to a four-sample destination");
+        renderer.copyFramebufferToTexture(copiedDepth);
+
+        auto copyMesh = middle;
+        copyMesh.set("onBeforeRender", JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+            call(args[0], "copyFramebufferToTexture", {captures[0]});
+            return {};
+        }, {deferredDepth}));
+        rendererObject.set("autoClear", false);
+        renderer.render(overlap, camera);
+        rendererObject.set("autoClear", true);
+        expectLayer(0, red, "A write to the primary depth array must leave the multisampled attachment intact");
+
+        const auto load = nativeTextureNodeBinding("textureLoad");
+        const auto coord = tsl.get("ivec2").call({}, {8, 6});
+        const auto first = call(load.call({}, {depth, coord}), "depth", {0});
+        const auto second = call(load.call({}, {depth, coord}), "depth", {1});
+        const auto copied = load.call({}, {copiedDepth, coord});
+        const auto deferred = load.call({}, {deferredDepth, coord});
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        // The direct copy selects primary layer zero and ArrayCamera ends with layer one.
+        const auto untouched = call(call(deferred, "oneMinus"), "mul", {call(second, "oneMinus")});
+        material.set("fragmentNode", vec4.call({}, {first, copied, untouched, 1}));
+        renderer.setRenderTarget(nullptr);
+        renderer.render(textureScene(material), singleCamera);
+        expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, {191, 191, 255},
+                    "A direct depth copy selects primary layer zero and ArrayCamera ends with layer one", 1);
+    }
+
+    if (!explicitDepth && samples == 4) {
+        const auto copiedDepth = nativeDepthTextureConstructor().construct({16, 12});
+        renderer.setRenderTarget(nativeRenderTargetConstructor().construct({16, 12}));
+        renderer.render(sentinel, cameras.get("0"));
+        renderer.copyFramebufferToTexture(copiedDepth);
+        renderer.setRenderTarget(target, 2);
+        renderer.copyFramebufferToTexture(copiedDepth);
+
+        const auto coord = tsl.get("ivec2").call({}, {8, 6});
+        const auto copied = nativeTextureNodeBinding("textureLoad").call({}, {copiedDepth, coord});
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        material.set("fragmentNode", vec4.call({}, {copied, call(copied, "oneMinus"), 0, 1}));
+        renderer.setRenderTarget(nullptr);
+        renderer.render(textureScene(material), singleCamera);
+        expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, green,
+                    "An implicit MSAA depth array copies its untouched primary layer in the default depth format", 1);
+    }
+
     // A view with no draws still clears its attachment at the start of its pass.
     call(scene, "remove", {far});
     renderer.setRenderTarget(target, 2);

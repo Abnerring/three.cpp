@@ -57,7 +57,8 @@ bool isDepthTexture(const JSValue& texture) {
 bool isMultisampledDepthTexture(const JSValue& builder, const JSValue& texture) {
     if (!isDepthTexture(texture)) return false;
     const auto target = texture.get("renderTarget");
-    if (target.isObject()) return target.get("samples").toNumber() >= 4;
+    if (target.isObject())
+        return !texture.get("isArrayTexture").strictEquals(true) && target.get("samples").toNumber() >= 4;
 
     const auto renderer = builder.get("renderer");
     const auto backend = renderer.get("backend");
