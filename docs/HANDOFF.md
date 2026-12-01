@@ -1,3 +1,9 @@
+# 2026-12-01 现代 Vulkan 跨目标深度复制
+
+- copyFramebufferToTexture 支持二维显式深度附件作为目标。已分配的纹理直接受写，首次分配使用所属目标的采样数。版本变化时分配新图像并在下次绑定时用于深度测试。
+- 重建二维深度附件时保留匹配的基础颜色纹理和 MSAA 颜色缓冲。分层 MSAA 深度复制以及其他层或立方体面的 MSAA 颜色保留仍待补齐。
+- Windows GPU 像素、Khronos 同步验证及固定版审计通过。
+
 # 2026-12-01 现代 Vulkan 四倍深度复制
 
 - copyFramebufferToTexture 可将二维四倍 MSAA 深度附件整幅复制到独立的深度纹理。首次分配按 currentSamples，后续复制及 WGSL 采样使用实际的采样数。

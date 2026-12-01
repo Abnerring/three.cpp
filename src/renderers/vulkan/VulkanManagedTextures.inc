@@ -245,11 +245,8 @@ struct ManagedTextureStorage final:VulkanTextureCommands::Storage {
     Impl& owner()const{const auto token=lifecycle.lock();if(!token||!token->owner||!token->owner->device)throw JSTypeError("Native Vulkan texture storage has been retired");return *token->owner;}
     void define(std::uint32_t layer,std::uint32_t level){const auto key=std::pair{layer,level};if(std::find(defined.begin(),defined.end(),key)==defined.end())defined.push_back(key);}
     bool isDefined(std::uint32_t layer,std::uint32_t level)const{return std::find(defined.begin(),defined.end(),std::pair{layer,level})!=defined.end();}
-    void allocateNodeMultisampleDepth(std::uint32_t format, std::uint32_t width, std::uint32_t height,
-                                      VkSampleCountFlagBits samples, const ManagedTextureShape& textureShape) {
-        auto next = managedTextureFormat(format);
-        next.width = width;
-        next.height = height;
+    void allocateNodeDepth(const TextureConfig& next, VkSampleCountFlagBits samples,
+                           const ManagedTextureShape& textureShape) {
         resource = owner().createManagedTextureResource(next, textureShape, {}, {}, {}, {}, false, samples);
         config = next;
         shape = textureShape;

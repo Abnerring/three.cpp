@@ -1787,6 +1787,78 @@ void runMultisampledFramebufferDepthCopy(WebGPURenderer& renderer) {
     expectPixel(pixels, 36, 24, {255, 64, 128}, "MSAA depth copy preserved cleared depth", 1);
 }
 
+void runFramebufferCopyToDepthAttachment(WebGPURenderer& renderer, unsigned samples) {
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
+    call(camera.get("position"), "set", {.1, 0, 4});
+    const auto tsl = nativeTSLBase();
+    const auto vec4 = tsl.get("vec4");
+    const auto half = nativePlaneGeometryConstructor().construct({1, 2});
+    const auto full = nativePlaneGeometryConstructor().construct({2, 2});
+    const auto sourceScene = nativeSceneConstructor().construct();
+    const auto initialDestination = nativeSceneConstructor().construct();
+    const auto nextDestination = nativeSceneConstructor().construct();
+    call(sourceScene, "add", {quad(half, vec4.call({}, {0, 0, 1, 1}), -.4, 2, 0)});
+    call(initialDestination, "add", {quad(full, vec4.call({}, {1, 0, 0, 1}), .1, 2.5, 0)});
+    call(nextDestination, "add", {quad(full, vec4.call({}, {0, 1, 0, 1}), .1, 1, 0)});
+
+    const auto makeTarget = [&](const JSValue& depth) {
+        auto options = JSValue::object();
+        options.set("depthTexture", depth);
+        options.set("samples", samples);
+        return nativeRenderTargetConstructor().construct({16, 12, options});
+    };
+    const auto sourceDepth = nativeDepthTextureConstructor().construct({16, 12, FloatType});
+    auto destinationDepth = nativeDepthTextureConstructor().construct({16, 12, FloatType});
+    const auto source = makeTarget(sourceDepth);
+    const auto destination = makeTarget(destinationDepth);
+    renderer.setRenderTarget(destination);
+    renderer.render(initialDestination, camera);
+    renderer.setRenderTarget(source);
+    renderer.render(sourceScene, camera);
+
+    bool aliasRejected = false;
+    try {
+        renderer.copyFramebufferToTexture(sourceDepth);
+    } catch (const std::invalid_argument& error) {
+        aliasRejected = std::string_view(error.what()).find("itself") != std::string_view::npos;
+    }
+    require(aliasRejected, "Copying a depth attachment to its own image must fail");
+    renderer.copyFramebufferToTexture(destinationDepth);
+    if (samples >= 4) {
+        // A new texture generation must become the owner's next attachment.
+        destinationDepth.set("needsUpdate", true);
+        renderer.copyFramebufferToTexture(destinationDepth);
+    }
+    const auto coldDepth = nativeDepthTextureConstructor().construct({16, 12, FloatType});
+    const auto coldOwner = makeTarget(coldDepth);
+    renderer.copyFramebufferToTexture(coldDepth);
+
+    renderer.setRenderTarget(destination);
+    renderer.object().set("autoClear", false);
+    renderer.render(nextDestination, camera);
+    renderer.object().set("autoClear", true);
+    const auto expectColor = [&](unsigned x, RGB rgb, const char* message) {
+        const auto bytes = await(renderer.readRenderTargetPixelsAsync(destination, x, 6, 1, 1));
+        for (std::size_t channel = 0; channel < rgb.size(); ++channel)
+            require(bytes.get(JSValue(channel)).strictEquals(rgb[channel]), message);
+    };
+    expectColor(3, red, "Copied written depth must occlude the next destination draw");
+    expectColor(12, green, "Copied cleared depth must let the next destination draw through");
+
+    const auto load = nativeTextureNodeBinding("textureLoad");
+    const auto depthAt = [&](unsigned x) {
+        return load.call({}, {sourceDepth, tsl.get("ivec2").call({}, {x, 6})});
+    };
+    auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+    const auto coldSample = load.call({}, {coldDepth, tsl.get("ivec2").call({}, {3, 6})});
+    material.set("fragmentNode", vec4.call({}, {depthAt(3), depthAt(12), coldSample, 1}));
+    renderer.setRenderTarget(nullptr);
+    renderer.render(textureScene(material), camera);
+    expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, {64, 255, 64},
+                "Copying preserves the source depth and populates a depth texture before its owner's first render", 1);
+    call(coldOwner, "dispose");
+}
+
 void runLayeredFramebufferCopy(WebGPURenderer& renderer, std::uint32_t samples) {
     auto cameras = JSValue::array();
     for (std::uint32_t layer = 0; layer < 2; ++layer) {
@@ -1906,6 +1978,7 @@ void run(bool validation) {
     runFramebufferCopies(renderer, camera);
     runMultisampledFramebufferDepthCopy(renderer);
     for (const std::uint32_t samples : {0u, 4u}) {
+        runFramebufferCopyToDepthAttachment(renderer, samples);
         runLayeredFramebufferCopy(renderer, samples);
         runArrayCameraDepthLayers(renderer, camera, samples, false);
         runArrayCameraDepthLayers(renderer, camera, samples, true);
