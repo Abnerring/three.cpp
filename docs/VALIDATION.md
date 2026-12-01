@@ -1,3 +1,9 @@
+# 2026-12-01 Octree 和 TSL 扩展
+
+- 固定版差分覆盖 Octree 的递归分割、候选顺序、球体和胶囊碰撞、射线、图层过滤及世界变换。
+- 固定版差分覆盖 curlNoise、voronoiNoise、Sepia、BleachBypass、GroundedSkybox、Raymarching 和 SoftParticles 的 18 个节点图与控制流场景。Vulkan 像素待验收。
+- 三项定向 CTest 和 1,251 项移植审计通过。
+
 # 2026-12-01 现代 Vulkan 帧缓冲复制
 
 - Windows GPU 像素覆盖默认帧缓冲的颜色与深度复制、矩形取整、分层 ArrayCamera 的复制顺序，以及四倍 MSAA 颜色解析和复制后的 mip 采样。

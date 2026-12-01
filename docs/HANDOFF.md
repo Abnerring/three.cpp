@@ -1,3 +1,8 @@
+# 2026-12-01 Octree 和 TSL 扩展
+
+- 移植 Octree、curlNoise、voronoiNoise、Sepia、BleachBypass、GroundedSkybox、Raymarching 和 SoftParticles，接入 addons 构建。三项固定版差分通过，TSL 的 GPU 像素待验收。
+- 刷新审计。缺失 284 项、已有代码待完整验收 657 项、Vulkan 待补齐或验收 290 项、依赖待验收 20 项。
+
 # 2026-12-01 现代 Vulkan 帧缓冲复制
 
 - 现代 Renderer 的 copyFramebufferToTexture 支持颜色和单采样深度。分层 ArrayCamera 按每个视图的绘制顺序重放复制，并保留请求当时的 mip 生成设置。

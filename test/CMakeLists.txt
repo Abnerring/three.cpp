@@ -896,6 +896,12 @@ if(THREECPP_BUILD_ADDONS)
     target_link_libraries(ThreeJsColorMathParityProbe PRIVATE threecpp::threecpp)
     add_executable(ThreeJsMeshSurfaceSamplerParityProbe unit/utils/parity/MeshSurfaceSamplerParityProbe.cpp)
     target_link_libraries(ThreeJsMeshSurfaceSamplerParityProbe PRIVATE threecpp::addons)
+    add_executable(ThreeJsOctreeParityProbe unit/utils/parity/OctreeParityProbe.cpp)
+    target_link_libraries(ThreeJsOctreeParityProbe PRIVATE threecpp::addons)
+    add_executable(ThreeJsTSLAddonMathParityProbe unit/utils/parity/TSLAddonMathParityProbe.cpp)
+    target_link_libraries(ThreeJsTSLAddonMathParityProbe PRIVATE threecpp::addons)
+    add_executable(ThreeJsTSLAddonUtilsParityProbe unit/utils/parity/TSLAddonUtilsParityProbe.cpp)
+    target_link_libraries(ThreeJsTSLAddonUtilsParityProbe PRIVATE threecpp::addons)
     add_executable(ThreeJsCameraUtilsParityProbe unit/utils/parity/CameraUtilsParityProbe.cpp)
     target_link_libraries(ThreeJsCameraUtilsParityProbe PRIVATE threecpp::addons)
     add_executable(ThreeJsFileLoaderParityProbe unit/utils/parity/FileLoaderParityProbe.cpp)
@@ -2236,6 +2242,15 @@ add_test(NAME threecpp.threejs-object-loader-parity
             add_test(NAME threecpp.threejs-mesh-surface-sampler-parity
                 COMMAND "${THREECPP_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/unit/utils/parity/compare-mesh-surface-sampler.mjs"
                 "${THREEJS_SOURCE_DIR}" "$<TARGET_FILE:ThreeJsMeshSurfaceSamplerParityProbe>")
+            add_test(NAME threecpp.threejs-octree-parity
+                COMMAND "${THREECPP_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/unit/utils/parity/compare-octree.mjs"
+                "${THREEJS_SOURCE_DIR}" "$<TARGET_FILE:ThreeJsOctreeParityProbe>")
+            add_test(NAME threecpp.threejs-tsl-addon-math-parity
+                COMMAND "${THREECPP_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/unit/utils/parity/compare-tsl-addon-math.mjs"
+                "${THREEJS_SOURCE_DIR}" "$<TARGET_FILE:ThreeJsTSLAddonMathParityProbe>")
+            add_test(NAME threecpp.threejs-tsl-addon-utils-parity
+                COMMAND "${THREECPP_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/unit/utils/parity/compare-tsl-addon-utils.mjs"
+                "${THREEJS_SOURCE_DIR}" "$<TARGET_FILE:ThreeJsTSLAddonUtilsParityProbe>")
             add_test(NAME threecpp.threejs-color-spaces-parity
                 COMMAND "${THREECPP_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/unit/utils/parity/compare-color-spaces.mjs"
                 "${THREEJS_SOURCE_DIR}" "$<TARGET_FILE:ThreeJsColorSpacesParityProbe>")

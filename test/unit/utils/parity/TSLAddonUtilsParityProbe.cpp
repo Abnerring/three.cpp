@@ -1,0 +1,270 @@
+#include "animation/AnimationUtils.h"
+#include "nodes/accessors/Camera.h"
+#include "nodes/accessors/ModelNode.h"
+#include "nodes/accessors/Position.h"
+#include "nodes/core/StackNode.h"
+#include "nodes/tsl/TSLBase.h"
+#include "nodes/tsl/TSLFunctionRuntime.h"
+#include "tsl/utils/GroundedSkybox.h"
+#include "tsl/utils/Raymarching.h"
+#include "tsl/utils/SoftParticles.h"
+#include <iostream>
+#include <stdexcept>
+
+namespace {
+using namespace TSLFunctionRuntime;
+
+const std::vector<std::string> fields{
+    "nodeType", "node", "value", "method", "op", "aNode", "bNode", "cNode", "nodes", "condNode",
+    "ifNode", "elseNode", "targetNode", "sourceNode", "convertTo", "components", "intent", "name",
+    "shaderNode", "rawInputs", "jsFunc", "layout", "params", "snippet", "uvNode", "levelNode"
+};
+
+void push(JSValue array, const JSValue& item) { array.set(array.length(), item); }
+
+JSValue array(const Args& items) {
+    auto out = JSValue::array();
+    for (const auto& item : items) push(out, item);
+    return out;
+}
+
+JSValue node(const char* type, const Args& args) {
+    return nativeTSLBaseBinding(type).call({}, args);
+}
+
+class Graph {
+    const std::vector<std::pair<JSValue, const char*>> accessors{
+        {nativeCameraBinding("cameraPosition"), "@cameraPosition"},
+        {nativeCameraBinding("cameraNear"), "@cameraNear"},
+        {nativeCameraBinding("cameraFar"), "@cameraFar"},
+        {nativePositionBinding("positionWorld"), "@positionWorld"},
+        {nativePositionBinding("positionView"), "@positionView"},
+        {nativePositionBinding("positionGeometry"), "@positionGeometry"},
+        {nativeModelNodeBinding("modelWorldMatrixInverse"), "@modelWorldMatrixInverse"}
+    };
+    Args seen;
+    JSValue objects = JSValue::array();
+
+    JSValue encode(const JSValue& value) {
+        for (const auto& [source, name] : accessors) if (value.sameValue(source)) return name;
+        if (value.isUndefined()) return "@undefined";
+        if (value.isCallable()) {
+            if (!value.get("isFn").toBoolean()) return "@function";
+            auto out = JSValue::object();
+            own(out, "fn", encode(value.get("shaderNode")));
+            return out;
+        }
+        if (!value.isObject()) return value;
+        if (value.get("isDepthTexture").toBoolean()) return "@depthTexture";
+        if (value.get("isVector3").toBoolean()) return array({value.get("x"), value.get("y"), value.get("z")});
+        auto ref = JSValue::object();
+        for (std::size_t i = 0; i < seen.size(); ++i) if (value.sameValue(seen[i])) {
+            own(ref, "ref", i);
+            return ref;
+        }
+        own(ref, "ref", seen.size());
+        seen.push_back(value);
+        auto row = JSValue::object(), entries = JSValue::array();
+        const auto isArray = value.type() == JSValue::Type::Array;
+        const auto isNode = value.get("isNode").toBoolean();
+        own(row, "kind", isArray ? JSValue("array") : isNode ? value.get("type") : JSValue("object"));
+        own(row, "entries", entries);
+        push(objects, row);
+        if (isArray) {
+            for (unsigned i = 0; i < value.length(); ++i) push(entries, encode(value.get(JSValue(i))));
+        } else {
+            for (const auto& key : isNode ? fields : value.keys()) {
+                if (value.hasOwn(key)) push(entries, array({key, encode(value.get(key))}));
+            }
+        }
+        return ref;
+    }
+
+  public:
+    JSValue operator()(const JSValue& root) {
+        auto out = JSValue::object();
+        own(out, "root", encode(root));
+        own(out, "objects", objects);
+        return out;
+    }
+};
+
+template<typename Predicate>
+JSValue find(const JSValue& root, const Predicate& predicate, Args& seen) {
+    if (!root.isObject() && !root.isCallable()) return {};
+    for (const auto& value : seen) if (root.sameValue(value)) return {};
+    seen.push_back(root);
+    if (predicate(root)) return root;
+    if (root.isCallable()) {
+        return find(root.get("shaderNode"), predicate, seen);
+    }
+    const auto keys = root.get("isNode").toBoolean() ? fields : root.keys();
+    for (const auto& key : keys) {
+        if (!root.hasOwn(key)) continue;
+        const auto found = find(root.get(key), predicate, seen);
+        if (!found.isUndefined()) return found;
+    }
+    return {};
+}
+
+template<typename Predicate>
+JSValue find(const JSValue& root, const Predicate& predicate, const char* failure) {
+    Args seen;
+    const auto found = find(root, predicate, seen);
+    if (found.isUndefined()) throw std::runtime_error(failure);
+    return found;
+}
+
+template<typename Callback>
+JSValue stacked(const Callback& callback) {
+    const auto read = nativeTSLBaseBinding("getCurrentStack");
+    const auto write = nativeTSLBaseBinding("setCurrentStack");
+    const auto previous = read.call({}, {});
+    const auto stack = nativeStackNodeConstructor().construct();
+    write.call({}, {stack});
+    try {
+        const auto value = callback();
+        auto out = JSValue::object();
+        own(out, "value", value);
+        own(out, "nodes", stack.get("nodes"));
+        write.call({}, {previous});
+        return out;
+    } catch (...) {
+        write.call({}, {previous});
+        throw;
+    }
+}
+
+bool firstLayoutInput(const JSValue& value, const char* name) {
+    const auto layout = value.get("layout");
+    if (!layout.isObject()) return false;
+    const auto inputs = layout.get("inputs");
+    if (!inputs.isObject() || inputs.length() == 0) return false;
+    return inputs.get("0").get("name").strictEquals(name);
+}
+
+JSValue skybox(bool small) {
+    const auto radius = node("float", {small ? 12 : 80});
+    const auto height = node("float", {small ? 0.0 : 4.25});
+    const auto invocation = getGroundProjectedNormal(radius, height);
+    const auto shader = nativeGroundedSkyboxModule().get("getGroundProjectedNormal").get("shaderNode");
+    const auto result = stacked([&] { return invoke(shader, "jsFunc")({array({radius, height})}); });
+    auto nodes = result.get("nodes");
+    auto layers = JSValue::array();
+    for (int i = 0; i < 3; ++i) {
+        const auto branch = find(nodes, [](const JSValue& item) {
+            const auto alternative = item.get("ifNode");
+            return alternative.isObject() && alternative.get("jsFunc").isCallable();
+        }, "Ground projection conditional missing");
+        nodes = stacked([&] { return invoke(branch.get("ifNode"), "jsFunc")(); }).get("nodes");
+        push(layers, nodes);
+    }
+    auto out = JSValue::object();
+    own(out, "invocation", invocation);
+    own(out, "result", result);
+    own(out, "layers", layers);
+    return Graph()(out);
+}
+
+JSValue raymarch(bool nodeSteps) {
+    auto callbacks = JSValue::array();
+    const auto steps = nodeSteps ? node("float", {13}) : JSValue(7);
+    const auto callback = JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+        const auto inputs = args[0];
+        push(captures[0], inputs);
+        invoke(inputs.get("positionRay").get("y"), "addAssign")({inputs.get("stepSize")});
+        return {};
+    }, {callbacks}, "", 1);
+    const auto result = stacked([&] {
+        return nativeRaymarchingModule().get("RaymarchingBox").call({}, {steps, callback});
+    });
+    if (callbacks.length() != 0) throw std::runtime_error("Raymarch callback ran before loop setup");
+    const auto loop = find(result.get("nodes"), [](const JSValue& value) {
+        return value.get("type").strictEquals("LoopNode");
+    }, "Raymarch loop missing");
+    const auto body = stacked([&] {
+        return invoke(loop.get("params").get("1").get("shaderNode"), "jsFunc")({JSValue::object()});
+    });
+    if (callbacks.length() != 1) throw std::runtime_error("Raymarch callback count differs");
+    const auto slab = find(result.get("nodes"), [](const JSValue& value) {
+        return firstLayoutInput(value, "orig");
+    }, "Raymarch intersection shader missing");
+    const auto hit = stacked([&] {
+        auto inputs = JSValue::object();
+        own(inputs, "orig", node("vec3", {2, -.5, 1}));
+        own(inputs, "dir", node("vec3", {-1, .25, -.125}));
+        return invoke(slab, "jsFunc")({inputs});
+    });
+    auto out = JSValue::object();
+    own(out, "result", result);
+    own(out, "callbacks", callbacks);
+    own(out, "body", body);
+    own(out, "hit", hit);
+    return Graph()(out);
+}
+
+JSValue soft(const JSValue& mode) {
+    auto reads = JSValue::array(), params = JSValue::object();
+    const std::vector<std::pair<std::string, JSValue>> values{
+        {"opacity", node("float", {.75})}, {"distance", node("float", {3.5})},
+        {"contrast", 4}, {"viewportDepth", node("float", {.25})}
+    };
+    for (const auto& [key, value] : values) {
+        if (mode.strictEquals("getters")) {
+            JSPropertyDescriptor desc;
+            desc.getter = JSValue::function(+[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+                const auto key = captures[1];
+                push(captures[0], key);
+                return key.strictEquals("distance") || key.strictEquals("viewportDepth") ? JSValue{} : captures[2];
+            }, {reads, key, value});
+            desc.enumerable = true;
+            params.defineProperty(key, desc);
+        } else {
+            own(params, key.c_str(), value);
+        }
+    }
+    const auto result = stacked([&] { return softParticles(mode.strictEquals("default") ? JSValue{} : params); });
+    const auto curve = find(result.get("value"), [](const JSValue& value) {
+        return firstLayoutInput(value, "input");
+    }, "Soft particle contrast curve missing");
+    const auto contrast = stacked([&] {
+        return invoke(curve, "jsFunc")({array({node("float", {.625}), node("float", {3})})});
+    });
+    auto out = JSValue::object();
+    own(out, "result", result);
+    own(out, "reads", reads);
+    own(out, "contrast", contrast);
+    return Graph()(out);
+}
+
+JSValue evaluate(const JSValue& request) {
+    const auto kind = request.get("kind");
+    const auto mode = request.get("mode");
+    if (kind.strictEquals("skybox")) return skybox(mode.strictEquals("small"));
+    if (kind.strictEquals("raymarch")) return raymarch(mode.strictEquals("node"));
+    if (kind.strictEquals("soft")) return soft(mode);
+    throw std::runtime_error("Unknown TSL addon scenario");
+}
+}
+
+int main() {
+    try {
+        const std::string input(std::istreambuf_iterator<char>(std::cin), {});
+        const auto cases = Animation_detail::parseJSON(input);
+        auto out = JSValue::array();
+        for (unsigned i = 0; i < cases.length(); ++i) {
+            const auto request = cases.get(JSValue(i));
+            try {
+                push(out, evaluate(request));
+            } catch (const std::exception& error) {
+                std::cerr << request.get("kind").toString() << '/' << request.get("mode").toString()
+                          << ": " << error.what() << '\n';
+                return 1;
+            }
+        }
+        std::cout << out.toJSON()->dump();
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

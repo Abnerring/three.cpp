@@ -638,6 +638,14 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/math/ColorSpaces.cpp
         examples/jsm/math/Capsule.cpp
         examples/jsm/math/OBB.cpp
+        examples/jsm/math/Octree.cpp
+        examples/jsm/tsl/display/BleachBypass.cpp
+        examples/jsm/tsl/display/Sepia.cpp
+        examples/jsm/tsl/math/curlNoise.cpp
+        examples/jsm/tsl/math/voronoiNoise.cpp
+        examples/jsm/tsl/utils/GroundedSkybox.cpp
+        examples/jsm/tsl/utils/Raymarching.cpp
+        examples/jsm/tsl/utils/SoftParticles.cpp
         examples/jsm/math/SimplexNoise.cpp
         examples/jsm/math/MeshSurfaceSampler.cpp
         examples/jsm/utils/CameraUtils.cpp

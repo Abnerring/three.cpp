@@ -230,9 +230,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 649,
+    "partial-unverified": 657,
     "vulkan-port-pending": 290,
-    "missing": 292,
+    "missing": 284,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -246,8 +246,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 292,
-        "partial-unverified": 184,
+        "missing": 284,
+        "partial-unverified": 192,
         "dependency-unverified": 20
       }
     }
@@ -530,7 +530,7 @@
       "path": "examples/jsm/math",
       "upstreamFiles": 10,
       "moduleCount": 10,
-      "modulesWithCppFiles": 8,
+      "modulesWithCppFiles": 9,
       "verifiedComplete": 0
     },
     {
@@ -614,7 +614,7 @@
       "path": "examples/jsm/tsl/display",
       "upstreamFiles": 49,
       "moduleCount": 49,
-      "modulesWithCppFiles": 0,
+      "modulesWithCppFiles": 2,
       "verifiedComplete": 0
     },
     {
@@ -635,7 +635,7 @@
       "path": "examples/jsm/tsl/math",
       "upstreamFiles": 3,
       "moduleCount": 3,
-      "modulesWithCppFiles": 0,
+      "modulesWithCppFiles": 2,
       "verifiedComplete": 0
     },
     {
@@ -649,7 +649,7 @@
       "path": "examples/jsm/tsl/utils",
       "upstreamFiles": 6,
       "moduleCount": 6,
-      "modulesWithCppFiles": 0,
+      "modulesWithCppFiles": 3,
       "verifiedComplete": 0
     },
     {
@@ -29538,11 +29538,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "ba707e8db4435b8a322c3415e6abb421182b71d30315ab565dc640d02a005286",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/math/Octree.h",
+      "implementation": "examples/jsm/math/Octree.cpp",
       "expectedHeader": "examples/jsm/math/Octree.h",
       "expectedImplementation": "examples/jsm/math/Octree.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -33477,11 +33477,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "fb9d50d9470d2bcb3c27331077db730208757d0f5eaff9631b8244d60ad2d3f3",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/tsl/display/BleachBypass.h",
+      "implementation": "examples/jsm/tsl/display/BleachBypass.cpp",
       "expectedHeader": "examples/jsm/tsl/display/BleachBypass.h",
       "expectedImplementation": "examples/jsm/tsl/display/BleachBypass.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "partial-static",
       "verification": {
@@ -34287,11 +34287,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "af98db1cbbebcfd98e5b91b182f72610f9c4c7743a935acd365feea3d3a83d9c",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/tsl/display/Sepia.h",
+      "implementation": "examples/jsm/tsl/display/Sepia.cpp",
       "expectedHeader": "examples/jsm/tsl/display/Sepia.h",
       "expectedImplementation": "examples/jsm/tsl/display/Sepia.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "partial-static",
       "verification": {
@@ -34962,11 +34962,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "f383c671dbdb6ae651fe32d7658ff2b9eff8c144f469644966de74c7cf935ecc",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/tsl/math/curlNoise.h",
+      "implementation": "examples/jsm/tsl/math/curlNoise.cpp",
       "expectedHeader": "examples/jsm/tsl/math/curlNoise.h",
       "expectedImplementation": "examples/jsm/tsl/math/curlNoise.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "partial-static",
       "verification": {
@@ -34989,11 +34989,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "bd8f454b63c8dd52afcc65cbc41bc0d5902cda199c2b1cdaf489130126adfbeb",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/tsl/math/voronoiNoise.h",
+      "implementation": "examples/jsm/tsl/math/voronoiNoise.cpp",
       "expectedHeader": "examples/jsm/tsl/math/voronoiNoise.h",
       "expectedImplementation": "examples/jsm/tsl/math/voronoiNoise.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "partial-static",
       "verification": {
@@ -35070,11 +35070,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "3a2e28f38b308abac4c50cd694244feb2c4d8631db3c7fb5cd96956f9afea771",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/tsl/utils/GroundedSkybox.h",
+      "implementation": "examples/jsm/tsl/utils/GroundedSkybox.cpp",
       "expectedHeader": "examples/jsm/tsl/utils/GroundedSkybox.h",
       "expectedImplementation": "examples/jsm/tsl/utils/GroundedSkybox.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "partial-static",
       "verification": {
@@ -35124,11 +35124,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "fa759108a65d4d1dc88c57cbabf5e3a403bb7b890cf82c23b8fbd372721ca4aa",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/tsl/utils/Raymarching.h",
+      "implementation": "examples/jsm/tsl/utils/Raymarching.cpp",
       "expectedHeader": "examples/jsm/tsl/utils/Raymarching.h",
       "expectedImplementation": "examples/jsm/tsl/utils/Raymarching.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -35151,11 +35151,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "76cd35c1dd3bb55d7cf7b4c49be90112e4091725b78d80f9590cbae39b60f25b",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/tsl/utils/SoftParticles.h",
+      "implementation": "examples/jsm/tsl/utils/SoftParticles.cpp",
       "expectedHeader": "examples/jsm/tsl/utils/SoftParticles.h",
       "expectedImplementation": "examples/jsm/tsl/utils/SoftParticles.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
