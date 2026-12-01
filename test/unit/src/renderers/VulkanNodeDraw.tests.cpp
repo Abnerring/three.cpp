@@ -1414,6 +1414,40 @@ void runLayeredRenderTargets(WebGPURenderer& renderer, const JSValue& camera, st
                  "WebGPU cube direction -X samples the rendered +X face");
     expectSample(sampleCube.call({}, {cube.get("texture"), vec3.call({}, {0, 0, -1})}), blue,
                  "Sampling the rendered -Z cube face");
+
+    if (samples == 4) {
+        auto arrayDepth = nativeDepthTextureConstructor().construct({16, 12, FloatType});
+        auto cubeDepth = nativeDepthTextureConstructor().construct({16, 16, FloatType});
+        options.set("depthTexture", arrayDepth);
+        cubeOptions.set("depthTexture", cubeDepth);
+        const auto depthArray = nativeRenderTargetConstructor().construct({16, 12, options});
+        const auto depthCube = nativeCubeRenderTargetConstructor().construct({16, cubeOptions});
+        const auto emptyScene = nativeSceneConstructor().construct();
+        const auto checkStoredColors = [&](JSValue target, JSValue depthTexture, std::uint32_t first, std::uint32_t second,
+                                           const char* firstMessage, const char* secondMessage) {
+            target.set("storeMultisampledColorBuffer", true);
+            // Keep the colors only in the multisampled attachments until after the depth update.
+            target.set("resolveColorBuffer", false);
+            draw(target, first, 0, redScene);
+            draw(target, second, 0, blueScene);
+
+            depthTexture.set("needsUpdate", true);
+            target.set("resolveColorBuffer", true);
+            renderer.object().set("autoClear", false);
+            draw(target, second, 0, emptyScene);
+            draw(target, first, 0, emptyScene);
+            renderer.object().set("autoClear", true);
+            expectLayer(target, first, red, firstMessage);
+            expectLayer(target, second, blue, secondMessage);
+        };
+        checkStoredColors(depthArray, arrayDepth, 1, 2,
+                          "Depth update lost stored MSAA color in array layer 1",
+                          "Depth update lost stored MSAA color in array layer 2");
+        checkStoredColors(depthCube, cubeDepth, 3, 5,
+                          "Depth update lost stored MSAA color in cube face 3",
+                          "Depth update lost stored MSAA color in cube face 5");
+        renderer.setRenderTarget(nullptr);
+    }
 }
 
 void runTextureGather(WebGPURenderer& renderer) {

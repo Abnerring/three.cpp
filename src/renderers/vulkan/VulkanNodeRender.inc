@@ -103,19 +103,22 @@ std::vector<std::shared_ptr<NodeDataTexture>> nodeDataTextures;
 std::map<VkFormat, TextureRef> nodeDefaultImages;
 
 struct NodeRenderTarget {
+    using Subresource = std::pair<std::uint32_t, std::uint32_t>;
+
     struct SubresourceFramebuffer {
         JSValue framebuffer, resolveFramebuffer, depth;
-        std::vector<JSValue> multisampleAttachments;
     };
     JSWeakValue owner, disposeListener;
     JSValue framebuffer, multisampleFramebuffer, depth;
     JSValue depthImage;
     JSWeakValue depthTexture;
-    std::vector<JSValue> images, multisampleAttachments;
+    std::vector<JSValue> images;
+    // Color storage survives framebuffer rebuilds when only depth changes.
+    std::map<Subresource, std::vector<JSValue>> multisampleColors;
     std::vector<JSWeakValue> textures;
     std::vector<std::uint32_t> formats, mipLevels;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> colorShapes;
-    std::map<std::pair<std::uint32_t, std::uint32_t>, SubresourceFramebuffer> subresourceFramebuffers;
+    std::map<Subresource, SubresourceFramebuffer> subresourceFramebuffers;
     std::map<std::uint32_t, JSValue> sharedDepthMips;
     std::uint32_t width = 0, height = 0, depthFormat = 0, samples = 1;
     std::uint32_t requestedSamples = 1;
@@ -152,8 +155,6 @@ static JSValue nodeFramebufferCall(const JSValue& gl, const char* name, const st
 void releaseNodeSubresourceFramebuffer(const JSValue& gl, const NodeRenderTarget::SubresourceFramebuffer& level) {
     if (!level.framebuffer.isUndefined()) nodeFramebufferCall(gl, "deleteFramebuffer", {level.framebuffer});
     if (!level.resolveFramebuffer.isUndefined()) nodeFramebufferCall(gl, "deleteFramebuffer", {level.resolveFramebuffer});
-    for (const auto& attachment : level.multisampleAttachments)
-        nodeFramebufferCall(gl, "deleteRenderbuffer", {attachment});
     if (!level.depth.isUndefined()) nodeFramebufferCall(gl, "deleteRenderbuffer", {level.depth});
 }
 
@@ -166,8 +167,9 @@ void releaseNodeRenderTarget(const JSValue& gl, const NodeRenderTarget& entry, b
         nodeFramebufferCall(gl, "deleteFramebuffer", {entry.multisampleFramebuffer});
     if (!entry.depth.isUndefined()) nodeFramebufferCall(gl, "deleteRenderbuffer", {entry.depth});
     if (!releaseColors) return;
-    for (const auto& attachment : entry.multisampleAttachments)
-        nodeFramebufferCall(gl, "deleteRenderbuffer", {attachment});
+    for (const auto& [subresource, colors] : entry.multisampleColors)
+        for (const auto& attachment : colors)
+            nodeFramebufferCall(gl, "deleteRenderbuffer", {attachment});
     for (const auto& image : entry.images) nodeFramebufferCall(gl, "deleteTexture", {image});
     for (const auto& weak : entry.textures) {
         if (const auto texture = weak.lock())
@@ -484,7 +486,9 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
     }
     auto& entry = cached ? *current : next;
     JSValue selected = entry.drawFramebuffer();
+    const auto subresource = NodeRenderTarget::Subresource{mip, face};
     NodeRenderTarget::SubresourceFramebuffer newLevel;
+    std::vector<JSValue> newLevelColors;
     JSValue newSharedDepth;
     const auto attachTexture = [&](std::uint32_t attachment, std::uint32_t binding, const JSValue& image,
                                    std::uint32_t level, std::uint32_t layer) {
@@ -589,7 +593,7 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
                 if (reuseColors) {
                     next.images = current->images;
                     next.textures = current->textures;
-                    next.multisampleAttachments = current->multisampleAttachments;
+                    next.multisampleColors = current->multisampleColors;
                 } else {
                     for (std::uint32_t i = 0; i < count; ++i) {
                         const auto image = nodeFramebufferCall(gl, "createTexture");
@@ -610,7 +614,7 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
                     }
                 }
                 const auto outputs = attachColors(0, 0);
-                if (samples > 1) attachMultisampleColors(selected, outputs, next.multisampleAttachments);
+                if (samples > 1) attachMultisampleColors(selected, outputs, next.multisampleColors[{0, 0}]);
                 if (explicitDepth) {
                     next.depthTexture = JSWeakValue(depthTexture);
                     if (reuseDepth) {
@@ -633,7 +637,6 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
             }
             restoreBindings();
         }
-        const auto subresource = std::pair{mip, face};
         if (mip || face) {
             if (const auto found = entry.subresourceFramebuffers.find(subresource); found != entry.subresourceFramebuffers.end()) {
                 selected = found->second.framebuffer;
@@ -644,8 +647,11 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
                 nodeFramebufferCall(gl, "bindFramebuffer",
                     {framebuffer, samples > 1 ? newLevel.resolveFramebuffer : selected});
                 const auto outputs = attachColors(mip, face);
-                if (samples > 1)
-                    attachMultisampleColors(selected, outputs, newLevel.multisampleAttachments);
+                if (samples > 1) {
+                    const auto colors = entry.multisampleColors.find(subresource);
+                    attachMultisampleColors(selected, outputs,
+                        colors == entry.multisampleColors.end() ? newLevelColors : colors->second);
+                }
                 if (explicitDepth && useDepth) {
                     attachDepthTexture(entry.depthImage, face);
                 } else if (useDepth) {
@@ -667,11 +673,14 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
         nodeFramebufferCall(gl, "bindFramebuffer", {0x8ca9, oldDraw});
         nodeFramebufferCall(gl, "bindFramebuffer", {0x8ca8, oldRead});
         releaseNodeSubresourceFramebuffer(gl, newLevel);
+        for (const auto& attachment : newLevelColors)
+            nodeFramebufferCall(gl, "deleteRenderbuffer", {attachment});
         if (!newSharedDepth.isUndefined()) nodeFramebufferCall(gl, "deleteRenderbuffer", {newSharedDepth});
         if (!cached) releaseNodeRenderTarget(gl, next, !reuseColors);
         throw;
     }
-    if (!newLevel.framebuffer.isUndefined()) entry.subresourceFramebuffers.emplace(std::pair{mip, face}, std::move(newLevel));
+    if (!newLevel.framebuffer.isUndefined()) entry.subresourceFramebuffers.emplace(subresource, std::move(newLevel));
+    if (!newLevelColors.empty()) entry.multisampleColors.emplace(subresource, std::move(newLevelColors));
     if (!newSharedDepth.isUndefined()) entry.sharedDepthMips.emplace(mip, std::move(newSharedDepth));
     if (!cached) {
         if (current == nodeRenderTargets.end()) {
