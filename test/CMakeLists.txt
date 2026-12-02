@@ -846,6 +846,7 @@ if(THREECPP_BUILD_ADDONS)
         unit/addons/src/ReflectorNode.tests.cpp
         unit/addons/src/PhysicalLightingModel.tests.cpp
         unit/addons/loaders/materialx/MaterialXLog.tests.cpp
+        unit/addons/loaders/materialx/MaterialXLoaderResources.tests.cpp
         unit/addons/environments/DebugEnvironment.tests.cpp
         unit/addons/objects/GroundedSkybox.tests.cpp
         unit/addons/transpiler/TranspilerUtils.tests.cpp
@@ -1453,6 +1454,10 @@ threecpp_materialx_parity(Parser parser)
 threecpp_materialx_parity(Utils utils)
 threecpp_materialx_parity(InterfaceValidation interface-validation)
 threecpp_materialx_parity(NodeLibrary node-library)
+threecpp_materialx_parity(CompileRegistry compile-registry)
+threecpp_materialx_parity(Archive archive)
+threecpp_materialx_parity(Loader loader)
+threecpp_materialx_parity(SurfaceMappings surface-mappings)
 threecpp_materialx_parity(Hextile hextile)
 add_executable(ThreeJsMaterialXLogParityProbe unit/utils/parity/MaterialXLogParityProbe.cpp)
 add_executable(ThreeJsMaterialXNodeDefsParityProbe unit/utils/parity/MaterialXNodeDefsParityProbe.cpp)
@@ -1783,6 +1788,12 @@ if(THREECPP_BUILD_VULKAN)
         add_executable(VulkanNodeDrawTests unit/src/renderers/VulkanNodeDraw.tests.cpp)
         target_link_libraries(VulkanNodeDrawTests PRIVATE threecpp::vulkan)
         if(THREECPP_BUILD_ADDONS)
+            add_executable(MaterialXLoaderPixelsTests unit/src/renderers/MaterialXLoaderPixels.tests.cpp)
+            target_link_libraries(MaterialXLoaderPixelsTests PRIVATE threecpp::addons threecpp::vulkan)
+            if(THREEJS_SOURCE_DIR)
+                add_test(NAME threecpp.materialx-loader-pixels COMMAND MaterialXLoaderPixelsTests "${THREEJS_SOURCE_DIR}")
+                set_tests_properties(threecpp.materialx-loader-pixels PROPERTIES LABELS "GPU;Vulkan" TIMEOUT 180)
+            endif()
             add_executable(MaterialXHextilePixelsTests unit/src/renderers/MaterialXHextilePixels.tests.cpp)
             target_link_libraries(MaterialXHextilePixelsTests PRIVATE threecpp::addons threecpp::vulkan)
             add_test(NAME threecpp.materialx-hextile-pixels COMMAND MaterialXHextilePixelsTests)

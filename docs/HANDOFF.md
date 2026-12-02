@@ -1,3 +1,8 @@
+# 2026-12-03 公开 MaterialX 加载器、纹理资源与表面材质
+
+- MaterialXLoader 支持 XML 和 ZIP，按文档内 nodedef 解析节点和默认值，并经编译注册表和表面映射生成原生节点材质。load 和 loadAsync 等待纹理资源，dispose 撤销归档 URL。宿主可通过 ImageLoader 或 ImageBitmapLoader 的解码接口读取归档原始字节。
+- 公开加载器的 21 个场景已和固定上游对照。Windows Vulkan 已用加载器返回的材质验证节点颜色和真实样本的透明混合。下一步用含可解码纹理的归档验证采样与方向，同时补齐现代渲染器中环境光节点的查找、注册和物理材质使用的双通道半浮点 DFG 纹理。完整测试边界见 docs/VALIDATION.md，工作量估算见 docs/NEXT-STEPS.md。
+
 # 2026-12-03 MaterialX 节点库与共享诊断
 
 - MaterialXNodeLibrary::MtlXLibrary 导出当前运行环境共享的可变注册表。校验器读取这份注册表和 MaterialXLog 的错误码，创建后添加类别或替换错误码也会影响后续诊断。

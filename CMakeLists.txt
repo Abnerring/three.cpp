@@ -462,7 +462,7 @@ target_sources(threecpp PRIVATE
     src/nodes/core/NodeConstants.cpp
     src/nodes/core/Node.cpp
     src/loaders/DataTextureLoader.cpp
-    src/loaders/CompressedTextureLoader.cpp src/loaders/MaterialLoader.cpp src/loaders/FileLoader.cpp
+    src/loaders/CompressedTextureLoader.cpp src/loaders/MaterialLoader.cpp src/loaders/FileLoader.cpp src/loaders/NativeBlobURL.cpp
     src/loaders/ObjectLoader.cpp
     src/loaders/ObjectLoaderRuntime.cpp
     src/loaders/ObjectLoaderShapes.cpp
@@ -672,6 +672,10 @@ if(THREECPP_BUILD_ADDONS)
     examples/jsm/environments/ColorEnvironment.cpp
     examples/jsm/utils/ColorUtils.cpp
     examples/jsm/misc/MorphAnimMesh.cpp
+    examples/jsm/loaders/materialx/MaterialXDocument.cpp
+    examples/jsm/loaders/materialx/MaterialXArchive.cpp
+    examples/jsm/loaders/materialx/MaterialXSurfaceMappings.cpp
+    examples/jsm/loaders/materialx/compile/MaterialXCompileRegistry.cpp
     examples/jsm/loaders/materialx/MaterialXLog.cpp
     examples/jsm/loaders/materialx/MaterialXNodeInterfaceRegistry.cpp
     examples/jsm/loaders/materialx/MaterialXNodeDefs.cpp

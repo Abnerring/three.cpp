@@ -3,27 +3,25 @@
 本文件是**精简接手入口**。完整历史在 `docs/HANDOFF.md`（>1MB，按时间从新到旧），
 进度真源是 `docs/port-status.json`（由 `utils/port-audit.mjs` 生成，勿手改）。
 
-## 1. 总进度（2026-12-03 已重跑固定版本审计）
+## 1. 总进度（2026-12-03 固定版本审计）
 
-| 范围 | missing | partial-unverified | 其他 |
-|---|---|---|---|
-| `src` | **0** | 465 | vulkan-port-pending 290 |
-| `examples/jsm` | **272** | 204 | dependency-unverified 20 |
+上游固定为 `11738a9d55e502fb484cefffcea3a66dc44e9fe9`（187dev）。`port-audit.mjs --check` 已核对 `src` 和 `examples/jsm` 下的 1,251 个 JS 模块，AST 解析错误为 0。当前最直接的开发缺口是 **268 个自有扩展还没有同路径 C++ 头文件或实现文件，占 476 个自有扩展的 56.3%**。
 
-上游固定为 `11738a9d55e502fb484cefffcea3a66dc44e9fe9`（`upstream.json`）；审计脚本**拒绝其他 commit**。
+| 范围 | 上游 JS 模块 | 缺对应文件 | 有对应文件，待行为验收 | 单独跟踪 |
+|---|---:|---:|---:|---|
+| `src` | 755 | 0（非渲染器） | 465 | 290 个渲染器模块 |
+| `examples/jsm` | 496 | 268 | 208 | 20 个第三方依赖模块 |
 
-290 个 Vulkan 模块中，209 项有同路径 C++ 头文件或实现文件，81 项未找到。共享 Vulkan 后端也承载了部分上游模块的功能。四类合计 1,251 个模块；`partial-unverified` 表示已有对应代码，`vulkan-port-pending` 也可能已有部分实现。二者均不代表全功能通过，文件覆盖率不能换算成完成率。普通 src 的对应文件缺失数已为 0；Vulkan 分类内的渲染器主执行链及已有模块的完整行为验收仍待完成。
+审计把全部 290 个 `src/renderers` 模块列为 `vulkan-port-pending`。其中 209 个已有同路径 C++ 文件，81 个未发现同路径文件，部分功能由共享 Vulkan 后端承担。20 个 `examples/jsm/libs` 模块单独接受依赖验收。文件清单衡量的是源码对应关系，公开 API、差分、GPU 实测和平台验收的覆盖范围见 `docs/VALIDATION.md`。
 
-自有扩展共 476 个。2026-11-06 的 `a25f6376` 有 322 个缺少对应文件，2026-12-03 的 `da89d6a8` 有 273 个。当前工作树新增 MaterialX 节点库后，还缺 **272 个**（57.1%）。缺口最大的目录是 `examples/jsm/tsl`（57 个）和 `examples/jsm/inspector`（41 个），其次是 `generators` 和 `misc`（各 15 个）。
+2026-11-06 的 `a25f6376` 与本轮清单中的 1,251 个源码路径及其 SHA-256 逐项相同。按这份固定清单检查 Git 文件树，11 月 6 日缺 322 个自有扩展，到 12 月 3 日的 `152ca37f` 缺 272 个。本轮补入 MaterialXArchive、MaterialXDocument、MaterialXSurfaceMappings 和 MaterialXCompileRegistry 后降至 268 个。现有缺口集中在 `tsl`（57 个）、`inspector`（41 个）、`generators` 和 `misc`（各 15 个）。
 
-按固定上游 JS 文件的物理行数统计，包含注释和空行。下表按模块大小列出数量。
-
-| 自有扩展 | 模块数 | 上游总行数 | 每模块中位行数 | ≤100 行 | 101–300 行 | 301–1,000 行 | >1,000 行 |
+| 自有扩展 | 模块数 | 上游总行数（含注释和空行） | 每模块中位行数 | ≤100 行 | 101–300 行 | 301–1,000 行 | >1,000 行 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 11 月 6 日以来新增了对应文件 | 50 | 12,138 | 147 | 15 | 23 | 12 | 0 |
-| 当前仍缺对应文件 | 272 | 130,894 | 301.5 | 41 | 94 | 107 | 30 |
+| 11 月 6 日以来新增对应文件 | 54 | 14,812 | 162.5 | 15 | 24 | 14 | 1 |
+| 当前仍缺对应文件 | 268 | 128,220 | 300.5 | 41 | 93 | 105 | 29 |
 
-按这 27 个日历天的速度，若每个模块沿用已补模块的平均用时，补齐 272 个扩展的对应文件约需 **147 天**。若每行上游源码沿用同期的平均用时，约需 **291 天**。剩余模块中有 30 个超过 1,000 行，而过去 50 个中最大的是 858 行。两个数是不同假设下的外推。Vulkan 两条执行路径、已有模块的行为差分，以及 Windows、Linux、macOS 的验收均需另估，目前没有足够数据预测整个项目的完工日期。
+**只估补齐扩展文件**，沿用这 27 个日历天的模块速度，约需 **134 天**（27 × 268 ÷ 54）。若按同期覆盖的上游行数外推，约需 **234 天**（27 × 128,220 ÷ 14,812）。剩余模块有 29 个超过 1,000 行，同期补入的只有 1 个。从 `a25f6376` 到 `152ca37f`，涉及 `examples/jsm` 的提交仅分布在 12 月 1 日和 3 日，Git 记录也没有人时。两个数字只展示计量方式对结果的影响。整个项目还要完成已有模块的行为验收、两条 Vulkan 渲染路径和三平台实测，目前缺少推算完工日期的依据。
 
 ## 2. 一轮标准工作流
 
@@ -57,8 +55,8 @@
 1. **传统 Vulkan 渲染路径** — managed 场景已连接源码遍历/排序/材质/纹理和实际 Vulkan draw；canonical RenderTarget/WebGLRenderTarget、源码目标切换、RGBA8/R8/RG8、深度 renderbuffer、非零 mip 和回调重入已有实际 GPU 证据。深度比较采样、PCF/VSM、全景背景、传统 PMREM 和环境照明已通过定向验证。物理材质单面与双面透射、四倍颜色解析及单采样复制到默认帧缓冲已通过像素读回。普通四倍 MSAA 目标的深度纹理采样和打包深度模板 renderbuffer 解析已通过 GPU 验证。打包深度模板纹理的解析、采样、分区上传与部分写掩码的模板清除已有像素验证。MRT 的单采样绘制、四倍 MSAA 逐附件解析、颜色 blit 和同步按索引读回已有 GPU 像素验证。默认帧缓冲和渲染纹理的复制、D16 子区及整数同步读回已有 GPU 验证。PBO 异步读回接入 Vulkan fence，并保留越界区域原值。3D 纹理非零 mip 的逐切片复制和同 mip 跨切片已有像素验证。帧缓冲到纹理的分量、位宽和颜色编码校验已接入。3D 切片与非零数组层之间的格式转换、缩放和翻转已有 GPU 像素验证。WebGL3DRenderTarget 已公开，向非零 mip 和切片直接绘制、同 mip 多输出以及读回已通过 GPU 验证。固定版 30 个传统后处理模块已接入 Vulkan。GTAO、Outline、SAO、SSAO 和 SSR 已通过 Windows Vulkan 像素检查。Win32 原生窗口呈现已通过验证层测试。继续补齐剩余公开 API 和其他平台的窗口适配。
 2. **现代 Vulkan 执行链** — Renderer.compute() 已运行原生 TSL 存储缓冲计算。WGSL/Tint 编译、运行时 count、Vulkan 管线复用和部分读回通过 Windows 验证。现代绘制已验证 MeshBasicNodeMaterial 的 fragmentNode、positionNode 和深度遮挡。已验证二维 RGBA8 DataTexture 的节点纹理采样和上传生命周期。二维线性 RGBA8 StorageTexture 已验证从计算写入到绘制采样、只读计算、自动 mipmap 及改尺寸重建。异步 ReadbackBuffer 已验证 Vulkan fence 读回、缓存复用、资源释放、旧视图分离及失败重试。二维线性 RGBA8 存储纹理已验证非零 mip 的计算读写及绘制采样。二维浮点和有符号归一化存储格式已通过 Windows 计算读回，rgba32float 已通过片元采样。二维 R、RG、RGBA 的 32 位有符号和无符号存储格式已验证计算写入、存储读取和普通采样。三维和数组存储纹理已通过计算读写、按切片与层的片元采样及非零 mip 验证。顶点与片元只读存储绑定已验证非零 mip 和计算写入后的图形读取。二维基础 mip 的具名 MRT 已验证单采样、四倍 MSAA、逐附件清除及异步读回。现代 MRT 已验证主附件继承材质混合、辅助附件默认关闭混合，以及修改混合模式后使用新管线。混合常量可在同一渲染通道内跨绘制使用，并在下一次 render 时重置。单采样二维目标已支持选择非零 mip、逐级深度缓冲、TSL 采样和渲染结束时自动生成 mip。已接入二维输出目标和颜色转换通道，Windows 像素核对覆盖默认 sRGB、自定义输出、方向和线性空间中的跨帧混合。三层 ArrayCamera 的输出及嵌套绘制的视口、目标和裁剪已通过像素验证。initRenderTarget() 已接入基础 mip 的附件初始化。copyFramebufferToTexture() 已按回调时序选择源附件，并在新上下文的首次场景回调中从屏幕复制。Renderer.dispose() 已实现两次异步等待、输出缓存清理和共享设备上的按渲染器释放。现代 Renderer 已接入公开动画循环 API，默认使用原生帧调度器。现代 XRManager 已接入相机、控制器射线、握把和手部空间，以及活动帧的姿态更新和 XR 渲染目标。在注入 XR 帧后，Windows Vulkan 已验证左右眼视口和单眼位移。setSession() 已接入原生动画循环。会话结束时恢复普通帧源、回调、画布尺寸和相机。平面和圆柱合成层已通过上游差分。Windows Vulkan 已能向宿主提供的 VkImage 绘制，覆盖逐眼图层、四倍 MSAA、换图、颜色转换和按用途传输。原生 OpenXR 已接入 Vulkan 设备创建、参考空间、双眼交换链和公开动画循环。Windows 通过运行时替身与真实 GPU 验证。接下来仍需接入宿主会话状态事件与输入，并在实际运行时及头显上验收。
 3. **普通 src 的行为验收与宿主缺口** — ObjectLoader、NodeObjectLoader、BufferGeometryLoader 已有原生动态管线；canonical curves/extras 已采用源码算法。继续 URL 图像/异步、typed facade、未覆盖的 managed 资源与宿主路径验收。所有模块仍须按完整行为验收，不能以存在文件或选中测试通过宣告完成。
-4. **examples 与宿主适配** — 尚缺 272 个自有扩展模块；补齐原生平台依赖并逐项差分，最后验收 Windows/Linux/macOS。AST、Linker、TranspilerUtils 已有实现，勿重复创建。
-5. **验证与性能** — 完整 core 最近一次通过 1784 用例 / 219361 断言，上一轮完整 addons 1441 / 39577 通过；目标差分 7931 项、目标 GPU 18 组 / 285 断言 / 82 次渲染、7 组编译/命令测试和 14 组既有 GPU 回归通过。Windows 的 3D 渲染目标和 EffectComposer 已通过定向 Vulkan 验证层检查，其他平台仍待验收。旧 full-core GC 慢路径尚未优化。
+4. **扩展与宿主适配** — 本轮 MaterialX 的 4 个新增模块已有对应文件。下一步用含真实纹理的归档，从公开 `MaterialXLoader.loadAsync()` 经过原生图像解码、材质编译与 Vulkan 绘制，核对纹理采样、方向和透明度。资源回调、告警和归档 URL 撤销已通过 9 种测试场景。之后可从 57 个缺文件的 TSL 扩展中选 `DotScreenNode`，逐项比较默认值、节点图和渲染像素。
+5. **跨平台验收** — 先在 Linux 和 macOS 复跑 Windows 已有读回基准的传统后处理和现代节点材质用例，并记录设备、驱动、像素差异和验证层结果。OpenXR 另需真实运行时和头显。各轮用例和断言数以 `docs/VALIDATION.md` 中相应日期和目标的记录为准。
 
 ## 6. 近期已完成（避免重复劳动）
 
@@ -214,13 +212,13 @@ static get type() { return 'ShadowNode'; }
 | Bytes | 模块 | 判定 |
 |---|---|---|
 | 596 | `tsl/display/Sepia.js` | TSL（需 JSValue 运行时风格）|
-| 735 | `loaders/materialx/parse/MaterialXParser.js` | ❌ 依赖 **`DOMParser`**（宿主边界）|
+| 735 | `loaders/materialx/parse/MaterialXParser.js` | 现已由 Expat 支撑原生实现，解析差分见 2026-12-03 验证记录 |
 | 1357 | `helpers/RapierHelper.js` | ❌ 依赖 rapier 物理库（未移植）|
 | 1627 | `transpiler/Transpiler.js` | 需先做 decoder（GLSLDecoder 35KB 等）|
 | 2230 | **`generators/city/InstancedMeshGenerator.js`** | ✅ **可行**（见下）|
 | 2723 | `environments/DebugEnvironment.js` | 已完成 |
 | 3230 | `renderers/common/QuadMesh.js` | 已完成（r108 更正）|
-| 2327 | `loaders/materialx/MaterialXArchive.js` | ❌ fflate/Blob |
+| 2327 | `loaders/materialx/MaterialXArchive.js` | 已实现原生 ZIP 读取与对象 URL 管理 |
 | 1544 | `capabilities/WebGPU.js` | ❌ navigator |
 | 1476 | `textures/FlakesTexture.js` | ❌ canvas |
 | 1534 | `webxr/Text2D.js` | ❌ canvas |

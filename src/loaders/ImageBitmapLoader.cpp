@@ -2,21 +2,53 @@
 
 #include "loaders/Cache.h"
 #include "loaders/LoadingManager.h"
+#include "loaders/NativeBlobURL.h"
 #include <stdexcept>
 
 namespace {
+using Args = std::vector<JSValue>;
+JSValue arg(const Args& args, unsigned i) { return i < args.size() ? args[i] : JSValue{}; }
+void initializeBitmap(JSValue object) {
+    object.set("isImageBitmapLoader", true);
+    auto options = JSValue::object();
+    options.set("premultiplyAlpha", "none");
+    object.set("options", options);
+}
 JSValue& decoderSlot() {
     static thread_local JSValue value;
     return value;
 }
 }
 
-ImageBitmapLoader::ImageBitmapLoader(JSValue manager):Loader(std::move(manager)) {
-    object_.set("isImageBitmapLoader", true);
-    // Upstream starts from a single option and replaces the record wholesale in setOptions.
-    auto options = JSValue::object();
-    options.set("premultiplyAlpha", "none");
-    object_.set("options", options);
+ImageBitmapLoader::ImageBitmapLoader(JSValue manager):Loader(JSValue::object(prototype()), Existing{}) {
+    initialize(object_, manager);
+    initializeBitmap(object_);
+}
+
+JSValue ImageBitmapLoader::prototype() {
+    static thread_local JSWeakValue cached;
+    if (auto existing = cached.lock(); existing && existing->isObject()) return *existing;
+    auto ctor = JSValue::constructor(+[](const JSValue& self, const Args& args, const Args&) -> JSValue {
+        initialize(self, arg(args, 0));
+        initializeBitmap(self);
+        return {};
+    }, {}, "ImageBitmapLoader", 1);
+    ctor.setPrototype(nativeLoaderConstructor());
+    auto proto = ctor.get("prototype");
+    proto.setPrototype(Loader::prototype());
+    for (const auto& [name, length] : {std::pair{"setOptions", 1}, std::pair{"load", 4}}) {
+        JSPropertyDescriptor method;
+        method.writable = method.configurable = true;
+        method.value = JSValue::function(+[](const JSValue& self, const Args& args, const Args& captures) -> JSValue {
+            auto bitmap = ImageBitmapLoader::fromObject(self);
+            if (captures[0].strictEquals("setOptions")) return bitmap.setOptions(arg(args, 0));
+            return bitmap.load(arg(args, 0), arg(args, 1), arg(args, 2), arg(args, 3));
+        }, {name}, name, length);
+        proto.defineProperty(name, method);
+    }
+    ctor.retainForHeapLifetime();
+    cached = JSWeakValue(proto);
+    return proto;
 }
 
 void ImageBitmapLoader::setDecoder(JSValue decoder) { decoderSlot() = std::move(decoder); }
@@ -54,6 +86,7 @@ JSValue ImageBitmapLoader::load(JSValue url,JSValue onLoad,JSValue onProgress,JS
     manager.itemStart(url);
     JSValue created;
     try {
+        if (NativeBlobURL::recognizes(urlText)) request.set("bytes", NativeBlobURL::read(url));
         created=decoder.call(self,{request});
     } catch(const std::exception& error) {
         Cache.remove(key);

@@ -1,6 +1,7 @@
 #include "loaders/ImageLoader.h"
 #include "loaders/Cache.h"
 #include "loaders/LoadingManager.h"
+#include "loaders/NativeBlobURL.h"
 #include <map>
 #include <string>
 #include <vector>
@@ -79,6 +80,7 @@ JSValue ImageLoader::load(JSValue url,JSValue onLoad,JSValue onProgress,JSValue 
     manager.itemStart(url);
     JSValue created;
     try {
+        if (NativeBlobURL::recognizes(urlText)) request.set("bytes", NativeBlobURL::read(url));
         created=decoder.call(self,{request});
         created.set("complete",true);
     } catch(const std::exception& error) {

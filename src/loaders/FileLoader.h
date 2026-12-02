@@ -12,14 +12,16 @@ JSValue nativeFileLoaderConstructor();
 //   request:  { url, method, headers, credentials, signal: { aborted } }
 //   response: { status, statusText, url, headers: { get(name) }, body }
 //
-// `body` is the whole body as a string, so the loader raises a single progress event carrying the
-// total byte count instead of one event per stream chunk, and a status of 0 does not emit the
-// upstream console warning because there is no console here. Those are the only two
-// approximations, and both are recorded in the handoff note. Everything else - the path and
-// resolveURL composition, the `file:` cache key, the duplicate-request map, the responseType
-// conversion, the success-only cache write, the callback fan-out and the
-// itemStart/itemEnd/itemError order - follows the pinned source line by line. document and blob
-// have no native counterpart and fail loudly instead of pretending.
+// The transport returns the complete body as a string, Uint8Array or ArrayBuffer. Native object
+// URLs are read from memory. Binary inputs produce an owned ArrayBuffer for "arraybuffer".
+// String inputs currently retain their string representation for existing native consumers.
+//
+// Both the transport and cache hits complete synchronously. Progress subscribers share a plain
+// event object for the whole body, with a byte count and the parsed X-File-Size or Content-Length.
+// An invalid, non-finite length is reported as an error when constructing a subscribed event.
+// Requests added during that event participate in completion. The signal is a native placeholder
+// and does not cancel an active transport. HTTP status 0 succeeds without a console warning.
+// Text decoding supports UTF-8. The browser-only document and blob response types raise an error.
 class FileLoader : public Loader {
   public:
     explicit FileLoader(JSValue manager={});

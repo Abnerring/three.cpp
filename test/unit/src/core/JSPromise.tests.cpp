@@ -49,3 +49,39 @@ TEST_CASE("Pending promise cycles collect while queued reactions retain native c
     }
     constructor.collectGarbage();REQUIRE(weak.expired());
 }
+
+TEST_CASE("Promise.all retains input order and rejects a pending group with the original reason", "[runtime][promise]") {
+    const auto constructor = nativePromiseConstructor();
+    const auto collect = constructor.get("all");
+    auto values = JSValue::array();
+    auto first = createNativePromiseCapability();
+    auto second = createNativePromiseCapability();
+    values.set("0",first.promise);
+    values.set("1",second.promise);
+    auto result = JSValue::object();
+    const auto capture = [&](const char* key) {
+        return JSValue::function([](const JSValue&, const auto& args, const auto& cap) -> JSValue {
+            auto result = cap[0];
+            result.set(cap[1], args.at(0));
+            return {};
+        }, {result,key});
+    };
+    auto completed = collect.call(constructor,{values});
+    completed.get("then").call(completed,{capture("success")});
+    second.resolve.call({},{"second"});
+    drainMicrotasks();
+    REQUIRE_FALSE(result.hasOwn("success"));
+    first.resolve.call({},{"first"});
+    drainMicrotasks();
+    REQUIRE(result.get("success").get("0").strictEquals("first"));
+    REQUIRE(result.get("success").get("1").strictEquals("second"));
+
+    auto pending = createNativePromiseCapability();
+    values.set("0",pending.promise);
+    auto failed = collect.call(constructor,{values});
+    failed.get("catch").call(failed,{capture("error")});
+    auto reason = JSValue::object();
+    pending.reject.call({}, {reason});
+    drainMicrotasks();
+    REQUIRE(result.get("error").sameValue(reason));
+}

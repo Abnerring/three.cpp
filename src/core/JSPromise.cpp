@@ -4,6 +4,7 @@
 #include "core/AbortController.h"
 #include "core/JSRegExp.h"
 #include "core/JSError.h"
+#include "core/JSIterator.h"
 #include <exception>
 
 namespace {
@@ -138,6 +139,47 @@ JSValue promiseResolve(JSValue constructor, JSValue resolution) {
     if (isNativePromise(resolution) && resolution.get("constructor").sameValue(constructor)) return resolution;
     auto result=capability(constructor); result.resolve.call({}, {resolution}); return result.promise;
 }
+// Promise.all collects results in input order, even when a thenable calls back synchronously.
+JSValue allMethod(const JSValue& constructor, const Args& args, const Args&) {
+    const auto result = capability(constructor);
+    try {
+        const auto resolve = constructor.get("resolve");
+        if (!resolve.isCallable()) throw JSTypeError("Promise resolve is not callable");
+        auto iterator = getJSIterator(arg(args,0));
+        auto state = JSValue::object(nullptr);
+        state.set("remaining",1);
+        auto values = JSValue::array();
+        try {
+            while (auto value = stepJSIterator(iterator)) {
+                const auto index = std::to_string(values.length());
+                createDataProperty(values,index.c_str(),{});
+                auto next = resolve.call(constructor,{*value});
+                auto slot = JSValue::object(nullptr);
+                auto fulfilled = JSValue::function([](const JSValue&,const Args& args,const Args& captures)->JSValue {
+                    auto slot = captures[0], state = captures[1], values = captures[2];
+                    if (slot.get("called").toBoolean()) return {};
+                    slot.set("called",true);
+                    createDataProperty(values,captures[3].string().c_str(),arg(args,0));
+                    const auto remaining = state.get("remaining").toNumber()-1;
+                    state.set("remaining",remaining);
+                    if (remaining == 0) return captures[4].call({}, {values});
+                    return {};
+                },{slot,state,values,index,result.resolve},"",1);
+                state.set("remaining",state.get("remaining").toNumber()+1);
+                next.get("then").call(next,{fulfilled,result.reject});
+            }
+        } catch (...) {
+            if (!iterator.done) closeJSIterator(iterator,std::current_exception());
+            throw;
+        }
+        const auto remaining = state.get("remaining").toNumber()-1;
+        state.set("remaining",remaining);
+        if (remaining == 0) result.resolve.call({}, {values});
+    } catch (...) {
+        result.reject.call({}, {caughtValue()});
+    }
+    return result.promise;
+}
 JSValue speciesConstructor(JSValue promise) {
     const auto constructor=promise.get("constructor");
     if (constructor.isUndefined()) return nativePromiseConstructor();
@@ -207,6 +249,7 @@ JSValue nativePromiseConstructor() {
             return self.get("then").call(self,{{},arg(args,0)});
         },1);
         install(prototype,"finally",finallyMethod,1);
+        install(result,"all",allMethod,1);
         install(result,"resolve",+[](const JSValue& self,const Args& args,const Args&)->JSValue {
             return promiseResolve(self,arg(args,0));
         },1);

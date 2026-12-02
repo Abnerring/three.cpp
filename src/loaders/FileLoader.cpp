@@ -1,8 +1,12 @@
 #include "loaders/FileLoader.h"
 #include "loaders/Cache.h"
 #include "loaders/LoadingManager.h"
+#include "loaders/NativeBlobURL.h"
 #include "core/JSValue.h"
+#include "core/JSPromise.h"
+#include "core/JSParseInt.h"
 #include <cctype>
+#include <cmath>
 #include <string>
 
 namespace {
@@ -10,17 +14,25 @@ using Args=std::vector<JSValue>;
 JSValue arg(const Args& args,std::size_t index){return index<args.size()?args[index]:JSValue{};}
 JSValue& transportSlot(){static thread_local JSValue value;return value;}
 JSValue& loadingMap(){static thread_local JSValue value=JSValue::object();return value;}
-std::string header(const JSValue& response,const char* name){
+JSValue header(const JSValue& response,const char* name){
     const auto headers=response.get("headers");
-    if(headers.isUndefined())return {};
+    if(headers.isUndefined() || headers.isNull())return {};
     const auto getter=headers.get("get");
     if(getter.isUndefined())return {};
-    const auto value=getter.call(headers,{JSValue(name)});
-    return value.isUndefined()?std::string{}:value.toString();
+    return getter.call(headers,{JSValue(name)});
+}
+std::optional<Uint8Array> binaryBody(const JSValue& body) {
+    if (body.isHostObject("three.ArrayBuffer")) return Uint8Array(arrayBuffer(body));
+    const auto array = NativeArray_detail::unwrap(body);
+    if (const auto* bytes = std::get_if<Uint8Array>(&array.storage())) return *bytes;
+    return std::nullopt;
 }
 JSValue responseBody(const JSValue& response,const std::string& responseType,const std::string& mimeType){
     const auto body=response.get("body");
-    const std::string text=body.isUndefined()?std::string{}:body.toString();
+    const auto bytes = binaryBody(body);
+    if (bytes && responseType=="arraybuffer") return nativeArrayBuffer(bytes->slice().buffer);
+    const std::string text=bytes ? NativeBlobURL::decodeText(std::vector<std::uint8_t>(bytes->begin(),bytes->end()))
+                                 : body.isUndefined()?std::string{}:body.toString();
     if(responseType=="arraybuffer")return JSValue(text);
     if(responseType=="json")return JSValue::fromJSON(text);
     if(responseType=="blob"||responseType=="document")
@@ -56,13 +68,18 @@ JSValue fileLoad(const JSValue& selfValue,const Args& args){
         return {};
     }
     auto& loading=loadingMap();
-    if(!loading.get(urlText).isUndefined())return {};
-    loading.set(urlText,JSValue::array());
+    auto callbacks = loading.get(urlText);
+    const bool duplicate = !callbacks.isUndefined();
+    if (!duplicate) callbacks = JSValue::array();
+    auto callback = JSValue::object();
+    callback.set("onLoad",arg(args,1));
+    callback.set("onProgress",arg(args,2));
+    callback.set("onError",arg(args,3));
+    callbacks.set(callbacks.length(),callback);
+    if (duplicate) return {};
+    loading.set(urlText,callbacks);
     const auto transport=transportSlot();
-    if(transport.isUndefined()){
-        manager.itemError(url);
-        throw JSTypeError("THREE.FileLoader: no transport is configured; call FileLoader::setTransport before loading "+urlText);
-    }
+    const bool objectURL = NativeBlobURL::recognizes(urlText);
     auto request=JSValue::object();
     request.set("url",url);
     request.set("method","GET");
@@ -72,41 +89,92 @@ JSValue fileLoad(const JSValue& selfValue,const Args& args){
     signal.set("aborted",false);
     request.set("signal",signal);
     manager.itemStart(url);
-    const auto mimeType=self.get("mimeType").toString();
-    const auto responseType=self.get("responseType").toString();
-    const auto response=transport.call(self,{request});
-    const double status=response.get("status").toNumber();
-    if(status!=200&&status!=0){
+    JSValue data;
+    try {
+        if (transport.isUndefined() && !objectURL)
+            throw JSTypeError("THREE.FileLoader: no transport is configured; call FileLoader::setTransport before loading "+urlText);
+        const auto mimeType=self.get("mimeType").toString();
+        const auto responseType=self.get("responseType").toString();
+        auto response=JSValue::object();
+        if (objectURL) {
+            try {
+                response.set("body",NativeBlobURL::read(url));
+                response.set("status",200);
+            } catch (const JSTypeError&) {
+                response.set("status",404);
+                response.set("statusText","Object URL has been revoked");
+            }
+        } else {
+            response=transport.call(self,{request});
+        }
+        const double status=response.get("status").toNumber();
+        if(status!=200&&status!=0){
+            // Upstream reports response.url rather than the requested url, so a redirected response
+            // names its final location in the message.
+            const auto responseUrl = response.get("url");
+            const std::string reportedUrl = responseUrl.isUndefined() ? urlText : responseUrl.toString();
+            throw JSTypeError("fetch for \""+reportedUrl+"\" responded with "+std::to_string(int(status))+": "+response.get("statusText").toString());
+        }
+        // A status of 0 is treated as success like upstream; the upstream console warning for it is
+        // deliberately not reproduced because no console exists natively (see the header note).
+        {
+            auto contentLength = header(response, "X-File-Size");
+            if (!contentLength.toBoolean()) contentLength = header(response, "Content-Length");
+            const auto body=response.get("body");
+            const auto bytes=binaryBody(body);
+            const double loaded=bytes ? double(bytes->size()) : double(body.isUndefined()?0:body.toString().size());
+            const double total = objectURL ? loaded : contentLength.toBoolean()
+                ? nativeParseIntFunction().call({}, {contentLength}).toNumber() : 0;
+            JSValue event;
+            for (std::size_t i = 0, count = callbacks.length(); i < count; ++i) {
+                auto current = callbacks.get(i);
+                const auto onProgress = current.get("onProgress");
+                if (!onProgress.toBoolean()) continue;
+                if (event.isUndefined()) {
+                    // ProgressEventInit.total is a finite Web IDL double. A transfer with no
+                    // progress subscribers doesn't need to construct a native event.
+                    if (!std::isfinite(total)) throw JSTypeError("ProgressEvent: total must be a finite double");
+                    event = JSValue::object();
+                    event.set("type", "progress");
+                    event.set("lengthComputable", total != 0);
+                    event.set("loaded", loaded);
+                    event.set("total", total);
+                }
+                onProgress.call(current, {event});
+            }
+        }
+        data=responseBody(response,responseType,mimeType);
+    } catch (...) {
+        const auto failure = std::current_exception();
         loading.set(urlText,JSValue{});
-        manager.itemError(url);
-        // Upstream reports response.url rather than the requested url, so a redirected response
-        // names its final location in the message.
-        const auto responseUrl = response.get("url");
-        const std::string reportedUrl = responseUrl.isUndefined() ? urlText : responseUrl.toString();
-        throw JSTypeError("fetch for \""+reportedUrl+"\" responded with "+std::to_string(int(status))+": "+response.get("statusText").toString());
+        bool reported = false;
+        try {
+            const auto reason = nativeExceptionValue(failure);
+            for (std::size_t i = 0, count = callbacks.length(); i < count; ++i) {
+                auto current = callbacks.get(i);
+                if (current.get("onError").toBoolean()) {
+                    reported = true;
+                    current.get("onError").call(current,{reason});
+                }
+            }
+            manager.itemError(url);
+        } catch (...) { manager.itemEnd(url); throw; }
+        manager.itemEnd(url);
+        if (!reported) std::rethrow_exception(failure);
+        return {};
     }
-    // A status of 0 is treated as success like upstream; the upstream console warning for it is
-    // deliberately not reproduced because no console exists natively (see the header note).
-    const auto onProgress=arg(args,2);
-    if(!onProgress.isUndefined()){
-        const std::string sizeHeader=header(response,"X-File-Size");
-        const std::string lengthHeader=header(response,"Content-Length");
-        const std::string chosen=sizeHeader.empty()?lengthHeader:sizeHeader;
-        const double total=chosen.empty()?0.:std::stod(chosen);
-        const auto body=response.get("body");
-        const double loaded=double(body.isUndefined()?0:body.toString().size());
-        auto event=JSValue::object();
-        event.set("type","progress");
-        event.set("lengthComputable",total!=0.);
-        event.set("loaded",loaded);
-        event.set("total",total);
-        onProgress.call(self,{event});
-    }
-    const auto data=responseBody(response,responseType,mimeType);
     Cache.add(key,data);
     loading.set(urlText,JSValue{});
-    const auto onLoad=arg(args,1);
-    if(!onLoad.isUndefined())onLoad.call(self,{data});
+    try {
+        for (std::size_t i = 0, count = callbacks.length(); i < count; ++i) {
+            auto current = callbacks.get(i);
+            if (current.get("onLoad").toBoolean()) current.get("onLoad").call(current,{data});
+        }
+    } catch (...) {
+        try { manager.itemError(url); } catch (...) { manager.itemEnd(url); throw; }
+        manager.itemEnd(url);
+        throw;
+    }
     manager.itemEnd(url);
     return {};
 }
