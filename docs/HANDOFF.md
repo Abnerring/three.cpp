@@ -1,3 +1,9 @@
+# 2026-12-03 现代 Renderer 动画循环与原生帧调度
+
+- setAnimationLoop 在首次使用时等待 init，之后立即替换回调并返回 Promise。无窗口应用在创建渲染器的线程调用 drainHostTasks 推进帧循环。清除用户回调后节点时间与帧统计继续更新。
+- 原生帧与 performance.now 共享单调时钟。C++ 包装器析构时以原帧源和请求编号取消其所有待执行帧，覆盖切换帧源及多次 start。固定版本差分与 Windows Vulkan 像素验证见 docs/VALIDATION.md。
+- 审计仍有 279 个自有扩展缺少对应文件。按最近 27 天速度，补齐文件约需 175 天，完整行为与三平台验收还需另计。下一阶段接入 XRManager 的无会话状态和相机，之后处理会话切换及原生 XR 宿主。
+
 # 2026-12-03 现代 Renderer 异步释放与共享 Vulkan 设备
 
 - Renderer.dispose() 等待进行中的初始化，按固定版 three.js 的顺序释放管理器和输出目标，后端成功后重置当前目标。Info 和 Animation 已移植，现代绘制和读回使用 Info 统计接口。

@@ -28,3 +28,7 @@ JSValue nativeHostPerformanceObject() {
     timeOrigin.configurable=true;object.defineProperty("timeOrigin",timeOrigin);
     object.retainForHeapLifetime();weak=JSWeakValue(object);return object;
 }
+double nativeHostPerformanceNow() {
+    const auto clock = std::static_pointer_cast<ClockOrigin>(nativeHostPerformanceObject().hostPayload(clockTag));
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - clock->monotonic).count();
+}

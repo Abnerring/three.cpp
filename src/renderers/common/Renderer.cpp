@@ -1,5 +1,6 @@
 #include "renderers/common/Renderer.h"
 
+#include "core/JSAnimationFrame.h"
 #include "core/JSIterator.h"
 #include "core/JSMap.h"
 #include "core/JSPromise.h"
@@ -318,6 +319,11 @@ struct Renderer::State {
     // A backend supplied by reference may itself belong to another renderer.
     std::shared_ptr<VulkanRenderer> backendLease;
     std::function<void()> cleanupBackend;
+    struct OwnedAnimation {
+        JSValue manager;
+        JSValue nativeContext;
+    };
+    std::vector<OwnedAnimation> ownedAnimations;
     Color initialClearColor{0, 0, 0};
     double initialClearAlpha;
     NodeFrame frame;
@@ -598,6 +604,11 @@ struct Renderer::State {
     }
 
     ~State() {
+        for (const auto& animation : ownedAnimations) {
+            closeRendererAnimationRequests(animation.manager);
+            if (!animation.nativeContext.isUndefined())
+                closeNativeAnimationFrameContext(animation.nativeContext);
+        }
         if (cleanupBackend) cleanupBackend();
     }
 
@@ -622,7 +633,14 @@ struct Renderer::State {
         }, {token, resetMap}, "dispose", 0));
         renderer.set("_nodes", nodes);
 
-        renderer.set("_animation", nativeAnimationConstructor().construct({renderer, nodes, renderer.get("info")}));
+        auto animation = nativeAnimationConstructor().construct({renderer, nodes, renderer.get("info")});
+        trackRendererAnimationRequests(animation);
+        auto& owned = ownedAnimations.emplace_back(OwnedAnimation{animation, {}});
+        if (animation.get("_context").isNull()) {
+            owned.nativeContext = createNativeAnimationFrameContext();
+            call(animation, "setContext", {owned.nativeContext});
+        }
+        renderer.set("_animation", animation);
         // The Vulkan submission path owns the native allocations for these managers.
         for (const char* field : {"_geometries", "_attributes", "_pipelines", "_bindings"})
             renderer.set(field, map.construct());
@@ -741,8 +759,7 @@ struct Renderer::State {
                 }, {renderer, layer}, "getOutputNode", 1));
                 state->initManagers(renderer, nodes, captures[1]);
                 renderer.set("_renderContexts", nativeRenderContextsConstructor().construct({renderer}));
-                const auto animation = renderer.get("_animation");
-                if (!animation.get("_context").isNull()) call(animation, "start");
+                call(renderer.get("_animation"), "start");
                 renderer.set("_initialized", true);
             } catch (...) {
                 captures[3].call({}, {nativeExceptionValue(std::current_exception())});
@@ -752,6 +769,28 @@ struct Renderer::State {
             return {};
         }, {renderer, token, capability.resolve, capability.reject}));
         return capability.promise;
+    }
+
+    static JSValue setAnimationLoop(const JSValue& renderer, const JSValue& callback) {
+        const auto result = createNativePromiseCapability();
+        try {
+            const auto install = JSValue::function(+[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+                try {
+                    call(captures[0].get("_animation"), "setAnimationLoop", {captures[1]});
+                    captures[2].call({});
+                } catch (...) {
+                    captures[3].call({}, {nativeExceptionValue(std::current_exception())});
+                }
+                return {};
+            }, {renderer, callback, result.resolve, result.reject});
+            if (renderer.get("_initialized").strictEquals(false))
+                awaitNativePromise(call(renderer, "init"), install, result.reject);
+            else
+                install.call({});
+        } catch (...) {
+            result.reject.call({}, {nativeExceptionValue(std::current_exception())});
+        }
+        return result.promise;
     }
 
     static JSValue computeAsync(const JSValue& renderer, const JSValue& nodes, const JSValue& size) {
@@ -1709,7 +1748,7 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
             return {};
         }, {token, name}, name, arity));
     }
-    for (const auto* name : {"init", "dispose", "render", "_renderScene", "compute", "computeAsync", "getArrayBufferAsync",
+    for (const auto* name : {"init", "dispose", "setAnimationLoop", "getAnimationLoop", "render", "_renderScene", "compute", "computeAsync", "getArrayBufferAsync",
                              "setRenderTarget", "getRenderTarget", "getActiveCubeFace", "getActiveMipmapLevel", "hasCompatibility",
                              "setMRT", "getMRT", "getCanvasTarget", "setCanvasTarget",
                              "setOutputRenderTarget", "getOutputRenderTarget", "getOutputBufferType",
@@ -1718,6 +1757,8 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
             const auto method = c[1];
             if (method.strictEquals("init")) return State::init(renderer, c[0]);
             if (method.strictEquals("dispose")) return State::dispose(renderer);
+            if (method.strictEquals("setAnimationLoop")) return State::setAnimationLoop(renderer, argument(args, 0));
+            if (method.strictEquals("getAnimationLoop")) return call(renderer.get("_animation"), "getAnimationLoop");
             if (method.strictEquals("computeAsync"))
                 return State::computeAsync(renderer, argument(args, 0), argument(args, 1, nullptr));
             const auto state = State::lock(c[0]);
@@ -1831,6 +1872,8 @@ Renderer::~Renderer() = default;
 
 JSValue Renderer::init() { return object_.get("init").call(object_); }
 JSValue Renderer::dispose() { return call(object_, "dispose"); }
+JSValue Renderer::setAnimationLoop(JSValue callback) { return call(object_, "setAnimationLoop", {callback}); }
+JSValue Renderer::getAnimationLoop() const { return call(object_, "getAnimationLoop"); }
 
 void Renderer::setOpaqueSort(JSValue method) { call(object_, "setOpaqueSort", {method}); }
 void Renderer::setTransparentSort(JSValue method) { call(object_, "setTransparentSort", {method}); }

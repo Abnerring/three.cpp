@@ -115,7 +115,7 @@ target_sources(threecpp PRIVATE
     src/core/JSError.cpp
     src/math/MatrixRuntime.cpp
     src/math/ColorRuntime.cpp
-    src/core/JSJobs.cpp src/core/JSPromise.cpp src/core/AbortController.cpp
+    src/core/JSJobs.cpp src/core/JSAnimationFrame.cpp src/core/JSPromise.cpp src/core/AbortController.cpp
     src/core/NativeEventLoop.cpp
     src/core/JSWeakMap.cpp
     src/core/JSMap.cpp src/core/JSSet.cpp src/core/JSIterator.cpp src/core/JSString.cpp

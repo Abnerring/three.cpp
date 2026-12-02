@@ -2,10 +2,13 @@
 #include "renderers/common/Animation.h"
 
 #include "core/JSGlobal.h"
+#include "core/JSIterator.h"
+#include "core/JSMap.h"
 #include "core/JSModuleObject.h"
 
 namespace {
 using Args = std::vector<JSValue>;
+constexpr auto requestsSlot = "Animation.rendererRequests";
 
 const std::string& classSource();
 
@@ -15,6 +18,67 @@ JSValue arg(const Args& args, unsigned i) {
 
 JSValue call(const JSValue& object, const char* method, const Args& args = {}) {
     return object.get(method).call(object, args);
+}
+
+void cancelOnTeardown(const JSValue& provider, const JSValue& id) {
+    try { call(provider, "cancelAnimationFrame", {id}); }
+    catch (...) { /* Other providers must still receive their cancellations. */ }
+}
+
+bool closed(const JSValue& table) {
+    return table.getInternalSlot("closed").toBoolean();
+}
+
+// Each start has its own update closure and at most one scheduled delivery.
+// Record the provider before calling it: a custom provider can deliver the
+// callback synchronously or destroy the renderer before returning its handle.
+bool scheduleNext(JSValue animation, const JSValue& closure, const JSValue& table) {
+    if (table.isUndefined()) {
+        const auto context = animation.get("_context");
+        animation.set("_requestId", call(context, "requestAnimationFrame", {closure.get("update")}));
+        return true;
+    }
+    JSMap requests(table);
+    requests.remove(closure);
+    if (closed(table)) return false;
+    const auto context = animation.get("_context");
+    const auto request = context.get("requestAnimationFrame");
+    if (closed(table)) return false;
+    auto entry = JSValue::object(nullptr);
+    entry.set("context", context);
+    requests.set(closure, entry);
+    JSValue id;
+    try { id = request.call(context, {closure.get("update")}); }
+    catch (...) {
+        if (requests.get(closure).strictEquals(entry)) requests.remove(closure);
+        throw;
+    }
+    if (requests.get(closure).strictEquals(entry)) {
+        if (closed(table)) {
+            requests.remove(closure);
+            cancelOnTeardown(context, id);
+            return false;
+        }
+        entry.set("id", id);
+    }
+    if (closed(table)) return false;
+    animation.set("_requestId", id);
+    return !closed(table);
+}
+
+// A normal stop uses the current context and public ID, which may have been
+// changed by application code. Forget only the request that call actually
+// addressed. Keep any other start or previous provider pending for teardown.
+JSValue pendingClosure(const JSMap& requests, const JSValue& context, const JSValue& id) {
+    const auto keys = requests.keys();
+    for (;;) {
+        const auto step = JSIterator::next(keys, JSIterator::Brand::Map);
+        if (step.get("done").toBoolean()) return {};
+        const auto key = step.get("value");
+        const auto entry = requests.get(key);
+        if (entry.hasOwn("id") && entry.get("context").strictEquals(context) && entry.get("id").strictEquals(id))
+            return key;
+    }
 }
 
 JSValue construct(const JSValue& receiver, const Args& args, const Args&) {
@@ -31,8 +95,7 @@ JSValue construct(const JSValue& receiver, const Args& args, const Args&) {
 
 JSValue update(const JSValue&, const Args& args, const Args& captures) {
     auto animation = captures[0];
-    const auto context = animation.get("_context");
-    animation.set("_requestId", call(context, "requestAnimationFrame", {captures[1].get("update")}));
+    if (!scheduleNext(animation, captures[1], captures[2])) return {};
     if (animation.get("renderer").get("_inspector").get("isRunning").toBoolean())
         call(animation.get("renderer").get("_inspector"), "finish");
     if (animation.get("info").get("autoReset").strictEquals(true))
@@ -50,7 +113,8 @@ JSValue start(const JSValue& self, const Args&, const Args&) {
     // Each start owns a distinct callback. A pending callback always reschedules itself,
     // including after another start has installed a second frame loop.
     auto closure = JSValue::object(nullptr);
-    auto fn = JSValue::function(update, {self, closure}, "update", 2);
+    const auto table = self.isObject() ? self.getInternalSlot(requestsSlot) : JSValue{};
+    auto fn = JSValue::function(update, {self, closure, table}, "update", 2);
     const auto& source = classSource();
     const auto first = source.find("( time, xrFrame ) =>");
     const auto last = source.find("\r\n\t\t};", first) + 5;
@@ -67,7 +131,23 @@ JSValue stop(const JSValue& receiver, const Args&, const Args&) {
     if (!self.get("_context").isNull()) {
         const auto context = self.get("_context");
         const auto cancel = context.get("cancelAnimationFrame");
-        cancel.call(context, {self.get("_requestId")});
+        const auto id = self.get("_requestId");
+        const auto table = self.isObject() ? self.getInternalSlot(requestsSlot) : JSValue{};
+        if (table.isUndefined()) {
+            cancel.call(context, {id});
+        } else {
+            JSMap requests(table);
+            const auto key = pendingClosure(requests, context, id);
+            // Detach before invoking user code, which can deliver a new frame
+            // or destroy the renderer inside cancelAnimationFrame.
+            const auto entry = requests.get(key);
+            requests.remove(key);
+            try { cancel.call(context, {id}); }
+            catch (...) {
+                if (!entry.isUndefined() && !requests.has(key) && !closed(table)) requests.set(key, entry);
+                throw;
+            }
+        }
     }
     self.set("_requestId", nullptr);
     return {};
@@ -89,6 +169,30 @@ JSValue dispose(const JSValue& receiver, const Args&, const Args&) {
     self.set("_animationLoop", nullptr);
     return {};
 }
+}
+
+void trackRendererAnimationRequests(JSValue animation) {
+    animation.setInternalSlot(requestsSlot, JSMap::create(nullptr));
+}
+
+void closeRendererAnimationRequests(const JSValue& animation) {
+    if (animation.isUndefined()) return;
+    auto table = animation.getInternalSlot(requestsSlot);
+    if (table.isUndefined() || closed(table)) return;
+    table.setInternalSlot("closed", true);
+    JSMap requests(table);
+    const auto keys = requests.keys();
+    for (;;) {
+        const auto step = JSIterator::next(keys, JSIterator::Brand::Map);
+        if (step.get("done").toBoolean()) break;
+        const auto key = step.get("value");
+        const auto entry = requests.get(key);
+        // An in-flight request will see that the table is closed and cancel
+        // when its provider returns the handle.
+        if (!entry.hasOwn("id")) continue;
+        requests.remove(key);
+        cancelOnTeardown(entry.get("context"), entry.get("id"));
+    }
 }
 
 JSValue nativeAnimationConstructor() {

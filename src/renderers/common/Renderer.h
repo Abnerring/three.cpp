@@ -12,6 +12,8 @@ class Renderer {
 
     JSValue init();
     JSValue dispose();
+    JSValue setAnimationLoop(JSValue callback);
+    JSValue getAnimationLoop() const;
     void setOpaqueSort(JSValue method);
     void setTransparentSort(JSValue method);
     JSValue render(JSValue scene, JSValue camera);

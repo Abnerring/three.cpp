@@ -1,4 +1,5 @@
 #include "core/JSJobs.h"
+#include "core/JSHostTask.h"
 #include "core/JSFinalizationRegistry.h"
 #include <chrono>
 #include <cmath>
@@ -64,6 +65,9 @@ void queueHostTask(JSValue callback, double delayMilliseconds) {
     jobs.hostTasks.emplace(deadline, std::move(callback));
 }
 bool hasPendingHostTasks() { return !jobs.hostTasks.empty(); }
+void cancelHostTask(const JSValue& callback) {
+    std::erase_if(jobs.hostTasks, [&](const auto& task) { return task.second.strictEquals(callback); });
+}
 std::size_t drainHostTasks(std::size_t maximumJobs) {
     if (jobs.running || jobs.finalizing || jobs.runningHostTask || maximumJobs == 0) return 0;
     struct Guard {

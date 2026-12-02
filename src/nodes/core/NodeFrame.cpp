@@ -1,33 +1,25 @@
 #include "nodes/core/NodeFrame.h"
 #include "nodes/core/constants.h"
+#include "core/JSGlobal.h"
 #include "core/JSModuleObject.h"
 #include "core/JSWeakMap.h"
-#include <chrono>
 
 namespace {
 using Args = std::vector<JSValue>;
 JSValue argument(const Args& args, std::size_t index) {
     return index < args.size() ? args[index] : JSValue{};
 }
-JSValue defaultPerformance() {
-    auto performance = JSValue::object();
-    performance.set("now", JSValue::function([](const JSValue&, const Args&, const Args&) -> JSValue {
-        return std::chrono::duration<double, std::milli>(
-                   std::chrono::steady_clock::now().time_since_epoch()).count();
-    }, {}, "now", 0));
-    return performance;
-}
 JSValue host() {
     static thread_local JSWeakValue cached;
     if (const auto found = cached.lock(); found && found->isObject()) return *found;
-    auto value = JSValue::object();
-    value.set("performance", defaultPerformance());
+    auto value = JSValue::object(nullptr);
     value.retainForHeapLifetime();
     cached = JSWeakValue(value);
     return value;
 }
 JSValue now() {
-    const auto performance = host().get("performance");
+    const auto clockOverride = host();
+    const auto performance = clockOverride.hasOwn("performance") ? clockOverride.get("performance") : nativeGlobalBinding("performance");
     const auto method = performance.get("now");
     return method.call(performance);
 }
@@ -150,7 +142,7 @@ JSValue NodeFrame::prototype() {
 }
 NodeFrame::NodeFrame() : object_(JSValue::object(prototype())) { initialize(object_); }
 void NodeFrame::setClock(JSValue performance) { host().set("performance", performance); }
-void NodeFrame::resetClock() { host().set("performance", defaultPerformance()); }
+void NodeFrame::resetClock() { host().erase("performance"); }
 void NodeFrame::update() { object_.get("update").call(object_); }
 void NodeFrame::updateNode(JSValue node) { object_.get("updateNode").call(object_, {node}); }
 void NodeFrame::updateBeforeNode(JSValue node) { object_.get("updateBeforeNode").call(object_, {node}); }
