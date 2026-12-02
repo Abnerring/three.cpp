@@ -8,11 +8,28 @@ TEST_CASE("ColorUtils setKelvin follows the black body branches") {
     Color color;
 
     // 1000 K is the lower clamp: the red channel saturates, the blue channel is zero.
-    ColorUtils::setKelvin(color, 1000);
+    REQUIRE(&ColorUtils::setKelvin(color, 1000) == &color);
     REQUIRE(color.r == Approx(1.0));
     REQUIRE(color.g > 0.0);
     REQUIRE(color.g < 1.0);
     REQUIRE(color.b == Approx(0.0));
+
+    // The source switches the blue branch at 1900 K and the red/green branches at 6600 K.
+    Color atBlueBoundary;
+    ColorUtils::setKelvin(atBlueBoundary, 1900);
+    REQUIRE(atBlueBoundary.b == Approx(0.0));
+    Color aboveBlueBoundary;
+    ColorUtils::setKelvin(aboveBlueBoundary, 2000);
+    REQUIRE(aboveBlueBoundary.b > 0.0);
+
+    Color atRedGreenBoundary;
+    ColorUtils::setKelvin(atRedGreenBoundary, 6600);
+    REQUIRE(atRedGreenBoundary.r == Approx(1.0));
+    REQUIRE(atRedGreenBoundary.g == Approx(1.0));
+    Color aboveRedGreenBoundary;
+    ColorUtils::setKelvin(aboveRedGreenBoundary, 6600.1);
+    REQUIRE(aboveRedGreenBoundary.r < 1.0);
+    REQUIRE(aboveRedGreenBoundary.g < 1.0);
 
     // Below the clamp the result is identical to the clamp value.
     const auto atMinimum = color;
