@@ -672,6 +672,7 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/tsl/utils/GroundedSkybox.cpp
         examples/jsm/tsl/utils/Raymarching.cpp
         examples/jsm/tsl/utils/SoftParticles.cpp
+        examples/jsm/tsl/lighting/data/AmbientLightDataNode.cpp
         examples/jsm/math/SimplexNoise.cpp
         examples/jsm/math/MeshSurfaceSampler.cpp
         examples/jsm/utils/CameraUtils.cpp
@@ -706,6 +707,7 @@ if(THREECPP_BUILD_ADDONS)
     examples/jsm/utils/SceneUtils.cpp
         examples/jsm/capabilities/WebGL.cpp
         examples/jsm/capabilities/WebGPU.cpp
+        examples/jsm/textures/FlakesTexture.cpp
         examples/jsm/lights/RectAreaLightTexturesLib.cpp
         examples/jsm/lights/RectAreaLightUniformsLib.cpp
         examples/jsm/curves/NURBSUtils.cpp
