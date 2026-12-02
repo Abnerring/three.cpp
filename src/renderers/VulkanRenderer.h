@@ -6,6 +6,7 @@
 #include "core/JSValue.h"
 #include "core/TypedArray.h"
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <vector>
@@ -48,8 +49,23 @@ struct VulkanRendererInfo {
 
 // Vulkan graphics renderer. Pixel rows are returned from top to bottom.
 class Texture;
-class VulkanRenderer {
+class VulkanRenderer : public std::enable_shared_from_this<VulkanRenderer> {
   public:
+    // Tag modern GPU allocations with the calling common renderer. Nested draws
+    // restore the previous caller when their submission returns.
+    class ResourceScope {
+      public:
+        explicit ResourceScope(const void* renderer);
+        ~ResourceScope();
+        ResourceScope(const ResourceScope&) = delete;
+        ResourceScope& operator=(const ResourceScope&) = delete;
+      private:
+        const void* previous;
+    };
+    void releaseRendererResources(const void* renderer);
+    // Safe to invoke during wrapper destruction even after this backend has gone away.
+    std::function<void()> makeRendererResourceCleanup(const void* renderer) const;
+
     explicit VulkanRenderer(const VulkanRendererParameters& parameters = {});
     ~VulkanRenderer();
     VulkanRenderer(const VulkanRenderer&) = delete;

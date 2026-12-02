@@ -1,6 +1,7 @@
 #include <constants.h>
 #include "cameras/ArrayCamera.h"
 #include "cameras/OrthographicCamera.h"
+#include "core/JSGlobal.h"
 #include "core/JSPromise.h"
 #include "core/RenderTarget.h"
 #include "geometries/PlaneGeometry.h"
@@ -9,10 +10,12 @@
 #include "math/ColorManagement.h"
 #include "math/Plane.h"
 #include "math/Vector3.h"
+#include "nodes/accessors/StorageBufferNode.h"
 #include "nodes/accessors/TextureNode.h"
 #include "nodes/tsl/TSLBase.h"
 #include "objects/ClippingGroup.h"
 #include "objects/Mesh.h"
+#include "renderers/common/StorageBufferAttribute.h"
 #include "renderers/webgpu/WebGPURenderer.h"
 #include "scenes/Scene.h"
 #include "textures/DepthTexture.h"
@@ -191,7 +194,7 @@ void run() {
     expect(frameBuffer(), canvasBuffer, "Returning to the canvas keeps its original cache entry");
 }
 
-JSValue awaitResult(const JSValue& promise) {
+JSValue observeSettlement(const JSValue& promise) {
     auto result = JSValue::object();
     const auto record = [&](const char* key) {
         return JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
@@ -200,25 +203,138 @@ JSValue awaitResult(const JSValue& promise) {
             return {};
         }, {result, key});
     };
-    awaitNativePromise(promise, record("value"), record("error"));
+    awaitNativePromise(promise, record("value"), record("reason"));
+    return result;
+}
+
+void waitForSettlement(const JSValue& result) {
     using namespace std::chrono_literals;
     const auto deadline = std::chrono::steady_clock::now() + 10s;
-    while (!result.has("value") && !result.has("error")) {
-        if (std::chrono::steady_clock::now() > deadline) throw std::runtime_error("GPU promise timed out");
+    while (!result.has("value") && !result.has("reason")) {
+        if (std::chrono::steady_clock::now() > deadline) throw std::runtime_error("Renderer promise timed out");
         if (drainMicrotasks() || drainHostTasks()) continue;
         std::this_thread::sleep_for(1ms);
     }
-    if (result.has("error")) throw std::runtime_error(result.get("error").toString());
+}
+
+JSValue awaitResult(const JSValue& promise) {
+    const auto result = observeSettlement(promise);
+    waitForSettlement(result);
+    if (result.has("reason")) throw std::runtime_error(result.get("reason").toString());
     return result.get("value");
 }
 
-std::array<int, 4> readPixel(WebGPURenderer& renderer, const JSValue& target, unsigned x, unsigned y,
-                             unsigned layer = 0) {
-    const auto pixel = awaitResult(renderer.readRenderTargetPixelsAsync(target, x, y, 1, 1, 0, layer));
+void runDisposeOrder() {
+    WebGPURenderer renderer(VulkanRendererParameters{8, 8});
+    auto runtime = renderer.object();
+    const auto a = nativeRenderTargetConstructor().construct({8, 8});
+    const auto b = nativeRenderTargetConstructor().construct({8, 8});
+    renderer.setRenderTarget(a, 3, 2);
+    const auto cold = renderer.dispose();
+    expect(isNativePromise(cold), true, "dispose returns a Promise before initialization");
+    expect(renderer.getRenderTarget(), nullptr, "A never-initialized renderer resets its target synchronously");
+    expect(renderer.getActiveCubeFace(), 0, "Cold disposal resets the face");
+    expect(renderer.getActiveMipmapLevel(), 0, "Cold disposal resets the mip");
+    expect(awaitResult(cold).isUndefined(), true, "Cold disposal fulfills with undefined");
+
+    auto events = JSValue::array();
+    const auto record = [&](const char* field, JSValue result = {}) {
+        return JSValue::function(+[](const JSValue&, const Args&, const Args& c) -> JSValue {
+            call(c[0], "push", {c[1]});
+            return c[2];
+        }, {events, field, result});
+    };
+    const auto history = [&] { return call(events, "join", {","}); };
+    // Control the two await boundaries independently and check observable hook order.
+    const auto init = createNativePromiseCapability();
+    runtime.set("_initPromise", init.promise);
+    runtime.set("init", record("init", init.promise));
+    runtime.set("_initialized", true);
+    constexpr std::array managerNames{"_inspector", "_animation", "_objects", "_geometries", "_attributes",
+        "_pipelines", "_nodes", "_bindings", "_renderLists", "_renderContexts", "_textures", "info"};
+    for (const char* name : managerNames) {
+        auto manager = JSValue::object();
+        manager.set("dispose", record(name));
+        runtime.set(name, manager);
+    }
+    auto backend = runtime.get("backend");
+    const auto gpu = createNativePromiseCapability();
+    backend.set("dispose", record("backend", gpu.promise));
+    // The real target dispose listeners evict their own Map keys during iteration.
+    const auto bufferA = call(runtime, "_getFrameBufferTarget");
+    call(bufferA, "addEventListener", {"dispose", record("canvas-buffer")});
+    renderer.setOutputRenderTarget(b);
+    const auto bufferB = call(runtime, "_getFrameBufferTarget");
+    call(bufferB, "addEventListener", {"dispose", record("destination-buffer")});
+    renderer.setRenderTarget(a, 3, 2);
+
+    const auto promise = call(runtime, "dispose");
+    const auto result = observeSettlement(promise);
+    expect(history(), "init", "Disposal calls init before touching managers");
+    drainMicrotasks();
+    expect(history(), "init", "A pending initialization prevents cleanup");
+    init.resolve.call({}, {runtime});
+    drainMicrotasks();
+    const std::string released = "init,_inspector,_animation,_objects,_geometries,_attributes,_pipelines,_nodes,"
+                                 "_bindings,_renderLists,_renderContexts";
+    const std::string finalHooks = ",_textures,info,backend";
+    expect(history(), released + ",canvas-buffer,destination-buffer" + finalHooks,
+           "Managers and both output buffers dispose in three.js order");
+    expect(runtime.get("_frameBufferTargets").get("size"), 0, "Disposing outputs evicts both cached keys");
+    expect(renderer.getRenderTarget(), a, "Pending backend keeps the previous target");
+    expect(renderer.getActiveCubeFace(), 3, "Pending backend keeps the face");
+    expect(renderer.getActiveMipmapLevel(), 2, "Pending backend keeps the mip");
+    expect(!result.has("value") && !result.has("reason"), true, "Promise remains pending during backend disposal");
+    const auto reason = JSValue::object();
+    gpu.reject.call({}, {reason});
+    drainMicrotasks();
+    expect(result.get("reason"), reason, "Backend rejection preserves its reason");
+    expect(renderer.getRenderTarget(), a, "Backend rejection preserves the selected target");
+    expect(renderer.getActiveCubeFace(), 3, "Backend rejection preserves the face");
+    expect(renderer.getActiveMipmapLevel(), 2, "Backend rejection preserves the mip");
+
+    events.set("length", 0);
+    backend.set("dispose", record("backend"));
+    const auto second = renderer.dispose();
+    expect(history(), "init", "Repeated disposal still awaits completed initialization");
+    expect(awaitResult(second).isUndefined(), true, "Repeated disposal fulfills with undefined");
+    expect(history(), released + finalHooks, "Repeated disposal calls managers again after outputs are evicted");
+    expect(renderer.getRenderTarget(), nullptr, "A successful backend disposal resets the selected target");
+    expect(renderer.getActiveCubeFace(), 0, "Successful disposal resets the face");
+    expect(renderer.getActiveMipmapLevel(), 0, "Successful disposal resets the mip");
+    expect(runtime.get("_initialized"), true, "three.js retains its initialized flag after disposal");
+    expect(renderer.getOutputRenderTarget(), b, "Explicit output destination survives disposal");
+
+    events.set("length", 0);
+    runtime.get("_animation").set("dispose", JSValue::function(+[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+        throw JSThrownValue(captures.at(0));
+    }, {reason}));
+    renderer.setRenderTarget(a, 3, 2);
+    const auto interrupted = observeSettlement(renderer.dispose());
+    drainMicrotasks();
+    expect(interrupted.get("reason"), reason, "Manager exceptions reject disposal with the original value");
+    expect(history(), "init,_inspector", "A manager exception skips remaining managers and backend cleanup");
+    expect(renderer.getRenderTarget(), a, "Interrupted disposal leaves the target selected");
+
+    events.set("length", 0);
+    runtime.set("init", record("init", rejectNativePromise(reason)));
+    const auto rejected = observeSettlement(renderer.dispose());
+    drainMicrotasks();
+    expect(rejected.get("reason"), reason, "Initialization rejection preserves its reason");
+    expect(history(), "init", "Failed initialization skips all cleanup");
+    expect(renderer.getRenderTarget(), a, "Failed initialization preserves the selected target");
+}
+
+std::array<int, 4> pixelChannels(const JSValue& pixel) {
     expect(pixel.get("length"), 4, "Target readback size");
     std::array<int, 4> actual;
     for (unsigned i = 0; i < actual.size(); ++i) actual[i] = static_cast<int>(pixel.get(JSValue(i)).toNumber());
     return actual;
+}
+
+std::array<int, 4> readPixel(WebGPURenderer& renderer, const JSValue& target, unsigned x, unsigned y,
+                             unsigned layer = 0) {
+    return pixelChannels(awaitResult(renderer.readRenderTargetPixelsAsync(target, x, y, 1, 1, 0, layer)));
 }
 
 void expectGray(const std::array<int, 4>& actual, int gray, const std::string& message) {
@@ -722,6 +838,136 @@ void runClippingPixels(WebGPURenderer& renderer) {
     renderer.setRenderTarget(nullptr);
 }
 
+void runSharedBackendDispose(VulkanRenderer& backend) {
+    const auto targets = nativeRenderTargetConstructor();
+    const auto privateTarget = targets.construct({8, 8});
+    const auto sharedTarget = targets.construct({8, 8});
+    WebGPURenderer first(backend), second(backend);
+    awaitResult(first.init());
+    awaitResult(second.init());
+    ContextScene dark(.25), light(.75);
+
+    first.setOutputRenderTarget(privateTarget);
+    first.render(dark.scene, dark.camera);
+    expectGray(readPixel(first, privateTarget, 4, 4), 137, "First renderer converts linear gray into its private output");
+    const auto quads = first.object().get("_quadCache");
+    const auto intermediate = call(first.object(), "_getFrameBufferTarget");
+    expect(call(quads, "has", {intermediate}), true, "Private output caches its fullscreen quad");
+    first.setRenderTarget(sharedTarget);
+    first.render(dark.scene, dark.camera);
+    second.setRenderTarget(sharedTarget);
+    second.render(light.scene, light.camera);
+    expectGray(readPixel(second, sharedTarget, 4, 4), 191, "Both renderers have used the shared target");
+
+    const auto uint32 = nativeGlobalBinding("Uint32Array");
+    const auto privateBuffer = nativeStorageBufferAttributeConstructor().construct({1, 1, uint32});
+    const auto sharedBuffer = nativeStorageBufferAttributeConstructor().construct({1, 1, uint32});
+    const auto kernel = [](const JSValue& attribute, int value) {
+        const auto storage = nativeStorageBufferNodeBinding("storage").call({}, {attribute, "uint", 1});
+        const auto constant = nativeTSLBaseBinding("uint").call({}, {value});
+        const auto fn = nativeTSLBaseBinding("Fn").call({}, {JSValue::function(
+            +[](const JSValue&, const Args&, const Args& c) -> JSValue {
+                call(call(c[0], "element", {0}), "assign", {c[1]});
+                return {};
+            }, {storage, constant})});
+        return call(fn.call(), "compute", {1});
+    };
+    const auto baseline = backend.getInfo().computePipelines;
+    const auto privateKernel = kernel(privateBuffer, 17);
+    const auto sharedKernel = kernel(sharedBuffer, 29);
+    first.compute(privateKernel);
+    first.compute(sharedKernel);
+    second.compute(sharedKernel);
+    expect(backend.getInfo().computePipelines, baseline + 2, "Two distinct compute pipelines serve both renderers");
+
+    // Identical sources isolate transfer ownership from target and buffer ownership.
+    const auto canceledPixels = observeSettlement(first.readRenderTargetPixelsAsync(sharedTarget, 4, 4, 1, 1));
+    const auto survivingPixels = observeSettlement(second.readRenderTargetPixelsAsync(sharedTarget, 4, 4, 1, 1));
+    const auto canceledStorage = observeSettlement(first.getArrayBufferAsync(sharedBuffer));
+    const auto survivingStorage = observeSettlement(second.getArrayBufferAsync(sharedBuffer));
+    drainMicrotasks();
+    for (const auto& read : {canceledPixels, survivingPixels, canceledStorage, survivingStorage})
+        expect(!read.has("value") && !read.has("reason"), true, "Both renderers' transfers await a host task");
+    awaitResult(first.dispose());
+    for (const auto& read : {canceledPixels, canceledStorage}) {
+        waitForSettlement(read);
+        expect(read.has("reason"), true, "Pending read on the disposed renderer rejects");
+    }
+    waitForSettlement(survivingPixels);
+    waitForSettlement(survivingStorage);
+    expectGray(pixelChannels(survivingPixels.get("value")), 191, "Peer disposal preserves the pending GPU pixel copy");
+    expect(uint32.construct({survivingStorage.get("value")}).get("0"), 29, "Peer disposal preserves the pending storage copy");
+    expect(backend.getInfo().computePipelines, baseline + 1, "Disposal releases only the private compute pipeline");
+    const auto retired = observeSettlement(second.getArrayBufferAsync(privateBuffer));
+    waitForSettlement(retired);
+    expect(retired.has("reason"), true, "Private storage is gone after its sole renderer is disposed");
+    const auto retiredPixels = observeSettlement(second.readRenderTargetPixelsAsync(privateTarget, 4, 4, 1, 1));
+    waitForSettlement(retiredPixels);
+    expect(retiredPixels.has("reason"), true, "Private GPU output is gone after its sole renderer is disposed");
+    expect(call(quads, "has", {intermediate}), false, "Disposal evicts the fullscreen quad of the private output");
+    expect(second.getRenderTarget(), sharedTarget, "Peer disposal preserves the second renderer's selected target");
+    expectGray(readPixel(second, sharedTarget, 4, 4), 191, "Peer disposal preserves the previous GPU pixels");
+
+    const auto scopedTarget = targets.construct({8, 8});
+    {
+        WebGPURenderer scoped(backend);
+        awaitResult(scoped.init());
+        scoped.compute(privateKernel);
+        scoped.setRenderTarget(scopedTarget);
+        scoped.render(light.scene, light.camera);
+        expectGray(readPixel(scoped, scopedTarget, 4, 4), 191, "Scoped renderer owns a readable GPU target");
+        expect(backend.getInfo().computePipelines, baseline + 2, "Scoped renderer adds a private compute pipeline");
+    }
+    expect(backend.getInfo().computePipelines, baseline + 1, "Wrapper destruction removes its private compute pipeline");
+    const auto afterScope = observeSettlement(second.readRenderTargetPixelsAsync(scopedTarget, 4, 4, 1, 1));
+    waitForSettlement(afterScope);
+    expect(afterScope.has("reason"), true, "Wrapper destruction removes its private GPU target");
+    second.render(dark.scene, dark.camera);
+    expectGray(readPixel(second, sharedTarget, 4, 4), 64, "Surviving renderer can draw and read back another frame");
+    awaitResult(second.dispose());
+    expect(backend.getInfo().computePipelines, baseline, "The last renderer releases the shared compute pipeline");
+
+    WebGPURenderer initializing(backend);
+    initializing.setRenderTarget(privateTarget, 3, 2);
+    const auto pending = initializing.init();
+    const auto disposed = initializing.dispose();
+    expect(initializing.getRenderTarget(), privateTarget, "Real initialization defers the target reset");
+    expect(awaitResult(pending), initializing.object(), "Initialization completes when disposal is already pending");
+    expect(awaitResult(disposed).isUndefined(), true, "Real disposal fulfills after initialization");
+    expect(initializing.getRenderTarget(), nullptr, "Disposing during real initialization resets the target");
+}
+
+void runOwnerBackendDispose(WebGPURenderer& owner) {
+    auto& device = owner.vulkanBackend();
+    const auto lifetime = device.weak_from_this();
+    WebGPURenderer borrower(device);
+    awaitResult(borrower.init());
+    const auto target = nativeRenderTargetConstructor().construct({8, 8});
+    ContextScene gray(.5), dark(.25);
+    auto guard = JSValue::object();
+    gray.scene.set("onBeforeRender", JSValue::function(+[](const JSValue&, const Args& args, const Args& c) -> JSValue {
+        try { call(args.at(0).get("backend"), "dispose"); }
+        catch (const std::logic_error&) {
+            auto guard = c.at(0);
+            guard.set("rejected", true);
+            return {};
+        }
+        throw std::runtime_error("Backend disposal unexpectedly succeeded during onBeforeRender");
+    }, {guard}));
+    borrower.setRenderTarget(target);
+    borrower.render(gray.scene, gray.camera);
+    expect(guard.get("rejected"), true, "Synchronous backend disposal is rejected from onBeforeRender");
+    expectGray(readPixel(borrower, target, 4, 4), 128, "The interrupted disposal leaves the current frame intact");
+    awaitResult(owner.dispose());
+    expect(lifetime.expired(), false, "The borrower keeps the owned Vulkan device alive");
+    expectGray(readPixel(borrower, target, 4, 4), 128, "The borrower's image survives disposal of the device owner");
+    borrower.render(dark.scene, dark.camera);
+    expectGray(readPixel(borrower, target, 4, 4), 64, "The borrower can still submit and read back a new frame");
+    for (const auto& message : device.getValidationMessages()) throw std::runtime_error(message);
+    awaitResult(borrower.dispose());
+    expect(lifetime.expired(), true, "The last borrower releases the owned Vulkan device");
+}
+
 void runPixels(bool validation) {
     constexpr unsigned extent = 16;
     WebGPURenderer renderer(VulkanRendererParameters{extent, extent, validation});
@@ -831,7 +1077,8 @@ void runPixels(bool validation) {
     runClippingPixels(renderer);
     runFramebufferCopyContexts(renderer, camera);
     runFramebufferDepthCopyContext(renderer, camera);
-    for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
+    runSharedBackendDispose(backend);
+    runOwnerBackendDispose(renderer);
 }
 }
 
@@ -846,6 +1093,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         run();
+        runDisposeOrder();
         std::cout << "Modern renderer output target selection and lifecycle passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

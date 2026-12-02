@@ -1109,6 +1109,22 @@ if(THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)
         COMMAND "${THREECPP_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/unit/utils/parity/compare-lights-node.mjs"
         "${THREEJS_SOURCE_DIR}" "$<TARGET_FILE:ThreeJsLightsNodeParityProbe>")
 endif()
+add_executable(ThreeJsCommonAnimationParityProbe unit/utils/parity/CommonAnimationParityProbe.cpp)
+target_link_libraries(ThreeJsCommonAnimationParityProbe PRIVATE threecpp::threecpp)
+if(THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)
+    add_test(NAME threecpp.threejs-common-animation-parity
+        COMMAND "${THREECPP_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/unit/utils/parity/compare-common-animation.mjs"
+            "${THREEJS_SOURCE_DIR}" "$<TARGET_FILE:ThreeJsCommonAnimationParityProbe>")
+endif()
+
+add_executable(ThreeJsInfoParityProbe unit/utils/parity/InfoParityProbe.cpp)
+target_link_libraries(ThreeJsInfoParityProbe PRIVATE threecpp::threecpp)
+if(THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)
+    add_test(NAME threecpp.threejs-common-info-parity
+        COMMAND "${THREECPP_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/unit/utils/parity/compare-info.mjs"
+            "${THREEJS_SOURCE_DIR}" "$<TARGET_FILE:ThreeJsInfoParityProbe>")
+endif()
+
 add_executable(ThreeJsRenderContextsParityProbe unit/utils/parity/RenderContextsParityProbe.cpp)
 target_link_libraries(ThreeJsRenderContextsParityProbe PRIVATE threecpp::threecpp)
 if(THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)

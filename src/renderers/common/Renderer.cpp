@@ -3,7 +3,9 @@
 #include "core/JSIterator.h"
 #include "core/JSMap.h"
 #include "core/JSPromise.h"
+#include "core/JSSet.h"
 #include "core/JSWeakMap.h"
+#include "core/JSWeakRef.h"
 #include "core/NativeArray.h"
 #include "core/RenderTarget.h"
 #include "math/ColorManagement.h"
@@ -22,9 +24,13 @@
 #include "nodes/display/ScreenNode.h"
 #include "nodes/display/ToneMappingFunctions.h"
 #include "nodes/lighting/LightsNode.h"
+#include "renderers/common/Animation.h"
 #include "renderers/common/CanvasTarget.h"
 #include "renderers/common/ClippingContext.h"
+#include "renderers/common/DataMap.h"
+#include "renderers/common/Info.h"
 #include "renderers/common/RenderContexts.h"
+#include "renderers/common/RenderObjects.h"
 #include "renderers/common/InspectorBase.h"
 #include "renderers/common/QuadMesh.h"
 #include "renderers/common/RenderLists.h"
@@ -215,27 +221,6 @@ JSValue asyncResult(Function&& function) {
     }
 }
 
-void initializeCounters(JSValue target, std::initializer_list<const char*> counters) {
-    for (const auto* name : counters) target.set(name, 0);
-}
-
-JSValue makeInfo() {
-    auto info = JSValue::object();
-    auto render = JSValue::object();
-    auto compute = JSValue::object();
-    auto memory = JSValue::object();
-    initializeCounters(info, {"frame", "calls"});
-    initializeCounters(render, {"calls", "frameCalls", "drawCalls", "triangles", "points", "lines", "timestamp"});
-    initializeCounters(compute, {"calls", "frameCalls", "timestamp"});
-    initializeCounters(memory, {"readbackBuffers", "readbackBuffersSize", "renderTargets", "total"});
-    info.set("autoReset", true);
-    info.set("render", render);
-    info.set("compute", compute);
-    info.set("memory", memory);
-    info.set("memoryMap", createNativeWeakMap());
-    return info;
-}
-
 void increment(JSValue target, const char* name) {
     target.set(name, target.get(name).toNumber() + 1);
 }
@@ -244,30 +229,16 @@ void trackReadbackMemory(const JSValue& info, const JSValue& target) {
     JSWeakMap memoryMap(info.get("memoryMap"));
     if (memoryMap.has(target)) return;
 
-    const auto size = target.get("maxByteLength");
-    auto entry = JSValue::object();
-    entry.set("size", size);
-    entry.set("type", "readbackBuffers");
-    memoryMap.set(target, entry);
-    auto memory = info.get("memory");
-    increment(memory, "readbackBuffers");
-    for (const auto* field : {"readbackBuffersSize", "total"})
-        memory.set(field, memory.get(field).toNumber() + size.toNumber());
+    call(info, "createReadbackBuffer", {target});
 
     auto holder = JSValue::object();
     const auto listener = JSValue::function(+[](const JSValue& target, const Args&, const Args& captures) -> JSValue {
         call(target, "removeEventListener", {"dispose", captures[1].get("listener")});
-        JSWeakMap map(captures[0].get("memoryMap"));
-        const auto entry = map.get(target);
-        if (entry.isUndefined()) return {};
-        map.remove(target);
-        const auto size = entry.get("size").toNumber();
-        auto memory = captures[0].get("memory");
-        memory.set("readbackBuffers", memory.get("readbackBuffers").toNumber() - 1);
-        for (const auto* field : {"readbackBuffersSize", "total"})
-            memory.set(field, memory.get(field).toNumber() - size);
+        const auto map = captures[0].get("memoryMap");
+        if (map.strictEquals(captures[2]) && JSWeakMap(map).has(target))
+            call(captures[0], "destroyReadbackBuffer", {target});
         return {};
-    }, {info, holder});
+    }, {info, holder, memoryMap.object()});
     holder.set("listener", listener);
     call(target, "addEventListener", {"dispose", listener});
 }
@@ -344,16 +315,25 @@ struct Renderer::State {
     static constexpr auto tokenType = "Renderer.State";
     VulkanRendererParameters parameters;
     VulkanRenderer* backend;
-    std::unique_ptr<VulkanRenderer> ownedBackend;
+    // A backend supplied by reference may itself belong to another renderer.
+    std::shared_ptr<VulkanRenderer> backendLease;
+    std::function<void()> cleanupBackend;
     Color initialClearColor{0, 0, 0};
     double initialClearAlpha;
     NodeFrame frame;
     JSWeakMap programs;
     JSWeakMap readbackTargets;
     JSWeakMap renderTargetData;
-    JSValue initPromise;
-    std::vector<JSValue> renderLists;
+    std::vector<JSValue> nestedRenderLists;
+    JSSet trackedRenderTargets;
     std::size_t renderDepth = 0;
+    unsigned activeOperations = 0;
+    struct Operation {
+        State& state;
+        VulkanRenderer::ResourceScope resources;
+        explicit Operation(State& state) : state(state), resources(&state) { ++state.activeOperations; }
+        ~Operation() { --state.activeOperations; }
+    };
     JSValue fallbackScene;
 
     struct RenderTargetSelection {
@@ -421,22 +401,26 @@ struct Renderer::State {
     void trackRenderTarget(const JSValue& renderer, const JSValue& target) {
         auto data = getRenderTargetData(target);
         if (data.get("onDispose").isCallable()) return;
+        const auto ref = createNativeWeakRef(target);
         const auto map = std::make_shared<JSWeakValue>(renderTargetData.object());
         const auto listener = JSValue::function(+[](const JSValue& target, const Args&, const Args& captures) -> JSValue {
             call(target, "removeEventListener", {"dispose", captures[0].get("onDispose")});
             const auto map = std::static_pointer_cast<JSWeakValue>(captures[1].hostPayload("Renderer.RenderTargetData"));
             if (const auto value = map->lock()) JSWeakMap(*value).remove(target);
+            JSSet(captures[3]).remove(captures[4]);
             auto memory = captures[2];
             memory.set("renderTargets", memory.get("renderTargets").toNumber() - 1);
             return {};
-        }, {data, JSValue::hostObject(map, map.get(), "Renderer.RenderTargetData"), renderer.get("info").get("memory")});
+        }, {data, JSValue::hostObject(map, map.get(), "Renderer.RenderTargetData"), renderer.get("info").get("memory"),
+            trackedRenderTargets.object(), ref});
         call(target, "addEventListener", {"dispose", listener});
         data.set("onDispose", listener);
+        trackedRenderTargets.add(ref);
         increment(renderer.get("info").get("memory"), "renderTargets");
     }
 
     void initRenderTarget(const JSValue& renderer, const JSValue& target) {
-        if (renderer.get("_initialized").strictEquals(false))
+        if (!backend || renderer.get("_initialized").strictEquals(false))
             throw std::logic_error("THREE.Renderer: .initRenderTarget() called before the backend is initialized. Use \"await renderer.init();\" before using this method.");
         VulkanNodeRender::initRenderTarget(*backend, target, renderer.get("reversedDepthBuffer").strictEquals(true));
         trackRenderTarget(renderer, target);
@@ -517,6 +501,7 @@ struct Renderer::State {
     }
 
     void clear(const JSValue& renderer, const Args& args) {
+        Operation scope(*this);
         if (!backend || !renderer.get("_initialized").strictEquals(true))
             throw std::logic_error("THREE.Renderer: .clear() called before the backend is initialized. Use \"await renderer.init();\" before using this method.");
         const auto explicitTarget = renderer.get("_renderTarget");
@@ -607,7 +592,14 @@ struct Renderer::State {
     }
 
     State(VulkanRendererParameters parameters, VulkanRenderer* backend)
-        : parameters(parameters), backend(backend), initialClearAlpha(parameters.alpha ? 0 : 1) {}
+        : parameters(parameters), backend(backend), backendLease(backend ? backend->weak_from_this().lock() : nullptr),
+          initialClearAlpha(parameters.alpha ? 0 : 1) {
+        if (backend) cleanupBackend = backend->makeRendererResourceCleanup(this);
+    }
+
+    ~State() {
+        if (cleanupBackend) cleanupBackend();
+    }
 
     static std::shared_ptr<State> lock(const JSValue& token) {
         const auto weak = std::static_pointer_cast<Token>(token.hostPayload(tokenType));
@@ -616,21 +608,119 @@ struct Renderer::State {
         return state;
     }
 
+    void initManagers(JSValue renderer, JSValue nodes, const JSValue& token) {
+        const auto map = nativeDataMapConstructor();
+        const auto resetMap = map.get("prototype").get("dispose");
+        nodes.set("dispose", JSValue::function(+[](const JSValue& self, const Args&, const Args& c) -> JSValue {
+            c[1].call(self);
+            auto state = lock(c[0]);
+            state->programs = JSWeakMap();
+            state->frame = NodeFrame();
+            auto nodes = self;
+            nodes.set("nodeFrame", state->frame.object());
+            return {};
+        }, {token, resetMap}, "dispose", 0));
+        renderer.set("_nodes", nodes);
+
+        renderer.set("_animation", nativeAnimationConstructor().construct({renderer, nodes, renderer.get("info")}));
+        // The Vulkan submission path owns the native allocations for these managers.
+        for (const char* field : {"_geometries", "_attributes", "_pipelines", "_bindings"})
+            renderer.set(field, map.construct());
+        renderer.set("_objects", nativeRenderObjectsConstructor().construct({renderer, nodes, renderer.get("_geometries"),
+            renderer.get("_pipelines"), renderer.get("_bindings"), renderer.get("info")}));
+
+        auto lists = nativeRenderListsConstructor().construct();
+        lists.set("dispose", JSValue::function(+[](const JSValue& self, const Args&, const Args& c) -> JSValue {
+            c[1].call(self);
+            auto state = lock(c[0]);
+            for (const auto& nested : state->nestedRenderLists) call(nested, "dispose");
+            state->nestedRenderLists.clear();
+            return {};
+        }, {token, lists.get("dispose")}, "dispose", 0));
+        renderer.set("_renderLists", lists);
+
+        auto textures = map.construct();
+        textures.set("dispose", JSValue::function(+[](const JSValue& self, const Args&, const Args& c) -> JSValue {
+            const auto state = lock(c[0]);
+            auto refs = getJSIterator(state->trackedRenderTargets.object());
+            while (const auto ref = stepJSIterator(refs)) {
+                const auto target = JSWeakRef(*ref).deref();
+                if (target.isUndefined()) continue;
+                const auto data = state->renderTargetData.get(target);
+                if (!data.isUndefined() && data.get("onDispose").isCallable())
+                    data.get("onDispose").call(target);
+            }
+            state->trackedRenderTargets.clear();
+            state->renderTargetData = JSWeakMap();
+            c[1].call(self);
+            return {};
+        }, {token, resetMap}, "dispose", 0));
+        renderer.set("_textures", textures);
+    }
+
+    static JSValue dispose(const JSValue& renderer) {
+        const auto capability = createNativePromiseCapability();
+        const auto finish = JSValue::function(+[](const JSValue&, const Args&, const Args& c) -> JSValue {
+            try {
+                call(c[0], "setRenderTarget", {nullptr});
+                c[1].call({});
+            } catch (...) {
+                c[2].call({}, {nativeExceptionValue(std::current_exception())});
+            }
+            return {};
+        }, {renderer, capability.resolve, capability.reject});
+        const auto release = JSValue::function(+[](const JSValue&, const Args&, const Args& c) -> JSValue {
+            const auto& renderer = c[0];
+            try {
+                if (renderer.get("_initialized").strictEquals(true)) {
+                    for (const char* manager : {"_inspector", "_animation", "_objects", "_geometries", "_attributes",
+                        "_pipelines", "_nodes", "_bindings", "_renderLists", "_renderContexts"})
+                        call(renderer.get(manager), "dispose");
+                    auto keys = getJSIterator(call(renderer.get("_frameBufferTargets"), "keys"));
+                    while (const auto target = stepJSIterator(keys)) {
+                        try { call(*target, "dispose"); }
+                        catch (...) { closeJSIterator(keys, std::current_exception()); }
+                    }
+                    call(renderer.get("_textures"), "dispose");
+                    call(renderer.get("info"), "dispose");
+                    awaitNativePromise(call(renderer.get("backend"), "dispose"), c[1], c[2]);
+                } else {
+                    c[1].call({});
+                }
+            } catch (...) {
+                c[2].call({}, {nativeExceptionValue(std::current_exception())});
+            }
+            return {};
+        }, {renderer, finish, capability.reject});
+        try {
+            if (!renderer.get("_initPromise").isNull())
+                awaitNativePromise(call(renderer, "init"), release, capability.reject);
+            else
+                release.call({});
+        } catch (...) {
+            capability.reject.call({}, {nativeExceptionValue(std::current_exception())});
+        }
+        return capability.promise;
+    }
+
     static JSValue init(const JSValue& renderer, const JSValue& token) {
         auto state = lock(token);
-        if (!state->initPromise.isUndefined()) return state->initPromise;
+        const auto existing = renderer.get("_initPromise");
+        if (!existing.isNull()) return existing;
         const auto capability = createNativePromiseCapability();
-        state->initPromise = capability.promise;
+        auto receiver = renderer;
+        receiver.set("_initPromise", capability.promise);
         queueMicrotask(JSValue::function(+[](const JSValue&, const Args&, const Args& captures) -> JSValue {
             auto renderer = captures[0];
             try {
                 const auto state = lock(captures[1]);
                 if (!state->backend) {
-                    state->ownedBackend = std::make_unique<VulkanRenderer>(state->parameters);
-                    state->backend = state->ownedBackend.get();
+                    state->backendLease = std::make_shared<VulkanRenderer>(state->parameters);
+                    state->backend = state->backendLease.get();
+                    state->cleanupBackend = state->backend->makeRendererResourceCleanup(state.get());
                     state->setClearColor(state->initialClearColor, state->initialClearAlpha);
                 }
-                auto nodes = JSValue::object();
+                auto nodes = nativeDataMapConstructor().construct();
                 nodes.set("nodeFrame", state->frame.object());
                 const auto layer = call(nativeUniformFactory().call({}, {0, "int"}), "setGroup", {nativeRenderGroup()});
                 nodes.set("setOutputLayerIndex", JSValue::function(+[](const JSValue&, const Args& args, const Args& c) -> JSValue {
@@ -649,8 +739,10 @@ struct Renderer::State {
                     if (texture.get("isArrayTexture").toBoolean()) sample = call(sample, "depth", {c[1]});
                     return nativeRenderOutputNodeBinding("renderOutput").call({}, {sample, c[0].get("toneMapping"), c[0].get("currentColorSpace")});
                 }, {renderer, layer}, "getOutputNode", 1));
-                renderer.set("_nodes", nodes);
+                state->initManagers(renderer, nodes, captures[1]);
                 renderer.set("_renderContexts", nativeRenderContextsConstructor().construct({renderer}));
+                const auto animation = renderer.get("_animation");
+                if (!animation.get("_context").isNull()) call(animation, "start");
                 renderer.set("_initialized", true);
             } catch (...) {
                 captures[3].call({}, {nativeExceptionValue(std::current_exception())});
@@ -813,11 +905,8 @@ struct Renderer::State {
             command.start = static_cast<std::uint32_t>(byteIndex(start));
             command.count = static_cast<std::uint32_t>(byteIndex(end - start));
             command.frontFaceCW = call(object.get("matrixWorld"), "determinant").toNumber() < 0;
-            const auto stats = renderer.get("info").get("render");
             const auto countDraw = [&] {
-                increment(stats, "drawCalls");
-                auto counters = stats;
-                counters.set("triangles", stats.get("triangles").toNumber() + command.count / 3);
+                call(renderer.get("info"), "update", {object, command.count, 1});
             };
             const auto submit = [&](std::uint32_t cameraIndex) {
                 command.viewport = views.viewport;
@@ -931,6 +1020,7 @@ struct Renderer::State {
 
     JSValue render(JSValue renderer, const JSValue& scene, JSValue camera, bool useFrameBufferTarget = true) {
         if (renderer.get("_isDeviceLost").strictEquals(true)) return {};
+        if (!backend) throw std::logic_error("Renderer has no active backend");
         const auto buffer = useFrameBufferTarget ? call(renderer, "_getFrameBufferTarget") : JSValue(nullptr);
         struct Restore {
             State& state;
@@ -988,8 +1078,8 @@ struct Renderer::State {
         }
         auto managedContext = call(renderer.get("_renderContexts"), "get", {target.target, target.mrt, depth});
         renderer.set("_currentRenderContext", managedContext);
-        if (depth == renderLists.size()) renderLists.push_back(nativeRenderListsConstructor().construct());
-        const auto lists = renderLists[depth];
+        if (depth > nestedRenderLists.size()) nestedRenderLists.push_back(nativeRenderListsConstructor().construct());
+        const auto lists = depth == 0 ? renderer.get("_renderLists") : nestedRenderLists[depth - 1];
         auto info = renderer.get("info");
         const auto stats = info.get("render");
         increment(info, "calls");
@@ -1213,6 +1303,7 @@ struct Renderer::State {
 
         const auto info = renderer.get("info");
         const auto computeInfo = info.get("compute");
+        if (!backend) throw std::logic_error("Renderer has no active backend");
         increment(info, "calls");
         increment(computeInfo, "calls");
         increment(computeInfo, "frameCalls");
@@ -1401,11 +1492,14 @@ Renderer::Renderer(const VulkanRendererParameters& parameters, bool webgpu)
 Renderer::Renderer(VulkanRenderer& backend, bool webgpu) : Renderer({}, &backend, webgpu) {}
 
 Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend, bool webgpu)
-    : info(makeInfo()), state_(std::make_shared<State>(parameters, backend)), object_(JSValue::object()) {
+    : info(nativeInfoConstructor().construct()), state_(std::make_shared<State>(parameters, backend)), object_(JSValue::object()) {
     object_.set("info", info);
     object_.set("_initialized", false);
     object_.set("_isDeviceLost", false);
-    object_.set("_nodes", nullptr);
+    object_.set("_initPromise", nullptr);
+    for (const char* name : {"_animation", "_objects", "_geometries", "_attributes", "_pipelines",
+                             "_nodes", "_bindings", "_renderLists", "_textures"})
+        object_.set(name, nullptr);
     object_.set("_samples", 0);
     object_.set("_renderTarget", nullptr);
     object_.set("_outputRenderTarget", nullptr);
@@ -1488,10 +1582,11 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     auto resize = JSValue::function(+[](const JSValue&, const Args&, const Args& captures) -> JSValue {
         const auto& renderer = captures[0];
         const auto state = State::lock(captures[1]);
+        State::Operation scope(*state);
         const auto size = call(renderer, "getDrawingBufferSize", {nativeVector2Constructor().construct()});
         state->parameters.width = framebufferIndex(size.get("width"));
         state->parameters.height = framebufferIndex(size.get("height"));
-        if (renderer.get("_initialized").toBoolean()) {
+        if (state->backend && renderer.get("_initialized").toBoolean()) {
             VulkanNodeRender::setRenderTarget(*state->backend, nullptr, 0, 0, renderer.get("reversedDepthBuffer").strictEquals(true));
             state->backend->setSize(state->parameters.width, state->parameters.height);
         }
@@ -1512,6 +1607,18 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     }
     auto backendObject = JSValue::object();
     backendObject.set("isVulkanBackend", true);
+    backendObject.set("dispose", JSValue::function(+[](const JSValue&, const Args&, const Args& c) -> JSValue {
+        const auto state = State::lock(c[0]);
+        if (state->backend) {
+            if (state->activeOperations != 0)
+                throw std::logic_error("Cannot dispose the Vulkan backend during a renderer operation");
+            state->backend->releaseRendererResources(state.get());
+            state->backend = nullptr;
+            state->cleanupBackend = {};
+            state->backendLease.reset();
+        }
+        return {};
+    }, {token}, "dispose", 0));
     // As in WebGPUBackend, allocating the textures is sufficient for initialization.
     backendObject.set("initRenderTarget", JSValue::function(+[](const JSValue&, const Args&, const Args&) -> JSValue {
         return {};
@@ -1528,7 +1635,22 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     object_.set("backend", backendObject);
     const auto inspector = nativeInspectorBaseConstructor().construct();
     inspector.get("setRenderer").call(inspector, {object_});
-    object_.set("inspector", inspector);
+    object_.set("_inspector", inspector);
+    JSPropertyDescriptor inspectorProperty;
+    inspectorProperty.configurable = true;
+    inspectorProperty.getter = JSValue::function(+[](const JSValue& renderer, const Args&, const Args&) -> JSValue {
+        return renderer.get("_inspector");
+    });
+    inspectorProperty.setter = JSValue::function(+[](const JSValue& renderer, const Args& args, const Args&) -> JSValue {
+        auto receiver = renderer;
+        const auto previous = receiver.get("_inspector");
+        if (!previous.isNull()) call(previous, "setRenderer", {nullptr});
+        auto inspector = argument(args, 0);
+        receiver.set("_inspector", inspector);
+        call(inspector, "setRenderer", {receiver});
+        return {};
+    });
+    object_.defineProperty("inspector", inspectorProperty);
     for (const auto* name : {"getClearColor", "getClearAlpha", "getClearDepth", "getClearStencil",
                              "setClearColor", "setClearAlpha", "setClearDepth", "setClearStencil",
                              "clear", "clearColor", "clearDepth", "clearStencil",
@@ -1587,7 +1709,7 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
             return {};
         }, {token, name}, name, arity));
     }
-    for (const auto* name : {"init", "render", "_renderScene", "compute", "computeAsync", "getArrayBufferAsync",
+    for (const auto* name : {"init", "dispose", "render", "_renderScene", "compute", "computeAsync", "getArrayBufferAsync",
                              "setRenderTarget", "getRenderTarget", "getActiveCubeFace", "getActiveMipmapLevel", "hasCompatibility",
                              "setMRT", "getMRT", "getCanvasTarget", "setCanvasTarget",
                              "setOutputRenderTarget", "getOutputRenderTarget", "getOutputBufferType",
@@ -1595,9 +1717,11 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
         object_.set(name, JSValue::function(+[](const JSValue& renderer, const Args& args, const Args& c) -> JSValue {
             const auto method = c[1];
             if (method.strictEquals("init")) return State::init(renderer, c[0]);
+            if (method.strictEquals("dispose")) return State::dispose(renderer);
             if (method.strictEquals("computeAsync"))
                 return State::computeAsync(renderer, argument(args, 0), argument(args, 1, nullptr));
             const auto state = State::lock(c[0]);
+            State::Operation scope(*state);
             if (method.strictEquals("compute"))
                 return state->compute(renderer, argument(args, 0), argument(args, 1, nullptr));
             if (method.strictEquals("render")) {
@@ -1706,6 +1830,7 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
 Renderer::~Renderer() = default;
 
 JSValue Renderer::init() { return object_.get("init").call(object_); }
+JSValue Renderer::dispose() { return call(object_, "dispose"); }
 
 void Renderer::setOpaqueSort(JSValue method) { call(object_, "setOpaqueSort", {method}); }
 void Renderer::setTransparentSort(JSValue method) { call(object_, "setTransparentSort", {method}); }

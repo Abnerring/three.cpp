@@ -11,6 +11,7 @@ class Renderer {
     Renderer& operator=(const Renderer&) = delete;
 
     JSValue init();
+    JSValue dispose();
     void setOpaqueSort(JSValue method);
     void setTransparentSort(JSValue method);
     JSValue render(JSValue scene, JSValue camera);

@@ -46,6 +46,7 @@ struct NodeGraphicsPipeline {
     std::vector<std::uint32_t> vertex, fragment;
     std::string vertexEntry, fragmentEntry;
     std::shared_ptr<ManagedProgramGpu> gpu;
+    RendererUsers users;
 };
 std::vector<NodeGraphicsPipeline> nodeGraphicsPipelines;
 struct ManagedStencilClearGpu {

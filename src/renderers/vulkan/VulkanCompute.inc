@@ -17,8 +17,11 @@ void clearComputeResources() {
 }
 
 ComputeProgram& computeProgram(std::span<const std::uint32_t> words) {
-    for (const auto& program : computePrograms)
-        if (std::ranges::equal(program->words, words)) return *program;
+    for (const auto& program : computePrograms) {
+        if (!std::ranges::equal(program->words, words)) continue;
+        program->users.retain();
+        return *program;
+    }
 
     const VulkanShaderModules::Stage source{words};
     VulkanShaderModules module(device, {api.vkCreateShaderModule, api.vkDestroyShaderModule},
@@ -107,6 +110,7 @@ BufferRef uploadComputeStorage(const JSValue& attribute) {
     const auto dynamic = attribute.get("usage").strictEquals(DynamicDrawUsage);
     auto storage = findComputeStorage(attribute);
     const bool creating = storage == computeStorage.end();
+    if (!creating) storage->users.retain();
     if (storage != computeStorage.end() && !(storage->version < version) &&
         !dynamic) return storage->buffer;
     const auto existing = creating ? BufferRef{} : storage->buffer;
@@ -354,6 +358,7 @@ void dispatchCompute(std::span<const std::uint32_t> words, std::span<const Vulka
             indirectBuffer = acquireStorage(indirect);
         } else {
             const auto storage = findComputeStorage(indirect);
+            if (storage != computeStorage.end()) storage->users.retain();
             indirectBuffer = storage == computeStorage.end() ? uploadComputeStorage(indirect) : storage->buffer;
         }
         if (indirectBuffer->size < sizeof(VkDispatchIndirectCommand))
@@ -410,6 +415,7 @@ void dispatchCompute(std::span<const std::uint32_t> words, std::span<const Vulka
 
 struct ComputeReadSubmission {
     Impl& owner;
+    const void* user = currentCommonRenderer;
     JSWeakValue target;
     BufferRef source, staging;
     std::size_t count = 0;
@@ -454,6 +460,7 @@ BufferRef computeReadbackStaging(const JSValue& target, std::size_t count, std::
         return computeReadbackBuffers.back().staging;
     }
     if (count > entry->capacity) throw std::out_of_range("Vulkan ReadbackBuffer is too small");
+    entry->users.retain();
     // A canceled copy may still be executing when the target is used again.
     if (count && entry->staging.use_count() != 1)
         entry->staging = sharedBuffer(std::max<std::size_t>(1, entry->capacity), VK_BUFFER_USAGE_TRANSFER_DST_BIT, nullptr);
@@ -469,6 +476,7 @@ std::uint64_t beginComputeRead(const JSValue& attribute, std::size_t offset, std
     if (count == std::dynamic_extent) count = storage->byteLength - offset;
     if (count > storage->byteLength - offset || offset % 4 || count % 4)
         throw std::out_of_range("Storage read must be four-byte aligned and fit the buffer");
+    if (currentCommonRenderer) storage->users.retain();
     auto read = std::make_unique<ComputeReadSubmission>(*this);
     read->target = JSWeakValue(target);
     read->source = storage->buffer;

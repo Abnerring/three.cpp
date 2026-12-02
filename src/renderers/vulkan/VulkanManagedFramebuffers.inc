@@ -1114,6 +1114,7 @@ struct ManagedReadSubmission final : VulkanTextureCommands::Sync {
     ~ManagedReadSubmission() override { release(); }
 
     Impl* owner;
+    const void* user = nullptr;
     Buffer staging;
     VkCommandBuffer commands = VK_NULL_HANDLE;
     VkFence fence = VK_NULL_HANDLE;

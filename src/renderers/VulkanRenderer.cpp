@@ -104,6 +104,30 @@
 #endif
 
 namespace {
+thread_local const void* currentCommonRenderer = nullptr;
+
+// Most resources have exactly one user. A null user denotes an allocation
+// made directly through the backend and lives until explicit resource disposal.
+struct RendererUsers {
+    const void* first = currentCommonRenderer;
+    std::vector<const void*> others;
+
+    void retain(const void* user = currentCommonRenderer) {
+        if (user != first && std::ranges::find(others, user) == others.end())
+            others.push_back(user);
+    }
+    bool release(const void* user) {
+        if (user != first) {
+            std::erase(others, user);
+            return false;
+        }
+        if (others.empty()) return true;
+        first = others.back();
+        others.pop_back();
+        return false;
+    }
+};
+
 struct VulkanStorageImageFormat {
     std::string_view name;
     VkFormat format;
@@ -799,6 +823,7 @@ struct VulkanRenderer::Impl {
         double version;
         std::size_t byteLength;
         JSWeakValue listener;
+        RendererUsers users;
     };
     struct ComputeProgram {
         struct ImageBinding {
@@ -813,6 +838,7 @@ struct VulkanRenderer::Impl {
         std::vector<ImageBinding> images;
         std::unique_ptr<VulkanPipelineLayout> layout;
         VkPipeline pipeline = VK_NULL_HANDLE;
+        RendererUsers users;
     };
     std::vector<ComputeStorage> computeStorage;
     std::vector<std::unique_ptr<ComputeProgram>> computePrograms;
@@ -820,6 +846,7 @@ struct VulkanRenderer::Impl {
         JSWeakValue target;
         BufferRef staging;
         std::size_t capacity;
+        RendererUsers users;
     };
     struct ComputeReadSubmission;
     std::vector<ComputeReadback> computeReadbackBuffers;
@@ -983,6 +1010,7 @@ struct VulkanRenderer::Impl {
         std::unordered_map<std::string, std::weak_ptr<TextureEntry>> entries;
     };
     struct TextureCache {
+        RendererUsers users;
         std::weak_ptr<Texture> owner;
         EventDispatcher::Listener disposeListener;
         std::optional<double> version;
@@ -1589,6 +1617,10 @@ struct VulkanRenderer::Impl {
         if (device) {
             clearComputeResources();
             clearNodeDataTextures();
+            for (const auto& [id, entry] : nodeAttributeUploads)
+                if (auto native = entry.native.lock()) native->removeEventListener("dispose", entry.listener);
+            nodeAttributeUploads.clear();
+            nodeAttributes.reset();
 #ifdef _WIN32
             destroyWindowSwapchain();
             if (presentation.acquired) api.vkDestroySemaphore(device, presentation.acquired, nullptr);
@@ -2318,11 +2350,13 @@ struct VulkanRenderer::Impl {
         }
         return resource;
     }
-    TextureRef updateTexture(const std::shared_ptr<Texture>& texture, std::shared_ptr<TextureEntry>& binding) {
+    TextureRef updateTexture(const std::shared_ptr<Texture>& texture, std::shared_ptr<TextureEntry>& binding,
+                             const void* user = nullptr) {
         if (!texture) return fallbackTexture(true);
         if (texture->isRenderTargetTexture) return renderTargetTexture(texture);
         auto found = textureCache.find(texture->id);
         auto cached = found == textureCache.end() ? nullptr : found->second;
+        if (cached) cached->users.retain(user);
         if (texture->version > 0 && (!cached || cached->version != texture->version)) {
             const auto source = texture->source;
             const auto image = source ? source->data : nullptr;
@@ -2334,6 +2368,7 @@ struct VulkanRenderer::Impl {
             const auto key = textureKey(*texture);
             if (!cached) {
                 cached = std::make_shared<TextureCache>(); cached->owner = texture;
+                cached->users.first = user;
                 cached->disposeListener = texture->addEventListener("dispose", [this, id = texture->id](auto&) { removeTexture(id); });
                 textureCache[texture->id] = cached;
             }
@@ -3898,6 +3933,20 @@ VulkanRenderer::VulkanRenderer(const VulkanRendererParameters& parameters)
     impl->clipping = std::make_unique<WebGLClipping>(impl->clippingProperties->object());
 }
 VulkanRenderer::~VulkanRenderer() = default;
+VulkanRenderer::ResourceScope::ResourceScope(const void* renderer) : previous(currentCommonRenderer) {
+    currentCommonRenderer = renderer;
+}
+VulkanRenderer::ResourceScope::~ResourceScope() { currentCommonRenderer = previous; }
+void VulkanRenderer::releaseRendererResources(const void* renderer) {
+    if (renderer) impl->releaseRendererResources(renderer);
+}
+std::function<void()> VulkanRenderer::makeRendererResourceCleanup(const void* renderer) const {
+    return [weak = std::weak_ptr<Impl::Lifecycle>(impl->lifecycle), renderer]() noexcept {
+        const auto lifetime = weak.lock();
+        if (!renderer || !lifetime || !lifetime->owner) return;
+        try { lifetime->owner->releaseRendererResources(renderer); } catch (...) {}
+    };
+}
 JSValue VulkanRenderer::object() {
     if (impl->managedRenderer.isUndefined()) {
         impl->initializeManagedRenderer();

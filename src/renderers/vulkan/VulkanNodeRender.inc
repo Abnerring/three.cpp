@@ -1,9 +1,11 @@
 // Included inside VulkanRenderer::Impl, after the shared graphics and compute helpers.
 std::shared_ptr<ManagedProgramGpu> nodeGraphicsProgram(const VulkanNodeRender::Draw& command) {
-    for (const auto& program : nodeGraphicsPipelines) {
+    for (auto& program : nodeGraphicsPipelines) {
         if (program.vertexEntry == command.vertexEntry && program.fragmentEntry == command.fragmentEntry &&
-            std::ranges::equal(program.vertex, command.vertex) && std::ranges::equal(program.fragment, command.fragment))
+            std::ranges::equal(program.vertex, command.vertex) && std::ranges::equal(program.fragment, command.fragment)) {
+            program.users.retain();
             return program.gpu;
+        }
     }
     const VulkanShaderModules::Stage stages[]{
         {command.vertex, command.vertexEntry}, {command.fragment, command.fragmentEntry}};
@@ -24,10 +26,81 @@ static std::uint32_t nodeInputInteger(const JSValue& value, const char* label) {
     return std::uint32_t(number);
 }
 
+// The classic renderer owns its own WebGLAttributes cache. Keep modern uploads
+// independent so deleting one leaves classic VAOs and their buffers intact.
+std::unique_ptr<WebGLAttributes> nodeAttributes;
+struct NodeAttributeUpload {
+    JSWeakValue key;
+    JSValue buffer;
+    RendererUsers users;
+    std::weak_ptr<BufferAttribute> native;
+    EventDispatcher::Listener listener;
+};
+std::unordered_map<const void*, NodeAttributeUpload> nodeAttributeUploads;
+std::size_t nextNodeAttributePrune = 64;
+
+void removeNodeAttribute(const void* id) {
+    auto found = nodeAttributeUploads.find(id);
+    if (found == nodeAttributeUploads.end()) return;
+    auto entry = std::move(found->second);
+    nodeAttributeUploads.erase(found);
+    if (auto native = entry.native.lock()) native->removeEventListener("dispose", entry.listener);
+    if (auto key = entry.key.lock()) nodeAttributes->remove(*key);
+    else managedGL.get("deleteBuffer").call(managedGL, {entry.buffer});
+}
+
+void releaseNodeAttributes(const void* user) {
+    std::vector<const void*> retired;
+    for (auto& [id, upload] : nodeAttributeUploads)
+        if (upload.users.release(user)) retired.push_back(id);
+    for (const auto id : retired) removeNodeAttribute(id);
+    pruneBoundInputs();
+    const auto gone = [&](const JSWeakValue& weak) {
+        const auto key = weak.lock();
+        return !key || !attributeCommands->hasStorage(*key);
+    };
+    std::erase_if(managedIndices, [&](const auto& entry) { return gone(entry.buffer); });
+    std::erase_if(managedIntegerInputs, [&](const auto& entry) {
+        return entry.pointer.enabled && gone(entry.owner);
+    });
+}
+
+JSValue uploadNodeAttribute(const JSValue& attribute, std::uint32_t target) {
+    if (!nodeAttributes) nodeAttributes = std::make_unique<WebGLAttributes>(managedGL);
+    const auto key = attribute.get("isInterleavedBufferAttribute").toBoolean() ? attribute.get("data") : attribute;
+    nodeAttributes->update(key, target);
+    const auto data = nodeAttributes->get(key);
+    if (data.isUndefined()) return data;
+    const auto buffer = data.get("buffer");
+    // GLBufferAttribute wraps caller-provided storage and keeps its original lifetime.
+    if (key.get("isGLBufferAttribute").toBoolean()) return data;
+    const auto id = buffer.hostPayload("VulkanBufferCommands.Buffer").get();
+    if (nodeAttributeUploads.size() >= nextNodeAttributePrune) {
+        std::vector<const void*> expired;
+        for (const auto& [handle, upload] : nodeAttributeUploads)
+            if (upload.key.expired()) expired.push_back(handle);
+        for (const auto handle : expired) removeNodeAttribute(handle);
+        nextNodeAttributePrune = std::max<std::size_t>(64, nodeAttributeUploads.size() * 2);
+    }
+    auto [it, fresh] = nodeAttributeUploads.try_emplace(id);
+    auto& entry = it->second;
+    if (fresh) {
+        entry.key = JSWeakValue(key);
+        entry.buffer = buffer;
+        if (key.isHostObject("three.BufferAttribute")) {
+            const auto native = std::dynamic_pointer_cast<BufferAttribute>(::vertexAttribute(key));
+            entry.native = native;
+            entry.listener = native->addEventListener("dispose", [weak = std::weak_ptr<Lifecycle>(lifecycle), id](auto&) {
+                if (const auto lifetime = weak.lock(); lifetime && lifetime->owner)
+                    lifetime->owner->removeNodeAttribute(id);
+            });
+        }
+    } else entry.users.retain();
+    return data;
+}
+
 VulkanBindingCommands::Attribute nodeAttributePointer(const JSValue& attribute) {
-    const auto update = managedAttributes.get("update");
-    update.call(managedAttributes, {attribute, 0x8892});
-    const auto data = attributes->get(attribute);
+    const auto data = uploadNodeAttribute(attribute, 0x8892);
     if (data.isUndefined()) throw std::logic_error("Node vertex attribute upload did not retain its buffer");
     VulkanBindingCommands::Attribute pointer;
     pointer.enabled = true;
@@ -100,7 +173,7 @@ TextureRef nodeGraphicsTexture(const JSValue& texture) {
         throw std::invalid_argument("Node Vulkan texture binding requires a native texture");
     auto typed = std::static_pointer_cast<Texture>(texture.hostPayload("three.Texture"));
     std::shared_ptr<TextureEntry> binding;
-    return updateTexture(typed, binding);
+    return updateTexture(typed, binding, currentCommonRenderer);
 }
 
 struct NodeDataTexture {
@@ -109,6 +182,7 @@ struct NodeDataTexture {
         std::array<double, 7> key{};
     };
     JSWeakValue owner, disposeListener;
+    RendererUsers users;
     TextureRef image;
     std::array<Sampler, 2> samplers;
     JSValue depthImage, multisampleDepthImage;
@@ -125,6 +199,7 @@ struct NodeRenderTarget {
         JSValue framebuffer, resolveFramebuffer;
     };
     JSWeakValue owner, disposeListener;
+    RendererUsers users;
     JSValue framebuffer, multisampleFramebuffer;
     JSValue depthImage, multisampleDepthImage;
     JSWeakValue depthTexture, implicitDepthMips;
@@ -173,7 +248,8 @@ void releaseNodeSubresourceFramebuffer(const JSValue& gl, const NodeRenderTarget
     if (!level.resolveFramebuffer.isUndefined()) nodeFramebufferCall(gl, "deleteFramebuffer", {level.resolveFramebuffer});
 }
 
-void releaseNodeRenderTarget(const JSValue& gl, const NodeRenderTarget& entry, bool releaseColors = true) {
+void releaseNodeRenderTarget(const JSValue& gl, const NodeRenderTarget& entry, bool releaseColors = true,
+                             bool forgetTextures = true) {
     for (const auto& item : entry.subresourceFramebuffers) releaseNodeSubresourceFramebuffer(gl, item.second);
     nodeFramebufferCall(gl, "deleteFramebuffer", {entry.framebuffer});
     if (!entry.multisampleFramebuffer.isUndefined())
@@ -183,6 +259,7 @@ void releaseNodeRenderTarget(const JSValue& gl, const NodeRenderTarget& entry, b
         for (const auto& attachment : colors)
             nodeFramebufferCall(gl, "deleteRenderbuffer", {attachment});
     for (const auto& image : entry.images) nodeFramebufferCall(gl, "deleteTexture", {image});
+    if (!forgetTextures) return;
     for (const auto& weak : entry.textures) {
         if (const auto texture = weak.lock())
             std::erase_if(nodeDataTextures, [&](const auto& data) {
@@ -202,7 +279,10 @@ auto findNodeDataTexture(const JSValue& texture) {
 
 std::shared_ptr<NodeDataTexture> nodeDataTexture(const JSValue& texture) {
     const auto found = findNodeDataTexture(texture);
-    if (found != nodeDataTextures.end()) return *found;
+    if (found != nodeDataTextures.end()) {
+        (*found)->users.retain();
+        return *found;
+    }
     const auto token = JSValue::hostObject(lifecycle, lifecycle.get(), "VulkanRenderer.Lifecycle");
     const auto entry = std::make_shared<NodeDataTexture>();
     entry->owner = JSWeakValue(texture);
@@ -260,6 +340,84 @@ void clearNodeDataTextures() {
     }
     nodeRenderTargets.clear();
     nodeRenderFramebuffer = nullptr;
+}
+
+void releaseRendererResources(const void* user) {
+    if (rendering || recording || computing)
+        throw std::logic_error("Cannot release Vulkan renderer resources during a submission");
+
+    // Each asynchronous transfer owns its command buffer and fence. Wait only
+    // for transfers belonging to the renderer that is going away.
+    std::erase_if(computeReads, [&](const auto& item) {
+        const auto& read = item.second;
+        if (read->user != user) return false;
+        if (read->fence)
+            check(api.vkWaitForFences(device, 1, &read->fence, VK_TRUE, UINT64_MAX), "vkWaitForFences(compute release)");
+        return true;
+    });
+    std::erase_if(pendingManagedReads, [&](const auto& read) {
+        if (!read->owner) return true; // takePixels() already released its fence.
+        if (read->user != user) return false;
+        if (read->fence)
+            check(api.vkWaitForFences(device, 1, &read->fence, VK_TRUE, UINT64_MAX), "vkWaitForFences(framebuffer release)");
+        read->release();
+        return true;
+    });
+    std::erase_if(computeReadbackBuffers, [&](auto& entry) { return entry.users.release(user); });
+    std::erase_if(computePrograms, [&](auto& program) {
+        if (!program->users.release(user)) return false;
+        api.vkDestroyPipeline(device, program->pipeline, nullptr);
+        return true;
+    });
+    std::erase_if(nodeGraphicsPipelines, [&](auto& program) { return program.users.release(user); });
+
+    // Unlink caches before invoking user-overridable removeEventListener.
+    std::vector<std::pair<JSValue, JSValue>> listeners;
+    const auto retireListener = [&](const JSWeakValue& owner, const JSWeakValue& callback) {
+        const auto object = owner.lock(), listener = callback.lock();
+        if (object && listener) listeners.emplace_back(*object, *listener);
+    };
+    std::erase_if(computeStorage, [&](auto& entry) {
+        if (!entry.users.release(user)) return false;
+        retireListener(entry.attribute, entry.listener);
+        return true;
+    });
+    for (auto it = nodeRenderTargets.begin(); it != nodeRenderTargets.end();) {
+        if (it->users.release(user)) {
+            if (it->ownsDrawFramebuffer(nodeRenderFramebuffer)) setNodeRenderTarget(nullptr, 0, 0);
+            releaseNodeRenderTarget(managedTextureCommands->object(), *it, true, false);
+            retireListener(it->owner, it->disposeListener);
+            it = nodeRenderTargets.erase(it);
+            continue;
+        }
+        // The color and depth caches also serve texture bindings. Retain all
+        // attachments still reachable through another renderer's target.
+        const auto retainAttachment = [&](const JSValue& texture) {
+            const auto data = findNodeDataTexture(texture);
+            if (data == nodeDataTextures.end()) return;
+            (*data)->users.retain(it->users.first);
+            for (auto owner : it->users.others) (*data)->users.retain(owner);
+        };
+        for (const auto& weak : it->textures)
+            if (const auto texture = weak.lock()) retainAttachment(*texture);
+        if (const auto depth = it->depthTexture.lock()) retainAttachment(*depth);
+        if (const auto mips = it->implicitDepthMips.lock())
+            for (const auto& mip : mips->keys()) retainAttachment(mips->get(mip));
+        ++it;
+    }
+    std::erase_if(nodeDataTextures, [&](auto& entry) {
+        if (!entry->users.release(user)) return false;
+        retireListener(entry->owner, entry->disposeListener);
+        return true;
+    });
+    std::erase_if(nodeDefaultImages, [](const auto& item) { return item.second.use_count() == 1; });
+    for (auto it = textureCache.begin(); it != textureCache.end();) {
+        const auto entry = it++;
+        if (entry->second->users.release(user)) removeTexture(entry->first);
+    }
+    releaseNodeAttributes(user);
+    for (const auto& [owner, listener] : listeners)
+        owner.get("removeEventListener").call(owner, {"dispose", listener});
 }
 
 std::uint32_t nodeColorAttachmentFormat(const JSValue& texture) {
@@ -814,6 +972,7 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
             current = std::prev(nodeRenderTargets.end());
         } else {
             next.disposeListener = current->disposeListener;
+            next.users = std::move(current->users);
             releaseNodeRenderTarget(gl, *current, !reuseColors);
             *current = std::move(next);
         }
@@ -835,6 +994,7 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
     }
     current->requestedSamples = requestedSamples;
     current->resolveColor = resolveColor;
+    current->users.retain();
     if (!bindForDrawing) return;
     if (nodeRenderFramebuffer.isNull()) {
         nodeRenderSavedViewport = previousView;
@@ -1673,8 +1833,7 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::P
     BufferRef indexBuffer;
     std::uint64_t vertexRows = command.count ? std::uint64_t(command.start) + command.count : 0;
     if (!index.isNull() && !index.isUndefined()) {
-        managedAttributes.get("update").call(managedAttributes, {index, 0x8893});
-        const auto data = attributes->get(index);
+        const auto data = uploadNodeAttribute(index, 0x8893);
         if (data.isUndefined()) throw std::logic_error("Node index upload did not retain its buffer");
         auto& cached = managedIndex(data.get("buffer"), data.get("type").toNumber());
         if (command.start > cached.values.size() || command.count > cached.values.size() - command.start)

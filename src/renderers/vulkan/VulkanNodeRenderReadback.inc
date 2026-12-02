@@ -41,6 +41,7 @@ JSValue readNodeRenderTargetPixelsAsync(const JSValue& target, std::uint32_t x, 
         });
         if (entry == nodeRenderTargets.end())
             throw std::invalid_argument("RenderTarget has no allocated Vulkan color attachments");
+        if (currentCommonRenderer) entry->users.retain();
         if (textureIndex >= entry->images.size())
             throw JSRangeError("RenderTarget readback attachment index is out of range");
         const auto stored = entry->textures[textureIndex].lock();
@@ -80,6 +81,7 @@ JSValue readNodeRenderTargetPixelsAsync(const JSValue& target, std::uint32_t x, 
         if (readManagedColorPixels(read, color) != 0)
             throw std::invalid_argument("Vulkan render target pixel copy failed");
         if (const auto pending = std::static_pointer_cast<ManagedFramebufferReadback>(read.pending)) {
+            pending->submission->user = currentCommonRenderer;
             const auto token = JSValue::hostObject(pending, pending.get(), "VulkanNodeRender.Readback");
             queueHostTask(JSValue::function(finishNodeRenderReadback,
                 {token, constructor, capability.resolve, capability.reject}));
