@@ -27,6 +27,15 @@
     "license": "THREEJS-LICENSE",
     "nativeDependencies": [
       {
+        "name": "Expat",
+        "revision": "2.11.0",
+        "source": "https://github.com/libexpat/libexpat/releases/download/R_2_11_0/expat-2.11.0.tar.xz",
+        "sourceSHA256": "61e7614b602201c28a189dafee78f5bceaee192bbde46a930752ff09cf5542fa",
+        "implementation": "cmake/MaterialXXml.cmake",
+        "license": "licenses/expat/COPYING",
+        "purpose": "Native XML parsing for MaterialX element trees"
+      },
+      {
         "name": "Khronos OpenXR SDK headers",
         "revision": "release-1.1.53, 75c53b6e853dc12c7b3c771edc9c9c841b15faaa",
         "source": "https://github.com/KhronosGroup/OpenXR-SDK/tree/75c53b6e853dc12c7b3c771edc9c9c841b15faaa/include/openxr",
@@ -238,9 +247,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 664,
+    "partial-unverified": 668,
     "vulkan-port-pending": 290,
-    "missing": 277,
+    "missing": 273,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -254,8 +263,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 277,
-        "partial-unverified": 199,
+        "missing": 273,
+        "partial-unverified": 203,
         "dependency-unverified": 20
       }
     }
@@ -503,7 +512,7 @@
       "path": "examples/jsm/loaders/materialx",
       "upstreamFiles": 10,
       "moduleCount": 10,
-      "modulesWithCppFiles": 3,
+      "modulesWithCppFiles": 6,
       "verifiedComplete": 0
     },
     {
@@ -517,7 +526,7 @@
       "path": "examples/jsm/loaders/materialx/parse",
       "upstreamFiles": 1,
       "moduleCount": 1,
-      "modulesWithCppFiles": 0,
+      "modulesWithCppFiles": 1,
       "verifiedComplete": 0
     },
     {
@@ -28880,11 +28889,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "14a5999021e957cc2e39efcd2ff6f5552f7b154b0ed2d38d3f625c4ba6ff9d02",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/loaders/materialx/MaterialXHextile.h",
+      "implementation": "examples/jsm/loaders/materialx/MaterialXHextile.cpp",
       "expectedHeader": "examples/jsm/loaders/materialx/MaterialXHextile.h",
       "expectedImplementation": "examples/jsm/loaders/materialx/MaterialXHextile.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -28907,11 +28916,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "cc648e7502da883afbdc4cf01b79176ff86d7653764a53d6dee0332d48884b2f",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/loaders/materialx/MaterialXInterfaceValidation.h",
+      "implementation": "examples/jsm/loaders/materialx/MaterialXInterfaceValidation.cpp",
       "expectedHeader": "examples/jsm/loaders/materialx/MaterialXInterfaceValidation.h",
       "expectedImplementation": "examples/jsm/loaders/materialx/MaterialXInterfaceValidation.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -29071,11 +29080,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "d25903ba64e3672742a6a4bf07abd45de7b9f0e410d955394cdee2973dbf0e6e",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/loaders/materialx/MaterialXUtils.h",
+      "implementation": "examples/jsm/loaders/materialx/MaterialXUtils.cpp",
       "expectedHeader": "examples/jsm/loaders/materialx/MaterialXUtils.h",
       "expectedImplementation": "examples/jsm/loaders/materialx/MaterialXUtils.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -29125,11 +29134,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "db305e99928cb86d5aca326afeb5e260cb27ef76b827bb0a9ea8c8fd1c5f375c",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/loaders/materialx/parse/MaterialXParser.h",
+      "implementation": "examples/jsm/loaders/materialx/parse/MaterialXParser.cpp",
       "expectedHeader": "examples/jsm/loaders/materialx/parse/MaterialXParser.h",
       "expectedImplementation": "examples/jsm/loaders/materialx/parse/MaterialXParser.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {

@@ -1,3 +1,8 @@
+# 2026-12-03 MaterialX XML 解析、接口验证与六边形平铺
+
+- MaterialX 文本解析使用固定版 Expat 2.11.0。离线配置可用 THREECPP_EXPAT_ARCHIVE 指向原版 tar.xz，CMake 会核对 SHA-256。树遍历、接口校验、材质工具和六边形平铺节点的固定版差分通过。真实 .mtlx 样本也核对了元素与回调顺序。
+- 待接入 MaterialXDocument、完整节点库、编译注册表、表面材质映射及公开加载器。自有扩展缺文件数降至 273。
+
 # 2026-12-03 OpenXR 设备、会话资源与双眼投影提交
 
 - VulkanRendererParameters::openXR 将设备创建交给 XR_KHR_vulkan_enable2。OpenXRSessionResources 创建参考空间和双眼交换链。宿主用 OpenXRRendererSession::start() 接入公开动画回调，在运行中的会话上调用 renderFrame()。

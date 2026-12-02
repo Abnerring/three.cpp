@@ -25,6 +25,15 @@
   "license": "THREEJS-LICENSE",
   "nativeDependencies": [
     {
+      "name": "Expat",
+      "revision": "2.11.0",
+      "source": "https://github.com/libexpat/libexpat/releases/download/R_2_11_0/expat-2.11.0.tar.xz",
+      "sourceSHA256": "61e7614b602201c28a189dafee78f5bceaee192bbde46a930752ff09cf5542fa",
+      "implementation": "cmake/MaterialXXml.cmake",
+      "license": "licenses/expat/COPYING",
+      "purpose": "Native XML parsing for MaterialX element trees"
+    },
+    {
       "name": "Khronos OpenXR SDK headers",
       "revision": "release-1.1.53, 75c53b6e853dc12c7b3c771edc9c9c841b15faaa",
       "source": "https://github.com/KhronosGroup/OpenXR-SDK/tree/75c53b6e853dc12c7b3c771edc9c9c841b15faaa/include/openxr",

@@ -586,6 +586,8 @@ else()
     target_compile_options(threecpp PRIVATE -Wall -Wextra -Wpedantic -ffp-contract=off)
 endif()
 if(THREECPP_BUILD_ADDONS)
+    include(cmake/MaterialXXml.cmake)
+    threecpp_add_materialx_xml()
     add_library(threecpp_addons
         examples/jsm/loaders/3DMLoader.cpp
         examples/jsm/loaders/3MFLoader.cpp
@@ -673,6 +675,9 @@ if(THREECPP_BUILD_ADDONS)
     examples/jsm/loaders/materialx/MaterialXLog.cpp
     examples/jsm/loaders/materialx/MaterialXNodeInterfaceRegistry.cpp
     examples/jsm/loaders/materialx/MaterialXNodeDefs.cpp
+    examples/jsm/loaders/materialx/MaterialXUtils.cpp
+    examples/jsm/loaders/materialx/MaterialXHextile.cpp
+    examples/jsm/loaders/materialx/MaterialXInterfaceValidation.cpp
     examples/jsm/environments/DebugEnvironment.cpp
     examples/jsm/objects/GroundedSkybox.cpp
     examples/jsm/transpiler/TranspilerUtils.cpp
@@ -787,7 +792,7 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/shaders/VignetteShader.cpp
         examples/jsm/shaders/WaterRefractionShader.cpp)
     add_library(threecpp::addons ALIAS threecpp_addons)
-    target_link_libraries(threecpp_addons PUBLIC threecpp::threecpp)
+    target_link_libraries(threecpp_addons PUBLIC threecpp::threecpp threecpp_materialx_parser)
     target_include_directories(threecpp_addons PUBLIC
         "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/examples/jsm>")
     if(MSVC)
