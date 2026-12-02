@@ -4,6 +4,7 @@
 #include "loaders/FileLoader.h"
 #include "loaders/ImageBitmapLoader.h"
 #include "loaders/ImageLoader.h"
+#include "loaders/NativeImageDecoder.h"
 
 namespace NativeImageFixtures {
 // A 1x2 RGBA PNG. Its pixels are (100,150,200,128) and (80,60,40,0).
@@ -15,7 +16,7 @@ inline Uint8Array pngBytes() {
             247,155,46,246,84,0,0,0,0,73,69,78,68,174,66,96,130};
 }
 inline std::vector<std::uint8_t> pixels(const JSValue& image) {
-    const auto data = NativeArray_detail::unwrap(image.get("data"));
+    const auto data = NativeArray_detail::unwrap(NativeImage::pixelData(image));
     const auto& bytes = std::get<Uint8Array>(data.storage());
     return {bytes.begin(), bytes.end()};
 }

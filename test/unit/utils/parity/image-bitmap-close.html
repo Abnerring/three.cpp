@@ -1,0 +1,52 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ImageBitmapLoader close reference</title>
+<!-- Serve this page with the pinned three.js checkout as the HTTP root. -->
+<pre id="result"></pre>
+<script type="module">
+import { Cache, ImageBitmapLoader } from '/build/three.module.js';
+
+const url = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAYAAACZgbYnAAAAEklEQVR4nGNImXaigSHARoMBABL6AvebLvZUAAAAAElFTkSuQmCC';
+const outcome = fn => {
+    try { return String(fn()); } catch (error) { return error.name; }
+};
+try {
+    Cache.enabled = true;
+    const loader = new ImageBitmapLoader();
+    const image = await loader.loadAsync(url);
+    const proto = Object.getPrototypeOf(image);
+    const record = Object.fromEntries(['width', 'height', 'close'].map(name => {
+        const d = Object.getOwnPropertyDescriptor(proto, name);
+        const fn = d.get || d.value;
+        return [name, [d.enumerable, d.configurable, d.writable ?? null,
+            typeof d.set, fn.name, fn.length, outcome(() => fn.call({}))]];
+    }));
+    const result = {
+        initial: [image.width, image.height],
+        own: Reflect.ownKeys(image).map(String),
+        tag: Object.prototype.toString.call(image),
+        prototype: proto === ImageBitmap.prototype,
+        record,
+        writable: [Reflect.set(image, 'width', 9), Reflect.set(image, 'height', 9)],
+        close: [outcome(() => image.close()), image.width, image.height, outcome(() => image.close())]
+    };
+    const cached = await loader.loadAsync(url);
+    const gl = document.createElement('canvas').getContext('webgl2');
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, gl.RGBA, gl.UNSIGNED_BYTE, image);
+    result.closedUploadErrors = [gl.getError()];
+    gl.texStorage2D(gl.TEXTURE_2D, 1, gl.RGBA8, 1, 2);
+    gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, 0, gl.RGBA, gl.UNSIGNED_BYTE, image);
+    result.closedUploadErrors.push(gl.getError());
+    gl.deleteTexture(texture);
+    result.cached = [cached === image, cached.width, cached.height];
+    Cache.remove('image-bitmap:' + url);
+    const fresh = await loader.loadAsync(url);
+    result.fresh = [fresh !== image, fresh.width, fresh.height, fresh.close === image.close];
+    fresh.close();
+    document.querySelector('#result').textContent = JSON.stringify(result);
+} catch (error) {
+    document.querySelector('#result').textContent = error.stack || String(error);
+}
+</script>

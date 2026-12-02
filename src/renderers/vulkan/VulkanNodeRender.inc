@@ -1385,7 +1385,7 @@ TextureUpload nodeExternalImageUpload(const JSValue& image, const TextureConfig&
     if (level >= config.levels || width > std::max(1u, config.width >> level) ||
         height > std::max(1u, config.height >> level))
         throw std::out_of_range("Decoded image exceeds its allocated Vulkan mip level");
-    const auto rgba = NativeArray_detail::unwrap(image.get("data"));
+    const auto rgba = NativeArray_detail::unwrap(NativeImage::pixelData(image));
     const auto raw = std::visit([](const auto& view) -> Uint8Array {
         using T = std::decay_t<decltype(view)>;
         if constexpr (std::is_same_v<T, Uint8Array> || std::is_same_v<T, Uint8ClampedArray>)

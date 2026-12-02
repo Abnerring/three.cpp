@@ -368,7 +368,8 @@ JSValue imageCommand(const std::shared_ptr<State>& c,const Args& a,bool is3D,boo
     if (imageSource) {
         dataIndex = sub ? 6 : 5;
         const auto& image = a[dataIndex];
-        if (!image.isObject() || !image.has("width") || !image.has("height") || !image.has("data")) {
+        if (!image.isObject() || !image.has("width") || !image.has("height") ||
+            (!image.getInternalSlot(NativeImage::bitmapSlot).toBoolean() && !image.has("data"))) {
             throw JSTypeError("Texture upload requires a native image with width, height and pixel data");
         }
         width = integer(image.get("width"));
@@ -390,7 +391,12 @@ JSValue imageCommand(const std::shared_ptr<State>& c,const Args& a,bool is3D,boo
         if(border!=0){c->error(invalidValue);return {};}
     }
     requireArgs(a,dataIndex+1);
-    const auto data = imageSource ? a[dataIndex].get("data") : a[dataIndex];
+    const auto data = imageSource ? NativeImage::pixelData(a[dataIndex]) : a[dataIndex];
+    if (imageSource && data.isUndefined() && a[dataIndex].getInternalSlot(NativeImage::bitmapSlot).strictEquals(true)) {
+        c->requireOpen();
+        c->error(invalidValue);
+        return {};
+    }
     const bool nullData = !imageSource && data.isNull();
     std::optional<View> source;
     if (!nullData) source = view(data);

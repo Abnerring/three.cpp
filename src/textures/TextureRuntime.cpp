@@ -3,6 +3,7 @@
 #include "core/JSModuleObject.h"
 #include "core/JSOperators.h"
 #include "core/JSRegExp.h"
+#include "loaders/NativeImageDecoder.h"
 #include "math/MathUtils.h"
 #include "math/Vector3.h"
 #include "utils.h"
@@ -38,10 +39,10 @@ std::vector<std::string> keysForIn(JSValue value) {
     return keys;
 }
 JSValue sourceSerializeImage(const JSValue& image) {
-    if (image.get("data").toBoolean()) {
+    if (NativeImage::pixelData(image).toBoolean()) {
         const auto arrayCtor = JSValue::intrinsicArrayConstructor();
-        const auto data = arrayCtor.get("from").call(arrayCtor, {image.get("data")});
-        const auto width = image.get("width"), height = image.get("height"), type = image.get("data").get("constructor").get("name");
+        const auto data = arrayCtor.get("from").call(arrayCtor, {NativeImage::pixelData(image)});
+        const auto width = image.get("width"), height = image.get("height"), type = NativeImage::pixelData(image).get("constructor").get("name");
         return literal({{"data", data}, {"width", width}, {"height", height}, {"type", type}});
     }
     ThreeUtils::warn({"Texture: Unable to serialize Texture."}); return JSValue::object();

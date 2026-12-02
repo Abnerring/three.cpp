@@ -132,6 +132,15 @@ void decodedImagePixelStore(bool enabled) {
         verify(straightBitmap, flags, flags, straight);
         verify(flippedPremultipliedBitmap, flags, flags, both);
     }
+    call(straightBitmap, "close");
+    const auto retained = call(gl, "createTexture");
+    call(gl, "bindTexture", {0x0de1, retained});
+    call(gl, "texImage2D", {0x0de1, 0, 0x8058, 0x1908, 0x1401, straightBitmap});
+    require(call(gl, "getError").strictEquals(0x0501), "texImage2D rejects a closed bitmap with INVALID_VALUE");
+    call(gl, "texStorage2D", {0x0de1, 1, 0x8058, 1, 2});
+    call(gl, "texSubImage2D", {0x0de1, 0, 0, 0, 0x1908, 0x1401, straightBitmap});
+    require(call(gl, "getError").strictEquals(0x0501), "texSubImage2D rejects a closed bitmap with INVALID_VALUE");
+    call(gl, "deleteTexture", {retained});
     call(gl, "deleteFramebuffer", {framebuffer});
     validation(renderer);
 }

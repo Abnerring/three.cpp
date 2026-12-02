@@ -1,3 +1,7 @@
+# 2026-12-03 ImageBitmap.close() 与缓存
+
+原生 ImageBitmap 实现关闭、只读宽高和像素释放。关闭后，缓存命中仍返回原来那张尺寸归零的位图，移除缓存后才会重新解码。复测页面为 test/unit/utils/parity/image-bitmap-close.html。
+
 # 2026-12-03 Sobel 边缘检测节点
 
 已移植 SobelOperatorNode 和 sobel()。固定上游的节点图与 Windows Vulkan 像素均已对照，变更输入尺寸后会在下一动画帧更新采样间距。浏览器复测页面为 test/unit/utils/parity/sobel-pixels.html。476 个官方自有扩展还缺 265 个对应文件。

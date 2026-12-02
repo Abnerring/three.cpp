@@ -33,6 +33,51 @@
 
 namespace {
 using Bytes = std::vector<std::uint8_t>;
+using Args = std::vector<JSValue>;
+constexpr auto bitmapPixels = "NativeImage.bitmapPixels";
+constexpr auto bitmapWidth = "NativeImage.bitmapWidth";
+constexpr auto bitmapHeight = "NativeImage.bitmapHeight";
+
+void requireBitmap(const JSValue& receiver) {
+    if (!receiver.isObject() || !receiver.getInternalSlot(NativeImage::bitmapSlot).strictEquals(true))
+        throw JSTypeError("Illegal invocation");
+}
+
+JSValue bitmapPrototype() {
+    static thread_local JSWeakValue cached;
+    if (const auto proto = cached.lock(); proto && proto->isObject()) return *proto;
+    auto constructor = JSValue::builtinConstructor([](const JSValue&, const Args&, const Args&) -> JSValue {
+        throw JSTypeError("Illegal constructor");
+    }, {}, "ImageBitmap", 0);
+    auto proto = constructor.get("prototype");
+    for (const auto& [name, slot] : {std::pair{"width", bitmapWidth}, std::pair{"height", bitmapHeight}}) {
+        JSPropertyDescriptor dimension;
+        dimension.enumerable = dimension.configurable = true;
+        dimension.getter = JSValue::function([](const JSValue& self, const Args&, const Args& captures) {
+            requireBitmap(self);
+            return self.getInternalSlot(captures[0].string());
+        }, {slot}, std::string("get ") + name, 0);
+        proto.defineProperty(name, dimension);
+    }
+    JSPropertyDescriptor close;
+    close.enumerable = close.configurable = close.writable = true;
+    close.value = JSValue::function([](const JSValue& receiver, const Args&, const Args&) -> JSValue {
+        requireBitmap(receiver);
+        auto image = receiver;
+        image.setInternalSlot(bitmapPixels, {});
+        image.setInternalSlot(bitmapWidth, 0);
+        image.setInternalSlot(bitmapHeight, 0);
+        return {};
+    }, {}, "close", 0);
+    proto.defineProperty("close", close);
+    JSPropertyDescriptor tag;
+    tag.value = "ImageBitmap";
+    tag.configurable = true;
+    proto.defineProperty(JSValue::wellKnownSymbol("toStringTag"), tag);
+    proto.retainForHeapLifetime();
+    cached = JSWeakValue(proto);
+    return proto;
+}
 
 int hexDigit(std::uint8_t byte) {
     if (byte >= '0' && byte <= '9') return byte - '0';
@@ -210,6 +255,11 @@ unsigned imageOrientation(std::span<const std::uint8_t> bytes) {
 }
 }
 
+JSValue NativeImage::pixelData(const JSValue& image) {
+    return image.isObject() && image.getInternalSlot(bitmapSlot).strictEquals(true)
+        ? image.getInternalSlot(bitmapPixels) : image.get("data");
+}
+
 JSValue NativeImage::decode(const JSValue& loader, const JSValue& request, bool bitmap) {
     const auto bytes = readImage(loader, request);
     if (bytes.empty() || bytes.size() > std::numeric_limits<int>::max())
@@ -251,10 +301,17 @@ JSValue NativeImage::decode(const JSValue& loader, const JSValue& request, bool 
             for (size_t channel = 0; channel < 3; ++channel)
                 pixels[i + channel] = static_cast<std::uint8_t>((pixels[i + channel] * pixels[i + 3] + 127) / 255);
     }
-    auto image = JSValue::object();
-    image.set("width", outWidth);
-    image.set("height", outHeight);
-    image.set("data", NativeArray_detail::wrap(Uint8Array(pixels)));
+    auto image = bitmap ? JSValue::object(bitmapPrototype()) : JSValue::object();
+    const auto data = NativeArray_detail::wrap(Uint8Array(pixels));
+    if (bitmap) {
+        image.setInternalSlot(bitmapWidth, outWidth);
+        image.setInternalSlot(bitmapHeight, outHeight);
+        image.setInternalSlot(bitmapPixels, data);
+    } else {
+        image.set("width", outWidth);
+        image.set("height", outHeight);
+        image.set("data", data);
+    }
     image.setInternalSlot(bitmapSlot, bitmap);
     image.setInternalSlot(premultipliedSlot, premultiply);
     return image;

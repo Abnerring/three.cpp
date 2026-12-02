@@ -120,3 +120,52 @@ TEST_CASE("ImageBitmapLoader accepts binary views from a configured image transp
     REQUIRE(request.get("credentials").strictEquals("include"));
     REQUIRE(pixels(image) == std::vector<std::uint8_t>{100,150,200,128, 80,60,40,0});
 }
+
+TEST_CASE("ImageBitmapLoader shares a detached bitmap until its cache entry is removed", "[imagebitmaploader]") {
+    using namespace NativeImageFixtures;
+    NativeHost host;
+    Cache.enabled = true;
+    ImageBitmapLoader loader;
+    auto image = loader.load(pngURI);
+    const auto proto = image.getPrototype();
+    const auto close = image.get("close");
+    REQUIRE(image.ownPropertyKeys().empty());
+    REQUIRE(image.get("constructor").get("name").strictEquals("ImageBitmap"));
+    REQUIRE(image.get(JSValue::wellKnownSymbol("toStringTag")).strictEquals("ImageBitmap"));
+    REQUIRE_FALSE(image.has("data"));
+    REQUIRE(close.get("name").strictEquals("close"));
+    REQUIRE(close.get("length").strictEquals(0));
+    const auto closeDescriptor = proto.getOwnPropertyDescriptor("close").value();
+    REQUIRE(closeDescriptor.writable.value());
+    REQUIRE(closeDescriptor.enumerable.value());
+    REQUIRE(closeDescriptor.configurable.value());
+    const auto unbranded = JSValue::object(proto);
+    REQUIRE_THROWS_AS(close.call(unbranded), JSTypeError);
+    for (const auto* name : {"width", "height"}) {
+        const auto dimension = proto.getOwnPropertyDescriptor(name).value();
+        REQUIRE(dimension.enumerable.value());
+        REQUIRE(dimension.configurable.value());
+        REQUIRE(dimension.setter.value_or(JSValue{}).isUndefined());
+        REQUIRE(dimension.getter->get("name").strictEquals(std::string("get ") + name));
+        REQUIRE(dimension.getter->get("length").strictEquals(0));
+        REQUIRE_THROWS_AS(unbranded.get(name), JSTypeError);
+        REQUIRE_FALSE(image.reflectSet(std::string(name), 9, image));
+    }
+    REQUIRE(image.get("width").strictEquals(1));
+    REQUIRE(image.get("height").strictEquals(2));
+    REQUIRE(NativeImage::pixelData(image).isObject());
+    REQUIRE(close.call(image).isUndefined());
+    REQUIRE(NativeImage::pixelData(image).isUndefined());
+    REQUIRE(close.call(image).isUndefined());
+    const auto cached = loader.load(pngURI);
+    REQUIRE(cached.strictEquals(image));
+    REQUIRE(cached.get("width").strictEquals(0));
+    REQUIRE(cached.get("height").strictEquals(0));
+    Cache.remove(std::string("image-bitmap:") + pngURI);
+    const auto fresh = loader.load(pngURI);
+    REQUIRE_FALSE(fresh.strictEquals(image));
+    REQUIRE(fresh.get("close").strictEquals(close));
+    REQUIRE(fresh.get("width").strictEquals(1));
+    REQUIRE(fresh.get("height").strictEquals(2));
+    REQUIRE(pixels(fresh) == std::vector<std::uint8_t>{100,150,200,128, 80,60,40,0});
+}

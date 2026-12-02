@@ -2,6 +2,7 @@
 #include "animation/AnimationUtils.h"
 #include "core/NativeArray.h"
 #include "core/NativeObject.h"
+#include "loaders/NativeImageDecoder.h"
 #include "math/ColorManagement.h"
 #include <cmath>
 #include <cstdint>
@@ -59,7 +60,7 @@ JSValue ImageUtils::getDataURL(JSValue image, JSValue type) {
 }
 
 JSValue ImageUtils::sRGBToLinear(JSValue image) {
-    const auto data = image.get("data");
+    const auto data = NativeImage::pixelData(image);
     if (data.isUndefined()) return image;   // upstream warns and returns the argument untouched
     const auto length = data.get("length").toNumber();
     const auto converted = convertedFor(arrayKind(data), data, length);
