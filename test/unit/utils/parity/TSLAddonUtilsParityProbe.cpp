@@ -3,12 +3,14 @@
 #include "nodes/accessors/ModelNode.h"
 #include "nodes/accessors/Position.h"
 #include "nodes/accessors/TextureNode.h"
+#include "nodes/core/Node.h"
 #include "nodes/core/StackNode.h"
 #include "nodes/display/ScreenNode.h"
 #include "nodes/tsl/TSLBase.h"
 #include "nodes/tsl/TSLFunctionRuntime.h"
 #include "textures/Texture.h"
 #include "tsl/display/MotionBlur.h"
+#include "tsl/display/DotScreenNode.h"
 #include "tsl/display/Shape.h"
 #include "tsl/display/boxBlur.h"
 #include "tsl/display/hashBlur.h"
@@ -253,6 +255,41 @@ JSValue soft(const JSValue& mode) {
     return Graph()(out);
 }
 
+JSValue dotScreenEffect(const JSValue& mode) {
+    const auto module = nativeDotScreenNodeModule();
+    if (module.ownPropertyNames() != std::vector<std::string>{"default", "dotScreen"})
+        throw std::runtime_error("Unexpected DotScreenNode exports");
+    const auto ctor = module.get("default"), factory = module.get("dotScreen");
+    const auto color = node("vec4", {.18, .39, .74, .61});
+    const auto suppliedAngle = node("float", {-.37});
+    const auto suppliedScale = node("float", {2.75});
+    auto effect = mode.strictEquals("nodes") ? ctor.construct({color, suppliedAngle, suppliedScale}) :
+        mode.strictEquals("partial") ? factory.call({}, {color, {}, 0}) : factory.call({}, {color});
+    auto output = JSValue::object();
+    own(output, "classInfo", array({ctor.get("type"), ctor.get("length"), factory.get("length"),
+        effect.instanceOf(ctor), effect.instanceOf(nativeNodeConstructor()), effect.get("nodeType")}));
+    own(output, "identity", array({effect.get("inputNode").sameValue(color), effect.get("angle").sameValue(suppliedAngle),
+        effect.get("scale").sameValue(suppliedScale), ctor.construct({.125}).get("inputNode").strictEquals(.125),
+        factory.call({}, {.125}).get("inputNode").sameValue(node("nodeObject", {.125}))}));
+    own(output, "angle", effect.get("angle"));
+    own(output, "scale", effect.get("scale"));
+    own(output, "input", color);
+    auto invocation = invoke(effect, "setup")();
+    if (mode.strictEquals("changed")) effect.set("inputNode", node("vec4", {.07, .81, .48, .13}));
+    const auto result = stacked([&] { return invoke(invocation.get("node").get("shaderNode"), "jsFunc")(); });
+    const auto nested = find(result.get("value"), [](const JSValue& candidate) {
+        return candidate.get("isShaderCallNodeInternal").toBoolean();
+    }, "DotScreenNode pattern call missing");
+    if (mode.strictEquals("changed")) {
+        effect.set("angle", suppliedAngle);
+        effect.set("scale", suppliedScale);
+    }
+    own(output, "invocation", invocation);
+    own(output, "result", result);
+    own(output, "pattern", stacked([&] { return invoke(nested.get("shaderNode"), "jsFunc")(); }));
+    return Graph(true)(output);
+}
+
 JSValue displayEffect(const std::string& kind, const JSValue& mode) {
     const auto coord = node("vec2", {.125, .875});
     const auto texture = [](const char* name, const JSValue& uv = {}) {
@@ -347,6 +384,7 @@ JSValue evaluate(const JSValue& request) {
     if (kind.strictEquals("skybox")) return skybox(mode.strictEquals("small"));
     if (kind.strictEquals("raymarch")) return raymarch(mode.strictEquals("node"));
     if (kind.strictEquals("soft")) return soft(mode);
+    if (kind.strictEquals("dotScreen")) return dotScreenEffect(mode);
     if (kind.strictEquals("circle") || kind.strictEquals("motionBlur") || kind.strictEquals("lensDirt") ||
         kind.strictEquals("hashBlur") || kind.strictEquals("boxBlur"))
         return displayEffect(kind.toString(), mode);

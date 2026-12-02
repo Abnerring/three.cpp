@@ -655,6 +655,7 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/math/OBB.cpp
         examples/jsm/math/Octree.cpp
         examples/jsm/tsl/display/BleachBypass.cpp
+        examples/jsm/tsl/display/DotScreenNode.cpp
         examples/jsm/tsl/display/MotionBlur.cpp
         examples/jsm/tsl/display/Sepia.cpp
         examples/jsm/tsl/display/Shape.cpp

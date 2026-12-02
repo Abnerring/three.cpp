@@ -18,7 +18,9 @@ const { StackNode } = tsl;
 const { getGroundProjectedNormal } = await load('examples/jsm/tsl/utils/GroundedSkybox.js');
 const { RaymarchingBox } = await load('examples/jsm/tsl/utils/Raymarching.js');
 const { softParticles } = await load('examples/jsm/tsl/utils/SoftParticles.js');
-const { Texture } = await load('build/three.webgpu.js');
+const { Node, Texture } = await load('build/three.webgpu.js');
+const dots = await load('examples/jsm/tsl/display/DotScreenNode.js');
+assert.deepEqual(Object.keys(dots), ['default', 'dotScreen']);
 const displays = {};
 for (const [file, name] of [['Shape', 'circle'], ['MotionBlur', 'motionBlur'], ['lensDirt', 'lensDirt'], ['hashBlur', 'hashBlur'], ['boxBlur', 'boxBlur']]) {
     const module = await load('examples/jsm/tsl/display/' + file + '.js');
@@ -88,6 +90,34 @@ function stacked(callback) {
     } finally {
         tsl.setCurrentStack(previous);
     }
+}
+
+function dotScreenEffect(mode) {
+    const {default: DotScreenNode, dotScreen} = dots;
+    const color = tsl.vec4(.18, .39, .74, .61);
+    const suppliedAngle = tsl.float(-.37), suppliedScale = tsl.float(2.75);
+    const effect = mode === 'nodes' ? new DotScreenNode(color, suppliedAngle, suppliedScale) :
+        mode === 'partial' ? dotScreen(color, undefined, 0) : dotScreen(color);
+    const output = {
+        classInfo: [DotScreenNode.type, DotScreenNode.length, dotScreen.length,
+            effect instanceof DotScreenNode, effect instanceof Node, effect.nodeType],
+        identity: [effect.inputNode === color, effect.angle === suppliedAngle, effect.scale === suppliedScale,
+            new DotScreenNode(.125).inputNode === .125, dotScreen(.125).inputNode === tsl.nodeObject(.125)],
+        angle: effect.angle, scale: effect.scale, input: color
+    };
+    const invocation = effect.setup();
+    if (mode === 'changed') effect.inputNode = tsl.vec4(.07, .81, .48, .13);
+    const result = stacked(() => invocation.node.shaderNode.jsFunc());
+    const nested = find(result.value, item => item.isShaderCallNodeInternal);
+    assert(nested, 'DotScreenNode pattern call missing');
+    if (mode === 'changed') {
+        effect.angle = suppliedAngle;
+        effect.scale = suppliedScale;
+    }
+    output.invocation = invocation;
+    output.result = result;
+    output.pattern = stacked(() => nested.shaderNode.jsFunc());
+    return graph(output, true);
 }
 
 function displayEffect(kind, mode) {
@@ -186,6 +216,7 @@ function evaluate({ kind, mode }) {
         const contrast = stacked(() => curve.jsFunc([tsl.float(.625), tsl.float(3)]));
         return graph({ result, reads, contrast });
     }
+    case 'dotScreen': return dotScreenEffect(mode);
     case 'circle': case 'motionBlur': case 'lensDirt': case 'hashBlur': case 'boxBlur': return displayEffect(kind, mode);
     default: throw new Error('Unknown TSL addon scenario');
     }
@@ -198,6 +229,7 @@ const cases = [
     ...['default', 'partial', 'explicit'].map(mode => ({ kind: 'circle', mode })),
     ...['default', 'explicit'].map(mode => ({ kind: 'motionBlur', mode })),
     ...['default', 'explicit', 'converted'].map(mode => ({ kind: 'lensDirt', mode })),
+    ...['default', 'nodes', 'partial', 'changed'].map(mode => ({kind: 'dotScreen', mode})),
     ...['hashBlur', 'boxBlur'].flatMap(kind =>
         ['default', 'explicit', 'premultiplied', 'zero', 'converted'].map(mode => ({ kind, mode })))
 ];

@@ -1,0 +1,52 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>three.js DotScreenNode pixel reference</title>
+<!-- Serve this page with the pinned three.js checkout as the HTTP root. -->
+<script type="importmap">
+{"imports":{"three":"/build/three.webgpu.js","three/webgpu":"/build/three.webgpu.js","three/tsl":"/build/three.tsl.js"}}
+</script>
+<pre id="result"></pre>
+<script type="module">
+import { LinearSRGBColorSpace, Mesh, MeshBasicNodeMaterial, OrthographicCamera, PlaneGeometry,
+    RenderTarget, Scene, WebGPURenderer } from 'three/webgpu';
+import { vec4 } from 'three/tsl';
+import { dotScreen } from '/examples/jsm/tsl/display/DotScreenNode.js';
+
+const output = document.querySelector('#result');
+try {
+    const renderer = new WebGPURenderer();
+    await renderer.init();
+    if (!renderer.backend.isWebGPUBackend) throw new Error('WebGPU backend required');
+    renderer.setSize(48, 48);
+    renderer.outputColorSpace = LinearSRGBColorSpace;
+    const scene = new Scene();
+    const camera = new OrthographicCamera(-1, 1, 1, -1, .1, 10);
+    camera.position.set(.1, 0, 3);
+    const material = new MeshBasicNodeMaterial();
+    const mesh = new Mesh(new PlaneGeometry(2, 2), material);
+    mesh.position.x = .1;
+    scene.add(mesh);
+    const target = new RenderTarget(48, 48);
+    renderer.setRenderTarget(target);
+    const results = [];
+    for (const [args, points] of [
+        [[], [[31, 29], [12, 12], [18, 32]]],
+        [[.42, .19], [[25, 22], [11, 9], [31, 29]]],
+        [[0, 0], [[18, 32]]]
+    ]) {
+        const effect = dotScreen(vec4(.24, .52, .8, .35), ...args);
+        material.fragmentNode = vec4(effect.r, effect.g, effect.a, 1);
+        material.needsUpdate = true;
+        renderer.render(scene, camera);
+        for (const [x, y] of points) {
+            const rgba = await renderer.readRenderTargetPixelsAsync(target, x, y, 1, 1);
+            results.push({args, x, y, rgb: Array.from(rgba.slice(0, 3))});
+        }
+    }
+    target.dispose();
+    await renderer.dispose();
+    output.textContent = JSON.stringify(results);
+} catch (error) {
+    output.textContent = error.stack || String(error);
+}
+</script>

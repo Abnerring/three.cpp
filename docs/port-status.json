@@ -247,9 +247,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 673,
+    "partial-unverified": 674,
     "vulkan-port-pending": 290,
-    "missing": 268,
+    "missing": 267,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -263,8 +263,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 268,
-        "partial-unverified": 208,
+        "missing": 267,
+        "partial-unverified": 209,
         "dependency-unverified": 20
       }
     }
@@ -631,7 +631,7 @@
       "path": "examples/jsm/tsl/display",
       "upstreamFiles": 49,
       "moduleCount": 49,
-      "modulesWithCppFiles": 7,
+      "modulesWithCppFiles": 8,
       "verifiedComplete": 0
     },
     {
@@ -33658,11 +33658,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "39b71d026df24bacdb6dcf4dc4682f959809c4eee8ccd25e865229796467519b",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/tsl/display/DotScreenNode.h",
+      "implementation": "examples/jsm/tsl/display/DotScreenNode.cpp",
       "expectedHeader": "examples/jsm/tsl/display/DotScreenNode.h",
       "expectedImplementation": "examples/jsm/tsl/display/DotScreenNode.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {

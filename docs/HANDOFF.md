@@ -1,3 +1,8 @@
+# 2026-12-03 DotScreen 节点及 Vulkan 像素对照
+
+- DotScreenNode 的类、工厂和两个延迟执行的着色器函数已移植到 C++。29 个 TSL 扩展差分场景通过，其中 4 个核对本节点。固定版 three.js 与 Windows Vulkan 的七处像素匹配，复测页面为 test/unit/utils/parity/dot-screen-pixels.html。
+- 固定版 476 个自有扩展中还缺 267 个对应文件。剩余 TSL 扩展有 56 个，下一项可用 RGBShiftNode 对照三个通道的采样位置。工期估算和其他路径的验收范围见 docs/NEXT-STEPS.md。
+
 # 2026-12-03 MaterialX 归档纹理、带环境光的物理材质与 HDR 加载
 
 - 公开的 MaterialXLoader.loadAsync() 已能通过 LoadingManager 和原生 HDRLoader 解码归档内的纹理。Windows Vulkan 的四角方向、中心插值和透明物理材质在四种环境光下的颜色均与固定上游一致。test/unit/utils/parity 下的 materialx-archive-pixels.html 和 materialx-ambient-pixels.html 可重取上游像素。

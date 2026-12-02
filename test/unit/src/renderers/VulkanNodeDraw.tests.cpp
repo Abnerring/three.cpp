@@ -40,6 +40,7 @@
 #include "textures/FramebufferTexture.h"
 #include "utils.h"
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
+#include "tsl/display/DotScreenNode.h"
 #include "tsl/display/MotionBlur.h"
 #include "tsl/display/Shape.h"
 #include "tsl/display/boxBlur.h"
@@ -339,6 +340,24 @@ void runDisplayAddons(bool validation) {
     expectPixel(circlePixels, 2, 2, black, "Circle outside its radius");
     // At the pixel center the normalized radius is 0.72946, within the default soft edge.
     expectPixel(circlePixels, 41, 24, {143, 143, 143}, "Circle soft falloff", 2);
+
+    const auto dotScreen = nativeDotScreenNodeBinding("dotScreen");
+    const auto color = vec4.call({}, {.24, .52, .8, .35});
+    const auto dotPixels = [&](const Args& args) {
+        const auto effect = dotScreen.call({}, args);
+        return render(vec4.call({}, {effect.get("r"), effect.get("g"), effect.get("a"), 1}));
+    };
+    // Pinned WebGPURenderer samples on the same 48 x 48 quad. The blue channel
+    // carries the node's alpha so readback can check it independently of blending.
+    const auto defaultDots = dotPixels({color});
+    expectPixel(defaultDots, 31, 29, {88, 88, 89}, "Default dot rotation and input alpha", 1);
+    expectPixel(defaultDots, 12, 12, {20, 20, 89}, "Default dot transition", 1);
+    expectPixel(defaultDots, 18, 32, {126, 126, 89}, "Default dot midtone", 1);
+    const auto rotated = dotPixels({color, .42, .19});
+    expectPixel(rotated, 25, 22, {127, 127, 89}, "Rotated and scaled dot midtone", 1);
+    expectPixel(rotated, 11, 9, {0, 0, 89}, "Rotated dark dot", 1);
+    expectPixel(rotated, 31, 29, {255, 255, 89}, "Rotated bright dot", 1);
+    expectPixel(dotPixels({color, 0, 0}), 18, 32, {51, 51, 89}, "Zero scale leaves average input luminance", 1);
 
     const auto band = texture(4, 1, {{90, 0, 0}, {0, 60, 0}, {0, 0, 30}, black});
     const auto velocity = nativeTSLBaseBinding("vec2").call({}, {0.5, 0});
