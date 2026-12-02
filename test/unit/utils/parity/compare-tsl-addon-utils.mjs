@@ -18,6 +18,13 @@ const { StackNode } = tsl;
 const { getGroundProjectedNormal } = await load('examples/jsm/tsl/utils/GroundedSkybox.js');
 const { RaymarchingBox } = await load('examples/jsm/tsl/utils/Raymarching.js');
 const { softParticles } = await load('examples/jsm/tsl/utils/SoftParticles.js');
+const { Texture } = await load('build/three.webgpu.js');
+const displays = {};
+for (const [file, name] of [['Shape', 'circle'], ['MotionBlur', 'motionBlur'], ['lensDirt', 'lensDirt']]) {
+    const module = await load('examples/jsm/tsl/display/' + file + '.js');
+    assert.deepEqual(Object.keys(module), [name]);
+    displays[name] = module[name];
+}
 
 const fields = [
     'nodeType', 'node', 'value', 'method', 'op', 'aNode', 'bNode', 'cNode', 'nodes', 'condNode',
@@ -31,7 +38,8 @@ const accessors = new Map([
     [tsl.modelWorldMatrixInverse, '@modelWorldMatrixInverse']
 ]);
 
-function graph(root) {
+function graph(root, display = false) {
+    const nodeFields = display ? [...fields, 'attributeName', 'textureNode', 'referenceNode', '_value', 'readOnly'] : fields;
     const seen = new Map();
     const objects = [];
     function encode(value) {
@@ -42,6 +50,9 @@ function graph(root) {
         }
         if (value === null || typeof value !== 'object') return value;
         if (value.isDepthTexture) return '@depthTexture';
+        if (display && value === tsl.screenSize) return '@screenSize';
+        if (display && value.isTexture) return '@texture/' + value.name;
+        if (display && value.isVector2) return [value.x, value.y];
         if (value.isVector3) return [value.x, value.y, value.z];
         if (seen.has(value)) return { ref: seen.get(value) };
         const ref = seen.size;
@@ -49,7 +60,7 @@ function graph(root) {
         const row = { kind: Array.isArray(value) ? 'array' : value.isNode ? value.type : 'object', entries: [] };
         objects.push(row);
         row.entries = Array.isArray(value) ? value.map(encode) :
-            (value.isNode ? fields : Object.keys(value)).filter(key => Object.hasOwn(value, key)).map(key => [key, encode(value[key])]);
+            (value.isNode ? nodeFields : Object.keys(value)).filter(key => Object.hasOwn(value, key)).map(key => [key, encode(value[key])]);
         return { ref };
     }
     return { root: encode(root), objects };
@@ -77,6 +88,39 @@ function stacked(callback) {
     } finally {
         tsl.setCurrentStack(previous);
     }
+}
+
+function displayEffect(kind, mode) {
+    const args = [];
+    const coord = tsl.vec2(.125, .875);
+    function texture(name, uv) {
+        const image = new Texture();
+        image.name = name;
+        return tsl.texture(image, uv);
+    }
+    if (kind === 'circle') {
+        if (mode === 'partial') args.push(undefined, tsl.float(.25));
+        if (mode === 'explicit') args.push(tsl.float(.8), tsl.float(0), coord);
+    } else if (kind === 'motionBlur') {
+        args.push(texture('source'), tsl.vec2(.25, -.125));
+        if (mode === 'explicit') args.push(tsl.int(5));
+    } else {
+        const source = mode === 'converted' ? tsl.vec4(.1, .2, .3, 1) :
+            texture('source', mode === 'explicit' ? coord : undefined);
+        args.push(source, texture('dirt'));
+        if (mode === 'explicit') args.push(tsl.float(.375));
+    }
+    const fn = displays[kind];
+    const invocation = fn(...args);
+    const result = stacked(() => fn.shaderNode.jsFunc(args));
+    const output = { invocation, result };
+    if (kind === 'motionBlur') {
+        const loop = find(result.nodes, value => value.type === 'LoopNode');
+        assert(loop, 'motion blur loop missing');
+        output.body = stacked(() => loop.params[1].shaderNode.jsFunc({ i: tsl.int(3) }));
+        assert(output.body.nodes.length > 0, 'motion blur loop body missing');
+    }
+    return graph(output, true);
 }
 
 function evaluate({ kind, mode }) {
@@ -126,6 +170,7 @@ function evaluate({ kind, mode }) {
         const contrast = stacked(() => curve.jsFunc([tsl.float(.625), tsl.float(3)]));
         return graph({ result, reads, contrast });
     }
+    case 'circle': case 'motionBlur': case 'lensDirt': return displayEffect(kind, mode);
     default: throw new Error('Unknown TSL addon scenario');
     }
 }
@@ -133,7 +178,10 @@ function evaluate({ kind, mode }) {
 const cases = [
     { kind: 'skybox', mode: 'regular' }, { kind: 'skybox', mode: 'small' },
     { kind: 'raymarch', mode: 'number' }, { kind: 'raymarch', mode: 'node' },
-    { kind: 'soft', mode: 'default' }, { kind: 'soft', mode: 'explicit' }, { kind: 'soft', mode: 'getters' }
+    { kind: 'soft', mode: 'default' }, { kind: 'soft', mode: 'explicit' }, { kind: 'soft', mode: 'getters' },
+    ...['default', 'partial', 'explicit'].map(mode => ({ kind: 'circle', mode })),
+    ...['default', 'explicit'].map(mode => ({ kind: 'motionBlur', mode })),
+    ...['default', 'explicit', 'converted'].map(mode => ({ kind: 'lensDirt', mode }))
 ];
 function normalizeLayoutNames(graphs) {
     const names = new Map();

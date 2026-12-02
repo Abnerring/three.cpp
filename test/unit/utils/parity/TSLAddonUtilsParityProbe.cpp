@@ -2,9 +2,15 @@
 #include "nodes/accessors/Camera.h"
 #include "nodes/accessors/ModelNode.h"
 #include "nodes/accessors/Position.h"
+#include "nodes/accessors/TextureNode.h"
 #include "nodes/core/StackNode.h"
+#include "nodes/display/ScreenNode.h"
 #include "nodes/tsl/TSLBase.h"
 #include "nodes/tsl/TSLFunctionRuntime.h"
+#include "textures/Texture.h"
+#include "tsl/display/MotionBlur.h"
+#include "tsl/display/Shape.h"
+#include "tsl/display/lensDirt.h"
 #include "tsl/utils/GroundedSkybox.h"
 #include "tsl/utils/Raymarching.h"
 #include "tsl/utils/SoftParticles.h"
@@ -33,6 +39,8 @@ JSValue node(const char* type, const Args& args) {
 }
 
 class Graph {
+    const bool display;
+    std::vector<std::string> nodeFields = fields;
     const std::vector<std::pair<JSValue, const char*>> accessors{
         {nativeCameraBinding("cameraPosition"), "@cameraPosition"},
         {nativeCameraBinding("cameraNear"), "@cameraNear"},
@@ -56,6 +64,9 @@ class Graph {
         }
         if (!value.isObject()) return value;
         if (value.get("isDepthTexture").toBoolean()) return "@depthTexture";
+        if (display && value.sameValue(nativeScreenNodeBinding("screenSize"))) return "@screenSize";
+        if (display && value.get("isTexture").toBoolean()) return "@texture/" + value.get("name").toString();
+        if (display && value.get("isVector2").toBoolean()) return array({value.get("x"), value.get("y")});
         if (value.get("isVector3").toBoolean()) return array({value.get("x"), value.get("y"), value.get("z")});
         auto ref = JSValue::object();
         for (std::size_t i = 0; i < seen.size(); ++i) if (value.sameValue(seen[i])) {
@@ -73,7 +84,7 @@ class Graph {
         if (isArray) {
             for (unsigned i = 0; i < value.length(); ++i) push(entries, encode(value.get(JSValue(i))));
         } else {
-            for (const auto& key : isNode ? fields : value.keys()) {
+            for (const auto& key : isNode ? nodeFields : value.keys()) {
                 if (value.hasOwn(key)) push(entries, array({key, encode(value.get(key))}));
             }
         }
@@ -81,6 +92,9 @@ class Graph {
     }
 
   public:
+    explicit Graph(bool display = false) : display(display) {
+        if (display) nodeFields.insert(nodeFields.end(), {"attributeName", "textureNode", "referenceNode", "_value", "readOnly"});
+    }
     JSValue operator()(const JSValue& root) {
         auto out = JSValue::object();
         own(out, "root", encode(root));
@@ -237,12 +251,59 @@ JSValue soft(const JSValue& mode) {
     return Graph()(out);
 }
 
+JSValue displayEffect(const std::string& kind, const JSValue& mode) {
+    const auto coord = node("vec2", {.125, .875});
+    const auto texture = [](const char* name, const JSValue& uv = {}) {
+        auto image = nativeTextureConstructor().construct();
+        image.set("name", name);
+        return nativeTextureNodeBinding("texture").call({}, {image, uv});
+    };
+    JSValue module;
+    Args args;
+    if (kind == "circle") {
+        module = nativeTSLShapeModule();
+        if (mode.strictEquals("partial")) args = {JSValue{}, node("float", {.25})};
+        if (mode.strictEquals("explicit")) args = {node("float", {.8}), node("float", {0}), coord};
+    } else if (kind == "motionBlur") {
+        module = nativeMotionBlurModule();
+        args = {texture("source"), node("vec2", {.25, -.125})};
+        if (mode.strictEquals("explicit")) args.push_back(node("int", {5}));
+    } else {
+        module = nativeLensDirtModule();
+        const auto source = mode.strictEquals("converted") ? node("vec4", {.1, .2, .3, 1}) :
+            texture("source", mode.strictEquals("explicit") ? coord : JSValue{});
+        args = {source, texture("dirt")};
+        if (mode.strictEquals("explicit")) args.push_back(node("float", {.375}));
+    }
+    if (module.ownPropertyNames() != std::vector<std::string>{kind})
+        throw std::runtime_error("Unexpected display addon exports for " + kind);
+    const auto fn = module.get(kind);
+    const auto invocation = fn.call({}, args);
+    const auto result = stacked([&] { return invoke(fn.get("shaderNode"), "jsFunc")({array(args)}); });
+    auto out = JSValue::object();
+    own(out, "invocation", invocation);
+    own(out, "result", result);
+    if (kind == "motionBlur") {
+        const auto loop = find(result.get("nodes"), [](const JSValue& value) {
+            return value.get("type").strictEquals("LoopNode");
+        }, "Motion blur loop missing");
+        own(out, "body", stacked([&] {
+            auto index = JSValue::object();
+            own(index, "i", node("int", {3}));
+            return invoke(loop.get("params").get("1").get("shaderNode"), "jsFunc")({index});
+        }));
+    }
+    return Graph(true)(out);
+}
+
 JSValue evaluate(const JSValue& request) {
     const auto kind = request.get("kind");
     const auto mode = request.get("mode");
     if (kind.strictEquals("skybox")) return skybox(mode.strictEquals("small"));
     if (kind.strictEquals("raymarch")) return raymarch(mode.strictEquals("node"));
     if (kind.strictEquals("soft")) return soft(mode);
+    if (kind.strictEquals("circle") || kind.strictEquals("motionBlur") || kind.strictEquals("lensDirt"))
+        return displayEffect(kind.toString(), mode);
     throw std::runtime_error("Unknown TSL addon scenario");
 }
 }

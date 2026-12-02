@@ -640,7 +640,10 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/math/OBB.cpp
         examples/jsm/math/Octree.cpp
         examples/jsm/tsl/display/BleachBypass.cpp
+        examples/jsm/tsl/display/MotionBlur.cpp
         examples/jsm/tsl/display/Sepia.cpp
+        examples/jsm/tsl/display/Shape.cpp
+        examples/jsm/tsl/display/lensDirt.cpp
         examples/jsm/tsl/math/curlNoise.cpp
         examples/jsm/tsl/math/voronoiNoise.cpp
         examples/jsm/tsl/utils/GroundedSkybox.cpp

@@ -36,6 +36,11 @@
 #include "textures/DepthTexture.h"
 #include "textures/FramebufferTexture.h"
 #include "utils.h"
+#ifdef THREECPP_TEST_DISPLAY_ADDONS
+#include "tsl/display/MotionBlur.h"
+#include "tsl/display/Shape.h"
+#include "tsl/display/lensDirt.h"
+#endif
 
 #include <array>
 #include <chrono>
@@ -276,6 +281,66 @@ JSValue textureScene(const JSValue& material) {
     call(scene, "add", {mesh});
     return scene;
 }
+
+#ifdef THREECPP_TEST_DISPLAY_ADDONS
+void runDisplayAddons(bool validation) {
+    WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
+    await(renderer.init());
+    auto& backend = renderer.vulkanBackend();
+    require(!validation || backend.getInfo().validationEnabled, "Khronos validation layer was not enabled");
+    renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
+    backend.srgbOutput = false;
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+    call(camera.get("position"), "set", {.1, 0, 3});
+    const auto render = [&](const JSValue& fragment) {
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        material.set("fragmentNode", fragment);
+        renderer.render(textureScene(material), camera);
+        return backend.readPixels();
+    };
+    const auto texture = [&](unsigned width, unsigned height, const std::vector<RGB>& colors) {
+        require(colors.size() == width * height, "Invalid display texture fixture");
+        auto bytes = nativeGlobalBinding("Uint8Array").construct({colors.size() * 4});
+        for (std::size_t i = 0; i < colors.size(); ++i) setTexel(bytes, i, colors[i]);
+        auto map = nativeDataTextureConstructor().construct({bytes, width, height});
+        map.set("minFilter", NearestFilter);
+        map.set("magFilter", NearestFilter);
+        map.set("needsUpdate", true);
+        return nativeTextureNodeBinding("texture").call({}, {map});
+    };
+
+    const auto vec3 = nativeTSLBaseBinding("vec3");
+    const auto vec4 = nativeTSLBaseBinding("vec4");
+    const auto circle = nativeTSLShapeBinding("circle").call({}, {nativeTSLBaseBinding("float").call({}, {1})});
+    const auto circlePixels = render(vec4.call({}, {vec3.call({}, {circle}), 1}));
+    expectPixel(circlePixels, 24, 24, {255, 255, 255}, "Circle center");
+    expectPixel(circlePixels, 2, 2, black, "Circle outside its radius");
+    // At the pixel center the normalized radius is 0.72946, within the default soft edge.
+    expectPixel(circlePixels, 41, 24, {143, 143, 143}, "Circle soft falloff", 2);
+
+    const auto band = texture(4, 1, {{90, 0, 0}, {0, 60, 0}, {0, 0, 30}, black});
+    const auto velocity = nativeTSLBaseBinding("vec2").call({}, {0.5, 0});
+    const auto samples = nativeTSLBaseBinding("int").call({}, {3});
+    const auto motion = nativeMotionBlurBinding("motionBlur").call({}, {band, velocity, samples});
+    const auto motionPixels = render(motion);
+    // The initial sample plus the inclusive loop use offsets 0, 0, 0.25 and 0.5, divided by 3.
+    expectPixel(motionPixels, 9, 24, {60, 20, 10}, "Motion blur starting in the red band", 1);
+    expectPixel(motionPixels, 21, 24, {0, 40, 10}, "Motion blur starting in the green band", 1);
+
+    // The top row of the quad samples row 1. The bottom row has no luminance.
+    const auto luminance = texture(1, 2, {black, {128, 255, 64}});
+    const auto dirt = texture(4, 1, {blue, {160, 32, 0}, {0, 96, 192}, red});
+    const auto intensity = nativeTSLBaseBinding("float").call({}, {0.5});
+    const auto lens = nativeLensDirtBinding("lensDirt").call({}, {luminance, dirt, intensity});
+    const auto lensPixels = render(lens);
+    // A square screen sees only the two inner columns of the 4:1 dirt texture.
+    expectPixel(lensPixels, 5, 12, {40, 16, 0}, "Lens dirt cropped left column and per-channel intensity", 1);
+    expectPixel(lensPixels, 42, 12, {0, 48, 24}, "Lens dirt cropped right column and per-channel intensity", 1);
+    expectPixel(lensPixels, 5, 36, black, "Lens dirt masked by dark input");
+
+    for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
+}
+#endif
 
 void runTextureMap(WebGPURenderer& renderer, const JSValue& camera) {
     const auto bytes = nativeGlobalBinding("Uint8Array").construct({16});
@@ -2898,12 +2963,25 @@ int main(int argc, char** argv) {
     try {
         bool validation = false;
         bool reversedDepth = false;
+#ifdef THREECPP_TEST_DISPLAY_ADDONS
+        bool displayAddons = false;
+#endif
         for (int i = 1; i < argc; ++i) {
             const auto option = std::string_view(argv[i]);
             if (option == "--validation") validation = true;
             else if (option == "--reversed-depth") reversedDepth = true;
+#ifdef THREECPP_TEST_DISPLAY_ADDONS
+            else if (option == "--display-addons") displayAddons = true;
+#endif
             else throw std::invalid_argument("Unknown node draw test option: " + std::string(option));
         }
+#ifdef THREECPP_TEST_DISPLAY_ADDONS
+        if (displayAddons) {
+            runDisplayAddons(validation);
+            std::cout << "Native TSL display addon pixels passed\n";
+            return 0;
+        }
+#endif
         if (reversedDepth) {
             for (const bool stencil : {false, true}) runReversedDefaultDepth(validation, stencil);
             std::cout << "Native TSL Vulkan reversed depth scenarios passed\n";
