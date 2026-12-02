@@ -1,0 +1,94 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>three.js scene.overrideMaterial reference</title>
+<!-- Serve the fixed three.js checkout at the HTTP root. -->
+<script type="importmap">
+{"imports":{"three/webgpu":"/build/three.webgpu.js","three/tsl":"/build/three.tsl.js"}}
+</script>
+<pre id="result"></pre>
+<script type="module">
+import { DataTexture, DoubleSide, FrontSide, LinearSRGBColorSpace, Mesh, MeshBasicNodeMaterial, OrthographicCamera,
+    PCFShadowMap, PlaneGeometry, RenderTarget, Scene, VSMShadowMap, WebGPURenderer } from 'three/webgpu';
+import { float, positionLocal, vec3, vec4 } from 'three/tsl';
+
+try {
+    const renderer = new WebGPURenderer();
+    await renderer.init();
+    if (!renderer.backend.isWebGPUBackend) throw new Error('WebGPU backend required');
+    renderer.setSize(48,48);
+    renderer.outputColorSpace = LinearSRGBColorSpace;
+    renderer.shadowMap.transmitted = true;
+    const target = new RenderTarget(48,48);
+    renderer.setRenderTarget(target);
+    const camera = new OrthographicCamera(-1,1,1,-1,.1,10);
+    camera.position.z = 3;
+    const scene = new Scene();
+    const geometry = new PlaneGeometry(.26,.5);
+    const source = new MeshBasicNodeMaterial();
+    source.colorNode = vec4(1,0,0,1);
+    source.positionNode = positionLocal.add(vec3(.25,0,0));
+    source.castShadowNode = vec4(1,0,1,1);
+    source.castShadowPositionNode = positionLocal.add(vec3(.5,0,0));
+    source.depthNode = float(.375);
+    source.alphaTest = .25;
+    const map = new DataTexture(new Uint8Array([255,255,255,255]),1,1);
+    map.needsUpdate = true;
+    source.alphaMap = map;
+    const exempt = new MeshBasicNodeMaterial();
+    exempt.colorNode = vec4(0,1,0,1);
+    exempt.allowOverride = false;
+    const left = new Mesh(geometry,source), right = new Mesh(geometry,exempt);
+    left.position.x = -.5;
+    right.position.x = .5;
+    left.renderOrder = 0;
+    right.renderOrder = 1;
+    scene.add(left,right);
+    const replacement = new MeshBasicNodeMaterial();
+    const color = vec4(0,0,1,1), depth = float(.75), position = positionLocal.add(vec3(-.25,0,0));
+    Object.assign(replacement,{colorNode:color, depthNode:depth, positionNode:position, side:DoubleSide,
+        displacementMap:map, displacementScale:3, displacementBias:2});
+    const check = (value,label) => { if (!value) throw Error(label); };
+    let callbacks = [];
+    for (const [mesh,original] of [[left,source],[right,exempt]]) {
+        for (const method of ['onBeforeRender','onAfterRender']) {
+            mesh[method] = (r,s,c,g,m,group) => {
+                const applied = mesh === left && scene.overrideMaterial === replacement;
+                const expected = applied && method === 'onAfterRender' ? replacement : original;
+                check(r === renderer && s === scene && c === camera && g === geometry && group === null &&
+                    m === expected && r._currentSourceMaterial === null, method);
+                if (m === replacement) {
+                    check(m.colorNode === color && m.depthNode === depth && m.positionNode === position &&
+                        m.side === DoubleSide && m.displacementMap === map && m.displacementScale === 3 &&
+                        m.displacementBias === 2 && m.alphaMap === map && m.alphaTest === .25, 'restoration');
+                }
+                callbacks.push(mesh === left ? 'left' : 'right');
+            };
+        }
+    }
+    const samples = [];
+    for (const kind of ['override','pcf','vsm','explicit','clear']) {
+        callbacks = [];
+        scene.overrideMaterial = kind === 'clear' ? null : replacement;
+        replacement.isShadowPassMaterial = ['pcf','vsm','explicit'].includes(kind);
+        replacement.needsUpdate = true;
+        source.shadowSide = kind === 'explicit' ? FrontSide : null;
+        renderer.shadowMap.type = kind === 'vsm' ? VSMShadowMap : PCFShadowMap;
+        renderer.backend.device.pushErrorScope('validation');
+        renderer.render(scene,camera);
+        check(callbacks.join() === 'left,left,right,right',kind + ' callbacks ' + callbacks);
+        const row = [];
+        for (const x of [6,12,18,24,36]) {
+            const rgba = await renderer.readRenderTargetPixelsAsync(target,x,24,1,1);
+            row.push(Array.from(rgba));
+        }
+        const error = await renderer.backend.device.popErrorScope();
+        if (error) throw Error(error.message);
+        samples.push(row);
+    }
+    target.dispose();
+    geometry.dispose();
+    for (const resource of [source,exempt,replacement,map]) resource.dispose();
+    await renderer.dispose();
+    document.querySelector('#result').textContent = JSON.stringify(samples);
+} catch (error) { document.querySelector('#result').textContent = error.stack || String(error); }
+</script>

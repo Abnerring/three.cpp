@@ -16,14 +16,18 @@
 #include "math/Vector2.h"
 #include "math/Vector4.h"
 #include "materials/nodes/NodeMaterial.h"
+#include "nodes/accessors/ReferenceNode.h"
 #include "nodes/accessors/TextureNode.h"
 #include "nodes/core/ContextNode.h"
 #include "nodes/core/NodeFrame.h"
+#include "nodes/core/NodeUtils.h"
 #include "nodes/core/UniformGroupNode.h"
 #include "nodes/core/UniformNode.h"
 #include "nodes/display/RenderOutputNode.h"
 #include "nodes/display/ScreenNode.h"
 #include "nodes/lighting/LightsNode.h"
+#include "nodes/tsl/TSLBase.h"
+#include "nodes/tsl/TSLFunctionRuntime.h"
 #include "renderers/common/Animation.h"
 #include "renderers/common/CanvasTarget.h"
 #include "renderers/common/ClippingContext.h"
@@ -48,6 +52,7 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -65,6 +70,121 @@ JSValue argument(const Args& args, std::size_t i, JSValue fallback = {}) {
 
 JSValue call(const JSValue& object, const char* method, const Args& args = {}) {
     return object.get(method).call(object, args);
+}
+
+void updateShadowMapType(const JSValue& renderer) {
+    auto config = renderer.get("shadowMap");
+    if (config.get("type").strictEquals(PCFSoftShadowMap)) {
+        ThreeUtils::warn({"WebGPURenderer: PCFSoftShadowMap has been removed. Using PCFShadowMap instead."});
+        config.set("type", PCFShadowMap);
+    }
+}
+
+JSValue shadowPassSide(const JSValue& material, const JSValue& type) {
+    const auto shadowSide = material.get("shadowSide");
+    if (!shadowSide.isNull()) return shadowSide;
+    const auto side = material.get("side");
+    if (type.strictEquals(VSMShadowMap)) return side;
+    if (side.strictEquals(FrontSide)) return BackSide;
+    if (side.strictEquals(BackSide)) return FrontSide;
+    if (side.strictEquals(DoubleSide)) return DoubleSide;
+    return {};
+}
+
+// The override keeps the last object's alpha settings. Only these seven fields are restored.
+struct MaterialOverride {
+    static constexpr const char* fields[]{"colorNode", "depthNode", "positionNode", "side",
+                                          "displacementMap", "displacementScale", "displacementBias"};
+    std::array<JSValue, std::size(fields)> saved;
+
+    explicit MaterialOverride(const JSValue& target) {
+        const bool nodeMaterial = target.get("isNodeMaterial").toBoolean();
+        for (std::size_t i = 0; i < saved.size(); ++i)
+            saved[i] = i < 3 && !nodeMaterial ? JSValue(nullptr) : target.get(fields[i]);
+    }
+
+    static void apply(JSValue target, const JSValue& source, const JSValue& renderer) {
+        const auto position = source.get("positionNode");
+        if (position.toBoolean() && position.get("isNode").toBoolean()) target.set("positionNode", position);
+        for (const auto* field : {"alphaTest", "alphaMap", "displacementMap", "displacementScale", "displacementBias"})
+            target.set(field, source.get(field));
+        auto transparent = source.get("transparent");
+        if (!transparent.toBoolean()) transparent = source.get("transmission").toNumber() > 0;
+        for (const auto* field : {"transmissionNode", "backdropNode"}) {
+            if (transparent.toBoolean()) break;
+            const auto node = source.get(field);
+            transparent = node.toBoolean() ? node.get("isNode") : node;
+        }
+        target.set("transparent", transparent);
+        if (target.get("isShadowPassMaterial").toBoolean()) {
+            const auto nodes = call(renderer, "_getShadowNodes", {source});
+            target.set("side", shadowPassSide(source, renderer.get("shadowMap").get("type")));
+            for (const auto* field : {"colorNode", "depthNode", "positionNode"}) {
+                const auto value = nodes.get(field);
+                if (!value.isNull()) target.set(field, value);
+            }
+        }
+    }
+
+    void restore(JSValue target) const {
+        for (std::size_t i = 0; i < saved.size(); ++i) target.set(fields[i], saved[i]);
+    }
+};
+
+JSValue getShadowNodes(const JSValue& renderer, const Args& args, const Args&) {
+    const auto material = argument(args, 0);
+    const auto version = material.get("version");
+    const auto cache = renderer.get("_cacheShadowNodes");
+    auto result = call(cache, "get", {material});
+    if (!result.isUndefined() && result.get("version").strictEquals(version)) return result;
+
+    const auto hasFlag = [&](const char* property, const char* flag = "isNode") {
+        return material.get(property).toBoolean() && material.get(property).get(flag).toBoolean();
+    };
+    const bool hasMap = hasFlag("map", "isTexture");
+    const bool hasColor = hasFlag("colorNode");
+    const bool hasCast = hasFlag("castShadowNode");
+    const bool hasMask = hasFlag("maskShadowNode") || hasFlag("maskNode");
+    JSValue color = nullptr;
+    if (hasMap || hasColor || hasCast || hasMask) {
+        JSValue rgb, alpha;
+        if (hasCast) {
+            rgb = material.get("castShadowNode").get("rgb");
+            alpha = material.get("castShadowNode").get("a");
+            if (!renderer.get("shadowMap").get("transmitted").strictEquals(true))
+                ThreeUtils::warnOnce({"Renderer: `shadowMap.transmitted` needs to be set to `true` when using `material.castShadowNode`."});
+        } else {
+            rgb = nativeTSLBaseBinding("vec3").call({}, {0});
+            alpha = nativeTSLBaseBinding("float").call({}, {1});
+        }
+        if (hasMap) {
+            const auto map = nativeReferenceNodeBinding("reference").call({}, {"map", "texture", material});
+            alpha = call(alpha, "mul", {map.get("a")});
+        }
+        if (hasColor) alpha = call(alpha, "mul", {material.get("colorNode").get("a")});
+        color = nativeTSLBaseBinding("vec4").call({}, {rgb, alpha});
+        if (hasMask) {
+            auto mask = material.get("maskShadowNode");
+            if (!mask.toBoolean()) mask = material.get("maskNode");
+            auto discardMasked = JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+                const auto inputColor = TSLFunctionRuntime::first(argument(args, 0));
+                call(call(captures[0], "not"), "discard");
+                return inputColor;
+            }, {mask}, "", 1);
+            color = nativeTSLBaseBinding("Fn").call({}, {discardMasked}).call({}, {color});
+        }
+    }
+    const auto depth = hasFlag("depthNode") ? material.get("depthNode") : JSValue(nullptr);
+    JSValue position = nullptr;
+    if (hasFlag("castShadowPositionNode")) position = material.get("castShadowPositionNode");
+    else if (hasFlag("positionNode")) position = material.get("positionNode");
+    result = JSValue::object();
+    result.set("version", version);
+    result.set("colorNode", color);
+    result.set("depthNode", depth);
+    result.set("positionNode", position);
+    call(cache, "set", {material, result});
+    return result;
 }
 
 JSValue getNativeCanvasContext(const JSValue& canvas, const Args& args, const Args&) {
@@ -779,6 +899,71 @@ struct Renderer::State {
     void initManagers(JSValue renderer, JSValue nodes, const JSValue& token) {
         const auto map = nativeDataMapConstructor();
         const auto resetMap = map.get("prototype").get("dispose");
+        nodes.set("getCustomProgramCacheKey", JSValue::function(+[](const JSValue& self, const Args& args,
+                                                                      const Args&) -> JSValue {
+            const auto material = argument(args, 0);
+            const auto scene = argument(args, 1);
+            if (!material.isObject()) return "";
+
+            const auto custom = material.get("customProgramCacheKey");
+            if (!custom.isCallable()) return "";
+            if (scene.isObject() && material.strictEquals(scene.get("overrideMaterial"))) {
+                return custom.call(material);
+            }
+
+            const auto dataMapGet = self.get("get");
+            auto data = dataMapGet.call(self, {material});
+            const auto version = material.get("version");
+            if (!data.hasOwn("cacheKeyVersion") || !data.get("cacheKeyVersion").strictEquals(version)) {
+                data.set("cacheKeyVersion", version);
+                data.set("cacheKey", custom.call(material));
+            }
+            return data.get("cacheKey");
+        }, {}, "getCustomProgramCacheKey", 2));
+        nodes.set("getCacheKey", JSValue::function(+[](const JSValue& self, const Args& args,
+                                                         const Args& captures) -> JSValue {
+            const auto scene = argument(args, 0);
+            const auto lightsNode = argument(args, 1);
+            const auto renderer = captures[0];
+            auto values = JSValue::array();
+
+            auto output = renderer.get("_outputRenderTarget");
+            values.set(values.length(), output.isObject() && output.get("multiview").toBoolean() ? 1 : 0);
+
+            const auto lighting = renderer.get("lighting");
+            const bool lightingEnabled = lighting.isObject() && lighting.get("enabled").toBoolean();
+            values.set(values.length(), lightingEnabled ? 1 : 0);
+            if (lightingEnabled) {
+                if (lightsNode.isObject() && lightsNode.get("getCacheKey").isCallable())
+                    values.set(values.length(), lightsNode.get("getCacheKey").call(lightsNode, {true}));
+                else
+                    values.set(values.length(), 0);
+
+                const auto shadowMap = renderer.get("shadowMap");
+                if (shadowMap.isObject()) {
+                    values.set(values.length(), shadowMap.get("enabled").toBoolean() ? 1 : 0);
+                    values.set(values.length(), shadowMap.get("type"));
+                } else {
+                    // WebGPU's NodeManager treats an absent shadow manager as the
+                    // disabled/default state. Keep the key stable for renderers
+                    // that have not initialized shadows yet.
+                    values.set(values.length(), 0);
+                    values.set(values.length(), 0);
+                }
+
+                const auto environment = scene.isObject() ? scene.get("environmentNode") : JSValue{};
+                if (environment.isObject() && environment.get("getCacheKey").isCallable())
+                    values.set(values.length(), environment.get("getCacheKey").call(environment));
+            }
+
+            const auto fog = scene.isObject() ? scene.get("fogNode") : JSValue{};
+            if (fog.isObject() && fog.get("getCacheKey").isCallable())
+                values.set(values.length(), fog.get("getCacheKey").call(fog));
+
+            const auto key = nativeNodeUtilsBinding("hashArray").call({}, {values});
+            (void)self;
+            return key;
+        }, {renderer}, "getCacheKey", 2));
         nodes.set("dispose", JSValue::function(+[](const JSValue& self, const Args&, const Args& c) -> JSValue {
             c[1].call(self);
             auto state = lock(c[0]);
@@ -801,6 +986,10 @@ struct Renderer::State {
         // The Vulkan submission path owns the native allocations for these managers.
         for (const char* field : {"_geometries", "_attributes", "_pipelines", "_bindings"})
             renderer.set(field, map.construct());
+        const auto noOp = JSValue::function(+[](const JSValue&, const Args&, const Args&) -> JSValue { return {}; });
+        renderer.get("_geometries").set("deleteVertexState", noOp);
+        renderer.get("_geometries").set("deleteNodeAttributes", noOp);
+        renderer.get("_bindings").set("deleteForRender", noOp);
         renderer.set("_objects", nativeRenderObjectsConstructor().construct({renderer, nodes, renderer.get("_geometries"),
             renderer.get("_pipelines"), renderer.get("_bindings"), renderer.get("info")}));
 
@@ -1004,42 +1193,73 @@ struct Renderer::State {
         frame.compute = computeNode;
     }
 
-    void renderObject(const JSValue& renderer, const Args& args) {
+    void renderObject(JSValue renderer, const Args& args) {
         if (!currentPass || !currentPass->drawing)
             throw std::logic_error("Renderer.renderObject() requires an active render pass");
         const auto object = argument(args, 0), scene = argument(args, 1), camera = argument(args, 2);
         const auto geometry = argument(args, 3), group = argument(args, 5);
         auto material = argument(args, 4);
-        const Args callback{renderer, scene, camera, geometry, material, group};
+        const auto previousSource = renderer.get("_currentSourceMaterial");
+        Args callback{renderer, scene, camera, geometry, material, group};
         call(object, "onBeforeRender", callback);
+        std::optional<MaterialOverride> override;
         const auto draw = [&] {
             drawObject(renderer, scene, camera, object, material, group, argument(args, 6), argument(args, 7, nullptr),
+                       argument(args, 8, nullptr),
                        currentPass->target, currentPass->commands, currentPass->views);
         };
-        if (material.get("transparent").strictEquals(true) && material.get("side").strictEquals(DoubleSide) &&
-            material.get("forceSinglePass").strictEquals(false)) {
-            material.set("side", BackSide);
-            try {
-                draw();
-                material.set("side", FrontSide);
-                draw();
-            } catch (...) {
-                material.set("side", DoubleSide);
-                throw;
+        const auto restore = [&] {
+            if (override) override->restore(scene.get("overrideMaterial"));
+            renderer.set("_currentSourceMaterial", previousSource);
+        };
+        try {
+            if (material.get("allowOverride").strictEquals(true) && !scene.get("overrideMaterial").isNull()) {
+                renderer.set("_currentSourceMaterial", material);
+                const auto target = scene.get("overrideMaterial");
+                override.emplace(target);
+                MaterialOverride::apply(target, material, renderer);
+                material = target;
             }
-            material.set("side", DoubleSide);
-        } else {
-            draw();
+            if (material.get("transparent").strictEquals(true) && material.get("side").strictEquals(DoubleSide) &&
+                material.get("forceSinglePass").strictEquals(false)) {
+                material.set("side", BackSide);
+                try {
+                    draw();
+                    material.set("side", FrontSide);
+                    draw();
+                } catch (...) {
+                    material.set("side", DoubleSide);
+                    throw;
+                }
+                material.set("side", DoubleSide);
+            } else {
+                draw();
+            }
+        } catch (...) {
+            restore();
+            throw;
         }
+        restore();
+        callback[4] = material;
         call(object, "onAfterRender", callback);
     }
 
     void drawObject(const JSValue& renderer, const JSValue& scene, const JSValue& camera, const JSValue& object,
                     const JSValue& material, const JSValue& group, const JSValue& lights,
-                    const JSValue& clippingContext, const RenderTargetSelection& target,
+                    const JSValue& clippingContext, const JSValue& passId, const RenderTargetSelection& target,
                     VulkanNodeRender::PassState& pass, ViewState& views) {
 #ifdef THREECPP_HAS_NATIVE_TINT
-        const auto geometry = object.get("geometry");
+        const auto renderObjects = renderer.get("_objects");
+        JSValue renderObject;
+        if (renderObjects.isObject() && renderObjects.get("get").isCallable()) {
+            renderObject = call(renderObjects, "get", {object, material, scene, camera, lights,
+                renderer.get("_currentRenderContext"), clippingContext, passId});
+            renderObject.set("drawRange", object.get("geometry").get("drawRange"));
+            renderObject.set("group", group);
+        }
+        const auto drawObjectValue = renderObject.isObject() ? renderObject.get("object") : object;
+        const auto drawMaterial = renderObject.isObject() ? renderObject.get("material") : material;
+        const auto geometry = renderObject.isObject() ? renderObject.get("geometry") : object.get("geometry");
         const auto range = geometry.get("drawRange");
         const auto index = geometry.get("index");
         const auto position = geometry.get("attributes").get("position");
@@ -1055,7 +1275,7 @@ struct Renderer::State {
         end = std::min(end, count);
 
         if (end >= start) {
-            const auto program = buildWGSLGraphicsProgram(object, renderer, scene, camera, lights, material, clippingContext);
+            const auto program = buildWGSLGraphicsProgram(drawObjectValue, renderer, scene, camera, lights, drawMaterial, clippingContext);
             auto vertex = VulkanWgslCompiler::compile(program.vertexSource, "main", "TSL vertex");
             if (!vertex.compiled) throw std::runtime_error(vertex.diagnostics);
             auto fragment = VulkanWgslCompiler::compile(program.fragmentSource, "main", "TSL fragment");
@@ -1066,8 +1286,8 @@ struct Renderer::State {
                     frame.renderer = renderer;
                     frame.scene = scene;
                     frame.camera = camera;
-                    frame.objectReference = object;
-                    frame.material = material;
+                    frame.objectReference = drawObjectValue;
+                    frame.material = drawMaterial;
                     frame.compute = nullptr;
                     if (method == &NodeFrame::updateNode && node.get("isArrayBufferNode").strictEquals(true) &&
                         node.get("name").strictEquals("cameraPositions")) {
@@ -1119,17 +1339,17 @@ struct Renderer::State {
             auto& command = draw.command;
             command.scissor = views.scissor;
             command.geometry = geometry;
-            command.material = material;
+            command.material = drawMaterial;
             if (views.layered) {
                 // Submission happens after both sides have been recorded and the material has been restored.
-                command.material = JSValue::object(material);
-                command.material.set("side", material.get("side"));
+                command.material = JSValue::object(drawMaterial);
+                command.material.set("side", drawMaterial.get("side"));
             }
             command.start = static_cast<std::uint32_t>(byteIndex(start));
             command.count = static_cast<std::uint32_t>(byteIndex(end - start));
-            command.frontFaceCW = call(object.get("matrixWorld"), "determinant").toNumber() < 0;
+            command.frontFaceCW = call(drawObjectValue.get("matrixWorld"), "determinant").toNumber() < 0;
             const auto countDraw = [&] {
-                call(renderer.get("info"), "update", {object, command.count, 1});
+                call(renderer.get("info"), "update", {drawObjectValue, command.count, 1});
             };
             const auto submit = [&](std::uint32_t cameraIndex) {
                 command.viewport = views.viewport;
@@ -1141,7 +1361,7 @@ struct Renderer::State {
             if (views.layered) {
                 auto& layers = views.layered->layers;
                 auto& draws = views.layered->draws;
-                const auto objectLayers = object.get("layers");
+                const auto objectLayers = drawObjectValue.get("layers");
                 if (cameras.length() != layers.size())
                     throw std::logic_error("Cannot change the number of array cameras while recording a layered render");
                 bool visible = false;
@@ -1245,6 +1465,7 @@ struct Renderer::State {
 
     JSValue render(JSValue renderer, const JSValue& scene, JSValue camera, bool useFrameBufferTarget = true) {
         if (renderer.get("_isDeviceLost").strictEquals(true)) return {};
+        updateShadowMapType(renderer);
         if (!backend) throw std::logic_error("Renderer has no active backend");
         const auto buffer = useFrameBufferTarget ? call(renderer, "_getFrameBufferTarget") : JSValue(nullptr);
         struct Restore {
@@ -1762,9 +1983,17 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     object_.set("_outputRenderTarget", nullptr);
     object_.set("_outputBufferType", HalfFloatType);
     object_.set("_currentRenderContext", nullptr);
+    object_.set("_currentSourceMaterial", nullptr);
+    auto shadowConfig = JSValue::object();
+    shadowConfig.set("enabled", false);
+    shadowConfig.set("transmitted", false);
+    shadowConfig.set("type", PCFShadowMap);
+    object_.set("shadowMap", shadowConfig);
     object_.set("_renderContexts", nullptr);
     object_.set("_callDepth", -1);
     object_.set("_frameBufferTargets", createNativeMap());
+    object_.set("_cacheShadowNodes", createNativeWeakMap());
+    object_.set("_getShadowNodes", JSValue::function(getShadowNodes, {}, "_getShadowNodes", 1));
     object_.set("_quadCache", createNativeMap());
     object_.set("_getFrameBufferTarget", JSValue::function(frameBufferTarget, {}, "_getFrameBufferTarget", 0));
     object_.set("_setXRLayerSize", JSValue::function(setXRLayerSize, {}, "_setXRLayerSize", 2));

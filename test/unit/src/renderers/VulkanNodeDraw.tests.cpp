@@ -222,6 +222,121 @@ void runRenderObjectFunction(bool validation) {
     for (const auto& message : renderer.vulkanBackend().getValidationMessages()) throw std::runtime_error(message);
 }
 
+void runOverrideMaterial(bool validation) {
+    VulkanRendererParameters parameters{size, size, validation};
+    parameters.alpha = true;
+    WebGPURenderer renderer(parameters);
+    await(renderer.init());
+    require(!validation || renderer.vulkanBackend().getInfo().validationEnabled, "Khronos validation is inactive");
+    renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
+    auto shadows = renderer.object().get("shadowMap");
+    shadows.set("transmitted", true);
+    const auto target = nativeRenderTargetConstructor().construct({size, size});
+    renderer.setRenderTarget(target);
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+    call(camera.get("position"), "set", {0, 0, 3});
+    auto scene = nativeSceneConstructor().construct();
+    const auto geometry = nativePlaneGeometryConstructor().construct({.26, .5});
+    const auto tsl = nativeTSLBase();
+    const auto vec4 = tsl.get("vec4");
+    const auto shift = [&](double x) {
+        return call(nativePositionBinding("positionLocal"), "add", {tsl.get("vec3").call({}, {x, 0, 0})});
+    };
+    auto source = nativeMeshBasicNodeMaterialConstructor().construct();
+    source.set("colorNode", vec4.call({}, {1, 0, 0, 1}));
+    source.set("positionNode", shift(.25));
+    source.set("castShadowNode", vec4.call({}, {1, 0, 1, 1}));
+    source.set("castShadowPositionNode", shift(.5));
+    source.set("depthNode", tsl.get("float").call({}, {.375}));
+    source.set("alphaTest", .25);
+    const auto bytes = nativeGlobalBinding("Uint8Array").construct({4});
+    call(bytes, "fill", {255});
+    auto map = nativeDataTextureConstructor().construct({bytes, 1, 1});
+    map.set("needsUpdate", true);
+    source.set("alphaMap", map);
+    auto exempt = nativeMeshBasicNodeMaterialConstructor().construct();
+    exempt.set("colorNode", vec4.call({}, {0, 1, 0, 1}));
+    exempt.set("allowOverride", false);
+    auto left = nativeMeshConstructor().construct({geometry, source});
+    auto right = nativeMeshConstructor().construct({geometry, exempt});
+    left.get("position").set("x", -.5);
+    right.get("position").set("x", .5);
+    right.set("renderOrder", 1);
+    call(scene, "add", {left, right});
+
+    auto replacement = nativeMeshBasicNodeMaterialConstructor().construct();
+    const auto color = vec4.call({}, {0, 0, 1, 1}), depth = tsl.get("float").call({}, {.75}), position = shift(-.25);
+    replacement.set("colorNode", color);
+    replacement.set("depthNode", depth);
+    replacement.set("positionNode", position);
+    replacement.set("side", DoubleSide);
+    replacement.set("displacementMap", map);
+    replacement.set("displacementScale", 3);
+    replacement.set("displacementBias", 2);
+    auto events = JSValue::object();
+    for (auto mesh : {left, right}) {
+        for (const auto* method : {"onBeforeRender", "onAfterRender"}) {
+            const bool after = std::string_view(method) == "onAfterRender";
+            mesh.set(method, JSValue::function(+[](const JSValue& mesh, const Args& args, const Args& c) -> JSValue {
+                const auto scene = args.at(1), material = args.at(4);
+                const bool applied = mesh.get("material").get("allowOverride").strictEquals(true) &&
+                                     scene.get("overrideMaterial").strictEquals(c[3]);
+                const auto expected = applied && c[4].toBoolean() ? c[3] : mesh.get("material");
+                require(args.size() == 6 && args[0].get("_currentSourceMaterial").isNull() &&
+                        scene.strictEquals(c[0]) && args[2].strictEquals(c[1]) && args[3].strictEquals(c[2]) &&
+                        material.strictEquals(expected) && args[5].isNull(), "Wrong scene override callback context");
+                if (material.strictEquals(c[3])) {
+                    require(material.get("colorNode").strictEquals(c[5]) && material.get("depthNode").strictEquals(c[6]) &&
+                            material.get("positionNode").strictEquals(c[7]) && material.get("side").strictEquals(DoubleSide) &&
+                            material.get("displacementMap").strictEquals(c[8]) && material.get("displacementScale").strictEquals(3) &&
+                            material.get("displacementBias").strictEquals(2) && material.get("alphaMap").strictEquals(c[8]) &&
+                            material.get("alphaTest").strictEquals(.25), "Wrong override material after drawing");
+                }
+                auto events = c[9];
+                events.set("order", events.get("order").toString() + (mesh.strictEquals(c[10]) ? "L" : "R") +
+                                    (c[4].toBoolean() ? "a" : "b"));
+                return {};
+            }, {scene, camera, geometry, replacement, after, color, depth, position, map, events, left}));
+        }
+    }
+
+    // Samples from override-material-pixels.html, in order from the unused override position to the exempt mesh.
+    struct Case { const char* name; bool shadowPass; int type; bool explicitSide; bool clear; std::array<RGB, 5> expected; };
+    const Case cases[] = {
+        {"regular", false, PCFShadowMap, false, false, {black, black, blue, black, green}},
+        {"PCF", true, PCFShadowMap, false, false, {black, black, black, black, green}},
+        {"VSM", true, VSMShadowMap, false, false, {black, black, black, magenta, green}},
+        {"explicit front", true, PCFShadowMap, true, false, {black, black, black, magenta, green}},
+        {"clear", false, PCFShadowMap, false, true, {black, black, red, black, green}}
+    };
+    constexpr std::array xs{6, 12, 18, 24, 36};
+    for (const auto& test : cases) {
+        events.set("order", "");
+        scene.set("overrideMaterial", test.clear ? JSValue(nullptr) : replacement);
+        replacement.set("isShadowPassMaterial", test.shadowPass);
+        replacement.set("needsUpdate", true);
+        source.set("shadowSide", test.explicitSide ? JSValue(FrontSide) : JSValue(nullptr));
+        shadows.set("type", test.type);
+        renderer.render(scene, camera);
+        require(events.get("order").strictEquals("LbLaRbRa"), "Unexpected override material callback order");
+        for (std::size_t i = 0; i < xs.size(); ++i) {
+            const auto rgba = await(renderer.readRenderTargetPixelsAsync(target, xs[i], 24, 1, 1));
+            for (int channel = 0; channel < 4; ++channel) {
+                const int expected = channel == 3 ? (test.expected[i] == black ? 0 : 255) : test.expected[i][channel];
+                const auto actual = rgba.get(JSValue(channel)).toNumber();
+                if (actual != expected) {
+                    throw std::runtime_error(std::string("Scene override ") + test.name + " at x=" +
+                        std::to_string(xs[i]) + ", channel " + std::to_string(channel) + " expected " +
+                        std::to_string(expected) + ", got " + std::to_string(actual));
+                }
+            }
+        }
+    }
+    renderer.setRenderTarget(nullptr);
+    for (auto resource : {geometry, source, exempt, replacement, map, target}) call(resource, "dispose");
+    for (const auto& message : renderer.vulkanBackend().getValidationMessages()) throw std::runtime_error(message);
+}
+
 void runCustomSort(WebGPURenderer& renderer, const JSValue& camera) {
     const auto scene = nativeSceneConstructor().construct();
     const auto geometry = nativePlaneGeometryConstructor().construct({1, 1});
@@ -3417,6 +3532,7 @@ int main(int argc, char** argv) {
         bool validation = false;
         bool reversedDepth = false;
         bool renderObjectFunction = false;
+        bool overrideMaterial = false;
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
         bool displayAddons = false;
 #endif
@@ -3425,6 +3541,7 @@ int main(int argc, char** argv) {
             if (option == "--validation") validation = true;
             else if (option == "--reversed-depth") reversedDepth = true;
             else if (option == "--render-object-function") renderObjectFunction = true;
+            else if (option == "--override-material") overrideMaterial = true;
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
             else if (option == "--display-addons") displayAddons = true;
 #endif
@@ -3437,6 +3554,11 @@ int main(int argc, char** argv) {
             return 0;
         }
 #endif
+        if (overrideMaterial) {
+            runOverrideMaterial(validation);
+            std::cout << "Native scene override material callbacks and pixels passed\n";
+            return 0;
+        }
         if (renderObjectFunction) {
             runRenderObjectFunction(validation);
             std::cout << "Native renderObject callback and nested Vulkan draws passed\n";
@@ -3448,6 +3570,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         runRenderObjectFunction(validation);
+        runOverrideMaterial(validation);
         run(validation);
         std::cout << "Native TSL Vulkan draw scenarios passed\n";
         return 0;
