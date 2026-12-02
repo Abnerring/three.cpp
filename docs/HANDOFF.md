@@ -1,3 +1,8 @@
+# 2026-12-03 现代 XR 会话、合成层与后端设备
+
+- 已接入 setSession() 及会话 end 事件。三种启动路径、引用空间等待、回调切换和退出恢复已通过固定版本差分。公开的 createQuadLayer()、createCylinderLayer() 和 renderLayers() 已能驱动模拟及原生合成层。
+- Windows Vulkan 像素测试通过公开接口进入会话，从会话帧源绘制三个双眼画面，退出后恢复原帧源。渲染器可向宿主提供同一 Vulkan 设备及队列。下一步让外部 VkImage 和每眼视图成为实际绘制附件，并交回 XR 宿主。详见 docs/VALIDATION.md。
+
 # 2026-12-03 现代 XR 控制器、帧更新和双眼渲染目标
 
 - WebXRController 接入现代 renderer.xr 的控制器射线、握把、关节姿态和输入事件。XRManager 处理逐帧控制器更新、用户回调、平面检测以及活动相机矩阵。固定上游的双眼路径使用左眼投影矩阵及其逆矩阵更新阵列相机。

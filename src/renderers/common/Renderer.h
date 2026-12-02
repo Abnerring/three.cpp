@@ -45,6 +45,7 @@ class Renderer {
     bool isOutputTarget() const;
     bool needsFrameBufferTarget() const;
     JSValue getCanvasTarget() const;
+    JSValue getContext() const;
     void setCanvasTarget(JSValue target);
     void setSize(double width, double height, bool updateStyle = true);
     void setPixelRatio(double value = 1);

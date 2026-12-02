@@ -67,6 +67,113 @@ JSValue call(const JSValue& object, const char* method, const Args& args = {}) {
     return object.get(method).call(object, args);
 }
 
+JSValue getNativeCanvasContext(const JSValue& canvas, const Args& args, const Args&) {
+    if (!argument(args, 0).strictEquals("webgpu")) return nullptr;
+    auto context = canvas.getInternalSlot("Vulkan.canvasContext");
+    if (!context.isUndefined()) return context;
+    context = JSValue::object();
+    context.set("canvas", canvas);
+    context.set("configure", JSValue::function(+[](const JSValue& receiver, const Args& args, const Args&) -> JSValue {
+        const auto configuration = argument(args, 0);
+        if (!VulkanRenderer::deviceHandles(configuration.get("device")).device)
+            throw JSTypeError("A live Vulkan device is required to configure this canvas");
+        auto context = receiver;
+        context.setInternalSlot("Vulkan.canvasConfiguration", configuration);
+        return {};
+    }, {}, "configure", 1));
+    auto element = canvas;
+    element.setInternalSlot("Vulkan.canvasContext", context);
+    return context;
+}
+
+JSValue webgpuCanvasContext(const JSValue& backend, const Args&, const Args&) {
+    const auto canvas = call(backend.get("renderer"), "getCanvasTarget");
+    auto data = call(backend, "get", {canvas});
+    auto context = data.get("context");
+    if (!context.isUndefined()) return context;
+
+    const auto options = backend.get("parameters");
+    if (canvas.get("isDefaultCanvasTarget").strictEquals(true) && !options.get("context").isUndefined())
+        context = options.get("context");
+    else
+        context = call(canvas.get("domElement"), "getContext", {"webgpu"});
+    if (canvas.get("domElement").has("setAttribute"))
+        call(canvas.get("domElement"), "setAttribute", {"data-engine", std::string("three.js r") + REVISION + " webgpu"});
+    auto config = JSValue::object();
+    config.set("device", backend.get("device"));
+    config.set("format", call(backend.get("utils"), "getPreferredCanvasFormat"));
+    config.set("usage", 0x10 | 0x01); // GPUTextureUsage.RENDER_ATTACHMENT | COPY_SRC
+    config.set("alphaMode", options.get("alpha").toBoolean() ? "premultiplied" : "opaque");
+    auto toneMapping = JSValue::object();
+    toneMapping.set("mode", options.get("outputType").strictEquals(HalfFloatType) ? "extended" : "standard");
+    config.set("toneMapping", toneMapping);
+    call(context, "configure", {config});
+    data.set("context", context);
+    return context;
+}
+
+JSValue registerXRTextures(const JSValue& backend, const Args& args, const Args&) {
+    const auto target = argument(args, 0), color = argument(args, 1);
+    auto data = backend.get("get").call(backend, {target.get("texture")});
+    data.set("texture", color);
+    data.set("format", color.get("format"));
+    data.set("externalTexture", true);
+    data.set("xrViewDescriptors", argument(args, 2, nullptr));
+    data.set("initialized", true);
+    return {};
+}
+
+JSValue destroyBackendTexture(const JSValue& backend, const Args& args, const Args&) {
+    const auto texture = argument(args, 0), isDefault = argument(args, 1, false);
+    const auto data = call(backend, "get", {texture});
+    if (!data.get("texture").isUndefined() && isDefault.strictEquals(false) &&
+        !texture.get("isExternalTexture").strictEquals(true) && !data.get("externalTexture").strictEquals(true))
+        call(data.get("texture"), "destroy");
+    if (!data.get("msaaTexture").isUndefined()) call(data.get("msaaTexture"), "destroy");
+    if (!data.get("msaaTextures").isUndefined()) {
+        auto attachments = getJSIterator(data.get("msaaTextures"));
+        while (const auto attachment = stepJSIterator(attachments)) {
+            try { call(*attachment, "destroy"); }
+            catch (...) { closeJSIterator(attachments, std::current_exception()); }
+        }
+    }
+    call(backend, "delete", {texture});
+    return {};
+}
+
+void attachWebGPUBackend(JSValue backend, const VulkanRendererParameters& parameters) {
+    backend.set("isWebGPUBackend", true);
+    backend.set("renderer", nullptr);
+    backend.set("device", nullptr);
+    auto options = JSValue::object();
+    options.set("alpha", parameters.alpha);
+    options.set("requiredLimits", JSValue::object());
+    backend.set("parameters", options);
+    auto utils = JSValue::object();
+    utils.set("backend", backend);
+    utils.set("getPreferredCanvasFormat", JSValue::function(+[](const JSValue& self, const Args&, const Args&) -> JSValue {
+        const auto type = self.get("backend").get("parameters").get("outputType");
+        if (type.isUndefined()) return "rgba8unorm"; // Native offscreen framebuffer format.
+        if (type.strictEquals(UnsignedByteType)) return "bgra8unorm";
+        if (type.strictEquals(HalfFloatType)) return "rgba16float";
+        throw std::runtime_error("THREE.WebGPUUtils: Unsupported output buffer type.");
+    }, {}, "getPreferredCanvasFormat", 0));
+    backend.set("utils", utils);
+    JSPropertyDescriptor context;
+    context.getter = JSValue::function(webgpuCanvasContext, {}, "get context", 0);
+    context.configurable = true;
+    backend.defineProperty("context", context);
+    backend.set("getContext", JSValue::function(+[](const JSValue& self, const Args&, const Args&) -> JSValue {
+        return self.get("context");
+    }, {}, "getContext", 0));
+    backend.set("updateSize", JSValue::function(+[](const JSValue& self, const Args&, const Args&) -> JSValue {
+        self.get("delete").call(self, {call(self.get("renderer"), "getCanvasTarget")});
+        return {};
+    }, {}, "updateSize", 0));
+    backend.set("setXRRenderTargetTextures", JSValue::function(registerXRTextures, {}, "setXRRenderTargetTextures", 2));
+    backend.set("destroyTexture", JSValue::function(destroyBackendTexture, {}, "destroyTexture", 1));
+}
+
 void disposeFrameBufferTargets(const JSValue& renderer) {
     auto keys = getJSIterator(call(renderer.get("_frameBufferTargets"), "keys"));
     while (const auto target = stepJSIterator(keys)) {
@@ -762,6 +869,10 @@ struct Renderer::State {
                     state->cleanupBackend = state->backend->makeRendererResourceCleanup(state.get());
                     state->setClearColor(state->initialClearColor, state->initialClearAlpha);
                 }
+                auto backendObject = renderer.get("backend");
+                backendObject.set("renderer", renderer);
+                backendObject.set("device", state->backend->getDeviceObject());
+                if (backendObject.get("updateSize").isCallable()) call(backendObject, "updateSize");
                 auto nodes = nativeDataMapConstructor().construct();
                 nodes.set("nodeFrame", state->frame.object());
                 const auto layer = call(nativeUniformFactory().call({}, {0, "int"}), "setGroup", {nativeRenderGroup()});
@@ -1579,6 +1690,7 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     element.set("width", backend ? backend->getWidth() : parameters.width);
     element.set("height", backend ? backend->getHeight() : parameters.height);
     element.set("style", JSValue::object());
+    element.set("getContext", JSValue::function(getNativeCanvasContext, {}, "getContext", 1));
     auto canvas = nativeCanvasTargetConstructor().construct({element});
     canvas.set("isDefaultCanvasTarget", true);
     object_.set("_canvasTarget", canvas);
@@ -1652,6 +1764,8 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
         if (state->backend && renderer.get("_initialized").toBoolean()) {
             VulkanNodeRender::setRenderTarget(*state->backend, nullptr, 0, 0, renderer.get("reversedDepthBuffer").strictEquals(true));
             state->backend->setSize(state->parameters.width, state->parameters.height);
+            if (renderer.get("backend").get("updateSize").isCallable())
+                call(renderer.get("backend"), "updateSize");
         }
         return {};
     }, {object_, token}, "_onCanvasTargetResize", 0);
@@ -1669,7 +1783,20 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
         }, {name}, name, arity));
     }
     auto backendObject = JSValue::object();
+    backendObject.set("data", createNativeWeakMap());
+    backendObject.set("get", nativeDataMapConstructor().get("prototype").get("get"));
+    backendObject.set("has", nativeDataMapConstructor().get("prototype").get("has"));
+    for (const auto* method : {"set", "delete"}) {
+        backendObject.set(method, JSValue::function(+[](const JSValue& self, const Args& args, const Args& c) -> JSValue {
+            const auto data = self.get("data");
+            const auto key = argument(args, 0);
+            if (c[0].strictEquals("set")) call(data, "set", {key, argument(args, 1)});
+            else call(data, "delete", {key});
+            return {};
+        }, {method}, method, std::string_view(method) == "set" ? 2 : 1));
+    }
     backendObject.set("isVulkanBackend", true);
+    if (webgpu) attachWebGPUBackend(backendObject, parameters);
     // The common Backend hook is empty unless a host binds an external XR framebuffer.
     backendObject.set("setXRTarget", JSValue::function(+[](const JSValue&, const Args&, const Args&) -> JSValue {
         return {};
@@ -1778,7 +1905,7 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     }
     for (const auto* name : {"init", "dispose", "setAnimationLoop", "getAnimationLoop", "render", "_renderScene", "compute", "computeAsync", "getArrayBufferAsync",
                              "setRenderTarget", "getRenderTarget", "getActiveCubeFace", "getActiveMipmapLevel", "hasCompatibility",
-                             "setMRT", "getMRT", "getCanvasTarget", "setCanvasTarget",
+                             "setMRT", "getMRT", "getContext", "getCanvasTarget", "setCanvasTarget",
                              "setOutputRenderTarget", "getOutputRenderTarget", "getOutputBufferType",
                              "initRenderTarget", "copyFramebufferToTexture", "readRenderTargetPixelsAsync"}) {
         object_.set(name, JSValue::function(+[](const JSValue& renderer, const Args& args, const Args& c) -> JSValue {
@@ -1787,6 +1914,7 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
             if (method.strictEquals("dispose")) return State::dispose(renderer);
             if (method.strictEquals("setAnimationLoop")) return State::setAnimationLoop(renderer, argument(args, 0));
             if (method.strictEquals("getAnimationLoop")) return call(renderer.get("_animation"), "getAnimationLoop");
+            if (method.strictEquals("getContext")) return call(renderer.get("backend"), "getContext");
             if (method.strictEquals("computeAsync"))
                 return State::computeAsync(renderer, argument(args, 0), argument(args, 1, nullptr));
             const auto state = State::lock(c[0]);
@@ -1951,6 +2079,7 @@ JSValue Renderer::getOutputRenderTarget() const { return call(object_, "getOutpu
 bool Renderer::isOutputTarget() const { return object_.get("isOutputTarget").toBoolean(); }
 bool Renderer::needsFrameBufferTarget() const { return object_.get("needsFrameBufferTarget").toBoolean(); }
 JSValue Renderer::getCanvasTarget() const { return call(object_, "getCanvasTarget"); }
+JSValue Renderer::getContext() const { return call(object_, "getContext"); }
 void Renderer::setCanvasTarget(JSValue target) { call(object_, "setCanvasTarget", {target}); }
 void Renderer::setSize(double width, double height, bool updateStyle) { call(object_, "setSize", {width, height, updateStyle}); }
 void Renderer::setPixelRatio(double value) { call(object_, "setPixelRatio", {value}); }

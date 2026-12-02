@@ -1,9 +1,13 @@
 // Port of the XRManager from three.js 11738a9d55e502fb484cefffcea3a66dc44e9fe9.
 #include "renderers/common/XRManager.h"
+#include "renderers/common/XRManagerSession.h"
+#include "renderers/common/XRManagerLayers.h"
 
 #include "cameras/ArrayCamera.h"
 #include "cameras/PerspectiveCamera.h"
 #include "core/EventDispatcher.h"
+#include "core/RenderTarget.h"
+#include "constants.h"
 #include "renderers/webxr/WebXRController.h"
 #include "core/JSGlobal.h"
 #include "core/JSIterator.h"
@@ -24,6 +28,13 @@ JSValue argument(const Args& args, std::size_t index) {
 
 JSValue call(const JSValue& object, const char* method, const Args& args = {}) {
     return object.get(method).call(object, args);
+}
+
+void ownField(JSValue& object, const char* key, const JSValue& value) {
+    JSPropertyDescriptor descriptor;
+    descriptor.value = value;
+    descriptor.enumerable = descriptor.configurable = descriptor.writable = true;
+    object.defineProperty(key, descriptor);
 }
 
 JSValue controllerAt(const JSValue& self, const Args& args, const Args&) {
@@ -107,6 +118,64 @@ JSValue isWebGPUSession(const JSValue& self, const Args&, const Args&) {
     if (!self.get("_renderer").get("backend").get("isWebGPUBackend").strictEquals(true) ||
         self.get("_session").isNull()) return false;
     return call(self.get("_session").get("enabledFeatures"), "includes", {"webgpu"});
+}
+
+JSValue validateWebGPUSession(const JSValue& self, const Args&, const Args&) {
+    if (!self.get("_renderer").get("backend").get("isWebGPUBackend").strictEquals(true)) return {};
+    if (call(self.get("_session").get("enabledFeatures"), "includes", {"webgpu"}).strictEquals(false)) {
+        throw JSThrownValue(nativeGlobalBinding("Error").construct({
+            "THREE.XRManager: WebGPU XR sessions require the \"webgpu\" session feature. Use VRButtonGPU/XRButton with \"webgpu\" enabled or use a WebGL backend."}));
+    }
+    return {};
+}
+
+JSValue initWebGPUSession(const JSValue& receiver, const Args& args, const Args&) {
+    auto self = receiver;
+    const auto result = createNativePromiseCapability();
+    try {
+        const auto session = argument(args, 0);
+        const auto binding = call(self, "getWebGPUBinding");
+        const auto createLayer = binding.get("createProjectionLayer");
+        auto layerOptions = JSValue::object();
+        ownField(layerOptions, "colorFormat", call(binding, "getPreferredColorFormat"));
+        const auto layer = createLayer.call(binding, {layerOptions});
+        self.set("_glProjLayer", layer);
+        auto renderState = JSValue::object(), layers = JSValue::array(1);
+        ownField(layers, "0", layer);
+        ownField(renderState, "layers", layers);
+        call(session, "updateRenderState", {renderState});
+        const auto space = session.get("requestReferenceSpace").call(session, {call(self, "getReferenceSpaceType")});
+        const auto configureTarget = JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+            auto manager = captures[0];
+            try {
+                manager.set("_referenceSpace", argument(args, 0));
+                const auto width = captures[1].get("textureWidth"), height = captures[1].get("textureHeight");
+                auto options = JSValue::object();
+                ownField(options, "depth", 2);
+                ownField(options, "minFilter", LinearFilter);
+                ownField(options, "magFilter", LinearFilter);
+                ownField(options, "depthBuffer", true);
+                ownField(options, "multiview", false);
+                ownField(options, "useArrayDepthTexture", true);
+                for (const auto* field : {"storeMultisampledColorBuffer", "storeMultisampledDepthBuffer", "storeMultisampledStencilBuffer"})
+                    ownField(options, field, false);
+                ownField(options, "samples", manager.get("_renderer").get("samples"));
+                manager.set("_xrRenderTarget", nativeRenderTargetConstructor().construct({width, height, options}));
+                manager.get("_xrRenderTarget").get("texture").set("isArrayTexture", true);
+                if (manager.get("_useMultiviewIfPossible").strictEquals(true))
+                    ThreeUtils::warnOnce({"THREE.XRManager: WebGPU XR does not support multiview yet. Disabling multiview for this XR session."});
+                manager.set("_useMultiview", false);
+                captures[2].call({}, {JSValue{}});
+            } catch (...) {
+                captures[3].call({}, {nativeExceptionValue(std::current_exception())});
+            }
+            return {};
+        }, {self, layer, result.resolve, result.reject});
+        awaitNativePromise(space, configureTarget, result.reject);
+    } catch (...) {
+        result.reject.call({}, {nativeExceptionValue(std::current_exception())});
+    }
+    return result.promise;
 }
 
 JSValue webGPUViewData(const JSValue& self, const Args& args, const Args&) {
@@ -252,6 +321,8 @@ JSValue construct(const JSValue& newTarget, const Args& args, const Args& captur
     const auto global = nativeGlobalObject();
     self.set("_supportsGlBinding", !global.get("XRWebGLBinding").isUndefined());
     self.set("_supportsWebGPUBinding", !global.get("XRGPUBinding").isUndefined());
+    const auto createLayer = JSValue::function(xrCreateLayer, {}, "createXRLayer", 1);
+    self.set("_createXRLayer", call(createLayer, "bind", {self}));
     self.set("_gl", nullptr);
     self.set("_currentAnimationContext", nullptr);
     self.set("_currentAnimationLoop", nullptr);
@@ -260,6 +331,8 @@ JSValue construct(const JSValue& newTarget, const Args& args, const Args& captur
     self.set("_currentCameraSettings", nullptr);
     const auto sessionEvent = JSValue::function(onSessionEvent, {}, "onSessionEvent", 1);
     self.set("_onSessionEvent", call(sessionEvent, "bind", {self}));
+    const auto sessionEnd = JSValue::function(xrOnSessionEnd, {}, "onSessionEnd", 0);
+    self.set("_onSessionEnd", call(sessionEnd, "bind", {self}));
     const auto inputChange = JSValue::function(onInputSourcesChange, {}, "onInputSourcesChange", 1);
     self.set("_onInputSourcesChange", call(inputChange, "bind", {self}));
     const auto animationFrame = JSValue::function(onAnimationFrame, {}, "onAnimationFrame", 2);
@@ -440,13 +513,6 @@ void updateUserCamera(JSValue camera, const JSValue& cameraXR, const JSValue& pa
     }
 }
 
-void cameraSetting(JSValue& object, const char* key, const JSValue& value) {
-    JSPropertyDescriptor descriptor;
-    descriptor.value = value;
-    descriptor.enumerable = descriptor.configurable = descriptor.writable = true;
-    object.defineProperty(key, descriptor);
-}
-
 JSValue updateCamera(const JSValue& receiver, const Args& args, const Args&) {
     auto self = receiver;
     const auto session = self.get("_session");
@@ -470,8 +536,8 @@ JSValue updateCamera(const JSValue& receiver, const Args& args, const Args&) {
         !self.get("_currentDepthFar").strictEquals(cameraXR.get("far"))) {
         const auto updateState = session.get("updateRenderState");
         auto depth = JSValue::object();
-        cameraSetting(depth, "depthNear", cameraXR.get("near"));
-        cameraSetting(depth, "depthFar", cameraXR.get("far"));
+        ownField(depth, "depthNear", cameraXR.get("near"));
+        ownField(depth, "depthFar", cameraXR.get("far"));
         updateState.call(session, {depth});
         self.set("_currentDepthNear", cameraXR.get("near"));
         self.set("_currentDepthFar", cameraXR.get("far"));
@@ -490,9 +556,9 @@ JSValue updateCamera(const JSValue& receiver, const Args& args, const Args&) {
     copyCameraMatrix(cameraXR, "projectionMatrixInverse", left, "projectionMatrixInverse");
     if (self.get("_currentCameraSettings").isNull() && camera.get("isPerspectiveCamera").toBoolean()) {
         auto settings = JSValue::object();
-        cameraSetting(settings, "camera", camera);
-        cameraSetting(settings, "fov", camera.get("fov"));
-        cameraSetting(settings, "zoom", camera.get("zoom"));
+        ownField(settings, "camera", camera);
+        ownField(settings, "fov", camera.get("fov"));
+        ownField(settings, "zoom", camera.get("zoom"));
         self.set("_currentCameraSettings", settings);
     }
     updateUserCamera(camera, cameraXR, parent);
@@ -518,7 +584,6 @@ JSValue nativeXRManagerConstructor() {
         descriptor.writable = descriptor.configurable = true;
         prototype.defineProperty(name, descriptor);
     };
-    define("_getController", 1, controllerAt);
     define("getController", 1, controllerSpace, {"getTargetRaySpace"});
     define("getControllerGrip", 1, controllerSpace, {"getGripSpace"});
     define("getHand", 1, controllerSpace, {"getHandSpace"});
@@ -538,13 +603,20 @@ JSValue nativeXRManagerConstructor() {
     define("getBinding", 0, getBinding);
     define("foveateBoundTexture", 1, foveateBoundTexture);
     define("getWebGPUBinding", 0, getWebGPUBinding);
-    define("_disposeWebGPUSession", 0, disposeWebGPUSession);
     define("_isWebGPUSession", 0, isWebGPUSession);
+    define("_validateWebGPUSession", 0, validateWebGPUSession);
+    define("_initWebGPUSession", 1, initWebGPUSession);
+    define("_disposeWebGPUSession", 0, disposeWebGPUSession);
     define("_getWebGPUViewData", 1, webGPUViewData);
     define("getFrame", 0, getField, {"_xrFrame"});
     define("useMultiview", 0, getField, {"_useMultiview"});
+    define("createQuadLayer", 7, xrCreateQuadLayer);
+    define("createCylinderLayer", 8, xrCreateCylinderLayer);
+    define("renderLayers", 0, xrRenderLayers);
     define("getSession", 0, getField, {"_session"});
+    define("setSession", 1, xrSetSession);
     define("updateCamera", 1, updateCamera);
+    define("_getController", 1, controllerAt);
     constructor.retainForHeapLifetime();
     cached = JSWeakValue(constructor);
     return constructor;

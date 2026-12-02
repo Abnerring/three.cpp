@@ -15,6 +15,21 @@ class RenderTarget;
 class Scene;
 class Camera;
 class Vector4;
+struct VkInstance_T;
+struct VkPhysicalDevice_T;
+struct VkDevice_T;
+struct VkQueue_T;
+
+// Borrowed handles on the render thread, for native providers that use the
+// renderer's device (for example, a Vulkan XR graphics binding).
+struct VulkanDeviceHandles {
+    VkInstance_T* instance = nullptr;
+    VkPhysicalDevice_T* physicalDevice = nullptr;
+    VkDevice_T* device = nullptr;
+    VkQueue_T* queue = nullptr;
+    std::uint32_t queueFamilyIndex = 0;
+    std::uint32_t queueIndex = 0;
+};
 
 struct VulkanRendererParameters {
     std::uint32_t width = 256;
@@ -67,6 +82,9 @@ class VulkanRenderer : public std::enable_shared_from_this<VulkanRenderer> {
     void releaseRendererResources(const void* renderer);
     // Safe to invoke during wrapper destruction even after this backend has gone away.
     std::function<void()> makeRendererResourceCleanup(const void* renderer) const;
+    JSValue getDeviceObject() const;
+    // Returns empty handles for an expired device or a value from another host.
+    static VulkanDeviceHandles deviceHandles(const JSValue& device);
 
     explicit VulkanRenderer(const VulkanRendererParameters& parameters = {});
     ~VulkanRenderer();

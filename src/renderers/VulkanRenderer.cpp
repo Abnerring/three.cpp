@@ -3933,6 +3933,16 @@ VulkanRenderer::VulkanRenderer(const VulkanRendererParameters& parameters)
     impl->clipping = std::make_unique<WebGLClipping>(impl->clippingProperties->object());
 }
 VulkanRenderer::~VulkanRenderer() = default;
+JSValue VulkanRenderer::getDeviceObject() const {
+    return JSValue::hostObject(impl->lifecycle, impl->lifecycle.get(), "VulkanRenderer.Device");
+}
+VulkanDeviceHandles VulkanRenderer::deviceHandles(const JSValue& device) {
+    if (!device.isHostObject("VulkanRenderer.Device")) return {};
+    const auto life = std::static_pointer_cast<Impl::Lifecycle>(device.hostPayload("VulkanRenderer.Device"));
+    const auto* gpu = life->owner;
+    if (!gpu) return {};
+    return {gpu->instance, gpu->physicalDevice, gpu->device, gpu->queue, gpu->queueFamily, 0};
+}
 VulkanRenderer::ResourceScope::ResourceScope(const void* renderer) : previous(currentCommonRenderer) {
     currentCommonRenderer = renderer;
 }
