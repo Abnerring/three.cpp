@@ -45,6 +45,7 @@
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
 #include "tsl/display/DotScreenNode.h"
 #include "tsl/display/RGBShiftNode.h"
+#include "tsl/display/SobelOperatorNode.h"
 #include "tsl/display/MotionBlur.h"
 #include "tsl/display/Shape.h"
 #include "tsl/display/boxBlur.h"
@@ -395,6 +396,46 @@ void runDisplayAddons(bool validation) {
     expectPixel(defaultShift, 12, 8, {90, 103, 165}, "Default RGB shift crosses a texel boundary");
     expectPixel(defaultShift, 38, 40, {90, 103, 165}, "RGB shift honors custom UV across the quad");
     expectPixel(renderShift({fixedUV(.85, .15), 0, 1}), 24, 24, {50, 102, 180}, "Zero RGB shift");
+
+    const auto edgeTexture = [&](unsigned width, unsigned height) {
+        std::vector<RGB> colors;
+        std::vector<std::uint8_t> alpha;
+        for (unsigned y = 0; y < height; ++y) {
+            for (unsigned x = 0; x < width; ++x) {
+                colors.push_back({static_cast<std::uint8_t>(x < width / 2 ? 0 : 80),
+                                  static_cast<std::uint8_t>(y < height / 2 ? 0 : 34), 37});
+                alpha.push_back(static_cast<std::uint8_t>((y * width + x) * 9));
+            }
+        }
+        return texture(width, height, colors, alpha);
+    };
+    auto sobelInput = edgeTexture(6, 4);
+    const auto sobel = nativeSobelOperatorNodeBinding("sobel").call({}, {sobelInput});
+    auto edgeMaterial = nativeMeshBasicNodeMaterialConstructor().construct();
+    edgeMaterial.set("fragmentNode", vec4.call({}, {sobel.get("r"), sobel.get("g"), sobel.get("a"), 1}));
+    const auto edgeScene = textureScene(edgeMaterial);
+    renderer.render(edgeScene, camera);
+    const auto firstEdges = backend.readPixels();
+    // sobel-pixels.html reads the gradient into red/green and the effect's alpha into blue.
+    expectPixel(firstEdges, 4, 6, blue, "Sobel ignores source alpha in a flat region");
+    expectPixel(firstEdges, 20, 6, {68, 68, 255}, "Sobel detects a vertical red edge", 1);
+    expectPixel(firstEdges, 4, 18, {97, 97, 255}, "Sobel detects a horizontal green edge", 1);
+    expectPixel(firstEdges, 20, 18, {119, 119, 255}, "Sobel combines both gradients", 1);
+    expectPixel(firstEdges, 44, 42, blue, "Sobel clamps samples at a texture corner");
+
+    sobelInput.set("value", edgeTexture(4, 6).get("value"));
+    // updateBeforeType is FRAME. Submit the next draw after the renderer advances its clock.
+    const auto nextFrame = createNativePromiseCapability();
+    await(renderer.setAnimationLoop(nextFrame.resolve));
+    await(nextFrame.promise);
+    await(renderer.setAnimationLoop(nullptr));
+    renderer.render(edgeScene, camera);
+    const auto nextEdges = backend.readPixels();
+    expectPixel(nextEdges, 14, 4, {68, 68, 255}, "Sobel uses the next frame's texel width", 1);
+    expectPixel(nextEdges, 6, 20, {97, 97, 255}, "Sobel updates the horizontal edge", 1);
+    expectPixel(nextEdges, 18, 20, {119, 119, 255}, "Sobel updates both gradient axes", 1);
+    expectPixel(nextEdges, 6, 33, blue, "Sobel uses the next frame's texel height");
+    expectPixel(nextEdges, 44, 42, blue, "Sobel keeps the new flat corner black");
 
     const auto band = texture(4, 1, {{90, 0, 0}, {0, 60, 0}, {0, 0, 30}, black});
     const auto velocity = nativeTSLBaseBinding("vec2").call({}, {0.5, 0});

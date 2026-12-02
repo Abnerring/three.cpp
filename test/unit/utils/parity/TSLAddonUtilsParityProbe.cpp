@@ -5,6 +5,7 @@
 #include "nodes/accessors/TextureNode.h"
 #include "nodes/core/Node.h"
 #include "nodes/core/StackNode.h"
+#include "nodes/core/UniformNode.h"
 #include "nodes/display/ScreenNode.h"
 #include "nodes/tsl/TSLBase.h"
 #include "nodes/tsl/TSLFunctionRuntime.h"
@@ -13,6 +14,7 @@
 #include "tsl/display/MotionBlur.h"
 #include "tsl/display/DotScreenNode.h"
 #include "tsl/display/RGBShiftNode.h"
+#include "tsl/display/SobelOperatorNode.h"
 #include "tsl/display/Shape.h"
 #include "tsl/display/boxBlur.h"
 #include "tsl/display/hashBlur.h"
@@ -99,7 +101,7 @@ class Graph {
 
   public:
     explicit Graph(bool display = false) : display(display) {
-        if (display) nodeFields.insert(nodeFields.end(), {"attributeName", "textureNode", "referenceNode", "_value", "readOnly"});
+        if (display) nodeFields.insert(nodeFields.end(), {"attributeName", "textureNode", "referenceNode", "_value", "readOnly", "indexNode"});
     }
     JSValue operator()(const JSValue& root) {
         auto out = JSValue::object();
@@ -352,6 +354,76 @@ JSValue rgbShiftEffect(const JSValue& mode) {
     return Graph(true)(out);
 }
 
+JSValue sobelEffect(const JSValue& mode) {
+    const auto module = nativeSobelOperatorNodeModule();
+    if (module.ownPropertyNames() != std::vector<std::string>{"default", "sobel"})
+        throw std::runtime_error("Unexpected SobelOperatorNode exports");
+    const auto ctor = module.get("default"), factory = module.get("sobel");
+    const auto coord = node("vec2", {.125, .875});
+    auto original = texture("original", mode.strictEquals("default") ? JSValue{} : coord);
+    const auto setSize = [](const JSValue& textureNode, int width, int height) {
+        auto image = JSValue::object();
+        own(image, "width", width);
+        own(image, "height", height);
+        textureNode.get("value").set("image", image);
+    };
+    setSize(original, 8, 4);
+    const auto calls = JSValue::array();
+    JSValue source = original;
+    if (mode.strictEquals("converted")) source = node("vec4", {.18, .39, .74, .61});
+    if (mode.strictEquals("pass")) {
+        source = JSValue::object();
+        own(source, "isPassNode", true);
+        own(source, "getTextureNode", JSValue::function([](const JSValue&, const Args&, const Args& captures) {
+            push(captures[0], "getTextureNode");
+            return captures[1];
+        }, {calls, original}, "", 0));
+    }
+    if (mode.strictEquals("sample")) {
+        auto callback = JSValue::function([](const JSValue&, const Args& args, const Args& captures) {
+            push(captures[0], arg(args, 0));
+            return invoke(captures[1], "sample")({arg(args, 0)});
+        }, {calls, original}, "", 1);
+        source = nativeSampleNodeConstructor().construct({callback, coord});
+    }
+    auto effect = mode.strictEquals("explicit") ? ctor.construct({source}) : factory.call({}, {source});
+    const auto selected = effect.get("textureNode"), uniform = effect.get("_invSize"), value = uniform.get("value");
+    const auto currentSize = [&] { return array({value.get("x"), value.get("y")}); };
+    auto out = JSValue::object(), sizes = array({currentSize()});
+    own(out, "classInfo", array({ctor.get("type"), ctor.get("length"), factory.get("length"), effect.instanceOf(ctor),
+        effect.instanceOf(nativeNodeConstructor()), effect.get("nodeType"), effect.get("updateBeforeType"),
+        effect.get("setup").get("length"), effect.get("updateBefore").get("length")}));
+    own(out, "identity", array({selected.sameValue(source), selected.sameValue(original),
+        ctor.construct({source}).get("textureNode").sameValue(source), !ctor.construct({source}).get("_invSize").sameValue(uniform)}));
+    own(out, "sizes", sizes);
+    own(out, "coord", coord);
+    own(out, "texture", selected);
+    if (mode.strictEquals("sample")) {
+        bool threw = false;
+        try { invoke(effect, "updateBefore")(); } catch (const JSTypeError&) { threw = true; }
+        if (!threw) throw std::runtime_error("updateBefore on a sample without a texture must throw");
+    } else {
+        push(sizes, invoke(effect, "updateBefore")().isUndefined());
+        push(sizes, currentSize());
+    }
+    const auto invocation = invoke(effect, "setup")();
+    if (mode.strictEquals("changed")) {
+        effect.set("textureNode", texture("replacement"));
+        original.set("uvNode", node("vec2", {.25, .5}));
+        setSize(effect.get("textureNode"), 16, 2);
+        invoke(effect, "updateBefore")();
+        push(sizes, currentSize());
+        push(sizes, effect.get("_invSize").sameValue(uniform));
+        push(sizes, effect.get("_invSize").get("value").sameValue(value));
+        effect.set("_invSize", nativeUniformFactory().call({}, {node("vec2", {.75, .375}).get("value")}));
+    }
+    own(out, "uniform", effect.get("_invSize"));
+    own(out, "invocation", invocation);
+    own(out, "result", stacked([&] { return invoke(invocation.get("node").get("shaderNode"), "jsFunc")(); }));
+    own(out, "calls", calls);
+    return Graph(true)(out);
+}
+
 JSValue displayEffect(const std::string& kind, const JSValue& mode) {
     const auto coord = node("vec2", {.125, .875});
     JSValue module;
@@ -443,6 +515,7 @@ JSValue evaluate(const JSValue& request) {
     if (kind.strictEquals("soft")) return soft(mode);
     if (kind.strictEquals("dotScreen")) return dotScreenEffect(mode);
     if (kind.strictEquals("rgbShift")) return rgbShiftEffect(mode);
+    if (kind.strictEquals("sobel")) return sobelEffect(mode);
     if (kind.strictEquals("circle") || kind.strictEquals("motionBlur") || kind.strictEquals("lensDirt") ||
         kind.strictEquals("hashBlur") || kind.strictEquals("boxBlur"))
         return displayEffect(kind.toString(), mode);

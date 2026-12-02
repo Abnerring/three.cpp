@@ -1,0 +1,71 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>three.js Sobel pixel reference</title>
+<!-- Serve this page with the pinned three.js checkout as the HTTP root. -->
+<script type="importmap">
+{"imports":{"three":"/build/three.webgpu.js","three/webgpu":"/build/three.webgpu.js","three/tsl":"/build/three.tsl.js"}}
+</script>
+<pre id="result"></pre>
+<script type="module">
+import { DataTexture, LinearSRGBColorSpace, Mesh, MeshBasicNodeMaterial, NearestFilter, OrthographicCamera,
+    PlaneGeometry, RenderTarget, Scene, WebGPURenderer } from 'three/webgpu';
+import { texture, vec4 } from 'three/tsl';
+import { sobel } from '/examples/jsm/tsl/display/SobelOperatorNode.js';
+
+function makeMap(width, height) {
+    const data = new Uint8Array(width * height * 4);
+    for (let y = 0; y < height; ++y) {
+        for (let x = 0; x < width; ++x) {
+            const i = y * width + x;
+            data.set([x < width / 2 ? 0 : 80, y < height / 2 ? 0 : 34, 37, i * 9], i * 4);
+        }
+    }
+    const map = new DataTexture(data, width, height);
+    map.minFilter = map.magFilter = NearestFilter;
+    map.needsUpdate = true;
+    return map;
+}
+
+try {
+    const renderer = new WebGPURenderer();
+    await renderer.init();
+    if (!renderer.backend.isWebGPUBackend) throw new Error('WebGPU backend required');
+    renderer.setSize(48, 48);
+    renderer.outputColorSpace = LinearSRGBColorSpace;
+    const target = new RenderTarget(48, 48);
+    renderer.setRenderTarget(target);
+    const camera = new OrthographicCamera(-1, 1, 1, -1, .1, 10);
+    camera.position.set(.1, 0, 3);
+    const scene = new Scene();
+    const maps = [makeMap(6, 4), makeMap(4, 6)];
+    const input = texture(maps[0]);
+    const effect = sobel(input);
+    const material = new MeshBasicNodeMaterial();
+    material.fragmentNode = vec4(effect.r, effect.g, effect.a, 1);
+    const mesh = new Mesh(new PlaneGeometry(2, 2), material);
+    mesh.position.x = .1;
+    scene.add(mesh);
+    const points = [
+        [[4, 6], [20, 6], [4, 18], [20, 18], [44, 42]],
+        [[14, 4], [6, 20], [18, 20], [6, 33], [44, 42]]
+    ];
+    const samples = [];
+    for (const [i, map] of maps.entries()) {
+        input.value = map;
+        if (i > 0) await new Promise(requestAnimationFrame);
+        renderer.render(scene, camera);
+        for (const [x, y] of points[i]) {
+            const rgba = await renderer.readRenderTargetPixelsAsync(target, x, y, 1, 1);
+            samples.push(Array.from(rgba.slice(0, 3)));
+        }
+    }
+    for (const map of maps) map.dispose();
+    material.dispose();
+    mesh.geometry.dispose();
+    target.dispose();
+    await renderer.dispose();
+    document.querySelector('#result').textContent = JSON.stringify(samples);
+} catch (error) {
+    document.querySelector('#result').textContent = error.stack || String(error);
+}
+</script>

@@ -23,6 +23,8 @@ const dots = await load('examples/jsm/tsl/display/DotScreenNode.js');
 assert.deepEqual(Object.keys(dots), ['default', 'dotScreen']);
 const shifts = await load('examples/jsm/tsl/display/RGBShiftNode.js');
 assert.deepEqual(Object.keys(shifts), ['default', 'rgbShift']);
+const sobelModule = await load('examples/jsm/tsl/display/SobelOperatorNode.js');
+assert.deepEqual(Object.keys(sobelModule), ['default', 'sobel']);
 const displays = {};
 for (const [file, name] of [['Shape', 'circle'], ['MotionBlur', 'motionBlur'], ['lensDirt', 'lensDirt'], ['hashBlur', 'hashBlur'], ['boxBlur', 'boxBlur']]) {
     const module = await load('examples/jsm/tsl/display/' + file + '.js');
@@ -43,7 +45,7 @@ const accessors = new Map([
 ]);
 
 function graph(root, display = false) {
-    const nodeFields = display ? [...fields, 'attributeName', 'textureNode', 'referenceNode', '_value', 'readOnly'] : fields;
+    const nodeFields = display ? [...fields, 'attributeName', 'textureNode', 'referenceNode', '_value', 'readOnly', 'indexNode'] : fields;
     const seen = new Map();
     const objects = [];
     function encode(value) {
@@ -166,6 +168,50 @@ function rgbShiftEffect(mode) {
     return graph(out, true);
 }
 
+function sobelEffect(mode) {
+    const {default: SobelOperatorNode, sobel} = sobelModule;
+    const coord = tsl.vec2(.125, .875);
+    const original = texture('original', mode === 'default' ? undefined : coord);
+    original.value.image = {width: 8, height: 4};
+    const calls = [];
+    let source = original;
+    if (mode === 'converted') source = tsl.vec4(.18, .39, .74, .61);
+    if (mode === 'pass') source = { isPassNode: true, getTextureNode() { calls.push('getTextureNode'); return original; } };
+    if (mode === 'sample') source = new tsl.SampleNode(uv => { calls.push(uv); return original.sample(uv); }, coord);
+    const effect = mode === 'explicit' ? new SobelOperatorNode(source) : sobel(source);
+    const selected = effect.textureNode;
+    const uniform = effect._invSize;
+    const value = uniform.value;
+    const out = {
+        classInfo: [SobelOperatorNode.type, SobelOperatorNode.length, sobel.length, effect instanceof SobelOperatorNode,
+            effect instanceof Node, effect.nodeType, effect.updateBeforeType, effect.setup.length, effect.updateBefore.length],
+        identity: [selected === source, selected === original, new SobelOperatorNode(source).textureNode === source,
+            new SobelOperatorNode(source)._invSize !== uniform],
+        sizes: [[value.x, value.y]], coord, texture: selected
+    };
+    if (mode === 'sample') {
+        assert.throws(() => effect.updateBefore(), TypeError);
+    } else {
+        out.sizes.push(effect.updateBefore() === undefined, [value.x, value.y]);
+    }
+    const invocation = effect.setup();
+    if (mode === 'changed') {
+        effect.textureNode = texture('replacement');
+        original.uvNode = tsl.vec2(.25, .5);
+        effect.textureNode.value.image = {width: 16, height: 2};
+        effect.updateBefore();
+        out.sizes.push([value.x, value.y], effect._invSize === uniform, effect._invSize.value === value);
+        effect._invSize = tsl.uniform(tsl.vec2(.75, .375).value);
+    }
+    out.uniform = effect._invSize;
+    out.invocation = invocation;
+    out.result = stacked(() => invocation.node.shaderNode.jsFunc());
+    out.calls = calls;
+    if (mode === 'sample') assert.equal(calls.length, 9);
+    if (mode === 'pass') assert.deepEqual(calls, ['getTextureNode']);
+    return graph(out, true);
+}
+
 function displayEffect(kind, mode) {
     const args = [];
     const coord = tsl.vec2(.125, .875);
@@ -259,6 +305,7 @@ function evaluate({ kind, mode }) {
     }
     case 'dotScreen': return dotScreenEffect(mode);
     case 'rgbShift': return rgbShiftEffect(mode);
+    case 'sobel': return sobelEffect(mode);
     case 'circle': case 'motionBlur': case 'lensDirt': case 'hashBlur': case 'boxBlur': return displayEffect(kind, mode);
     default: throw new Error('Unknown TSL addon scenario');
     }
@@ -273,6 +320,7 @@ const cases = [
     ...['default', 'explicit', 'converted'].map(mode => ({ kind: 'lensDirt', mode })),
     ...['default', 'nodes', 'partial', 'changed'].map(mode => ({kind: 'dotScreen', mode})),
     ...['default', 'nodes', 'zero', 'pass', 'sample', 'converted', 'changed'].map(mode => ({kind: 'rgbShift', mode})),
+    ...['default', 'explicit', 'pass', 'sample', 'converted', 'changed'].map(mode => ({kind: 'sobel', mode})),
     ...['hashBlur', 'boxBlur'].flatMap(kind =>
         ['default', 'explicit', 'premultiplied', 'zero', 'converted'].map(mode => ({ kind, mode })))
 ];

@@ -1,3 +1,7 @@
+# 2026-12-03 Sobel 边缘检测节点
+
+已移植 SobelOperatorNode 和 sobel()。固定上游的节点图与 Windows Vulkan 像素均已对照，变更输入尺寸后会在下一动画帧更新采样间距。浏览器复测页面为 test/unit/utils/parity/sobel-pixels.html。476 个官方自有扩展还缺 265 个对应文件。
+
 # 2026-12-03 PNG/JPEG 纹理进入两条 Vulkan 渲染路径
 
 ImageLoader 和 ImageBitmapLoader 默认原生解码 PNG/JPEG。TextureLoader 在回调中嵌套加载时保留各次调用的纹理。MaterialXLoader 从归档加载 PNG/JPEG 后，可以释放归档再绘制材质。现代和传统 Vulkan 的像素对照及复测页面见 docs/VALIDATION.md。

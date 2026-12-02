@@ -1,3 +1,9 @@
+# 2026-12-03 Sobel 节点图与跨帧采样
+
+- 固定版 TSL 扩展差分的 42 个场景通过，其中 6 个覆盖 Sobel 的构造器、工厂、Pass、取样回调、纹理转换和延迟取值。
+- 在两张宽高不同的纹理上，红色纵边、绿色横边和交点的梯度灰度分别为 68、97、119。改变源纹理的透明度时，平坦区域保持黑色，效果输出的 alpha 保持 1。Windows Vulkan 在启用 Khronos 同步验证时通过了两帧共 10 处像素检查。次帧复用同一材质与节点，在下一动画帧绘制，与固定版 Edge WebGPU 的采样位置及结果一致。
+- 固定版清单共有 1,251 个模块，审计和五项自测通过。676 个普通源码和扩展模块有对应文件，仍待完整行为验收。
+
 # 2026-12-03 原生 PNG/JPEG 解码与 Vulkan 像素
 
 - 固定版 three.js 在 Edge WebGPU 上读取 MaterialX 归档中半透明 PNG 和不透明 JPEG 的像素。四种材质各取六个位置。Windows Vulkan 的 24 处对照覆盖方向、透明度、sRGB 转线性和中心插值，释放归档后仍可绘制。参考页为 test/unit/utils/parity/materialx-raster-pixels.html。
