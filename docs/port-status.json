@@ -256,9 +256,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 677,
+    "partial-unverified": 679,
     "vulkan-port-pending": 290,
-    "missing": 264,
+    "missing": 262,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -272,8 +272,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 264,
-        "partial-unverified": 212,
+        "missing": 262,
+        "partial-unverified": 214,
         "dependency-unverified": 20
       }
     }
@@ -297,7 +297,7 @@
       "path": "examples/jsm/capabilities",
       "upstreamFiles": 2,
       "moduleCount": 2,
-      "modulesWithCppFiles": 0,
+      "modulesWithCppFiles": 2,
       "verifiedComplete": 0
     },
     {
@@ -22559,11 +22559,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "871f6637f10173c6d2887e92d6262df6d96879f0d09b26926f4bdc9401dde28d",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/capabilities/WebGL.h",
+      "implementation": "examples/jsm/capabilities/WebGL.cpp",
       "expectedHeader": "examples/jsm/capabilities/WebGL.h",
       "expectedImplementation": "examples/jsm/capabilities/WebGL.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -22586,11 +22586,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "9bb8c48fe617f3aeef3041092c9905730e99e86d2c1ca9831e5e260ec6e874d9",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/capabilities/WebGPU.h",
+      "implementation": "examples/jsm/capabilities/WebGPU.cpp",
       "expectedHeader": "examples/jsm/capabilities/WebGPU.h",
       "expectedImplementation": "examples/jsm/capabilities/WebGPU.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {

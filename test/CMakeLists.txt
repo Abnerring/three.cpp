@@ -560,6 +560,7 @@ if(THREECPP_BUILD_ADDONS)
     add_executable(THREECPPAddonTests
         unit/three.source.unit.cpp
         unit/addons/loaders/3DMLoader.tests.cpp
+        unit/addons/capabilities/WebCapabilities.tests.cpp
         unit/addons/loaders/3MFLoader.tests.cpp
         unit/addons/loaders/3MFMetadata.tests.cpp
         unit/addons/loaders/3MFResources.tests.cpp
