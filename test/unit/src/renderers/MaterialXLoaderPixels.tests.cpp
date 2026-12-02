@@ -8,6 +8,7 @@
 #include "geometries/PlaneGeometry.h"
 #include "loaders/MaterialXLoader.h"
 #include "lights/AmbientLight.h"
+#include "lights/DirectionalLight.h"
 #include "materials/nodes/MeshBasicNodeMaterial.h"
 #include "materials/nodes/MeshPhysicalNodeMaterial.h"
 #include "nodes/tsl/TSLBase.h"
@@ -158,8 +159,7 @@ void checkArchivedTexture(WebGPURenderer& renderer, const JSValue& scene, const 
     call(target, "dispose");
 }
 
-void checkArchivedRasterImages(WebGPURenderer& renderer, const JSValue& scene, const JSValue& camera, JSValue mesh) {
-    constexpr auto name = "raster-images.mtlx.zip";
+JSValue archivedMaterials(const char* name) {
     const auto url = archiveURL(name);
     LoadingManager manager;
     // Serve the archive by its relative filename, just as in the browser reference.
@@ -171,9 +171,13 @@ void checkArchivedRasterImages(WebGPURenderer& renderer, const JSValue& scene, c
     const auto result = awaitResult(loader.loadAsync(name));
     NativeBlobURL::revoke(url);
     if (result.get("log").length() != 0)
-        throw std::runtime_error("MaterialX PNG/JPEG load reported: " + result.get("log").toJSON().value().dump());
+        throw std::runtime_error(std::string(name) + ": " + result.get("log").toJSON().value().dump());
     loader.dispose();
+    return result.get("materials");
+}
 
+void checkArchivedRasterImages(WebGPURenderer& renderer, const JSValue& scene, const JSValue& camera, JSValue mesh) {
+    const auto materials = archivedMaterials("raster-images.mtlx.zip");
     // Each alpha graph outputs the sampled alpha as gray, so even an opaque
     // MeshBasicNodeMaterial exposes the decoder's alpha channel. JPEGColor uses
     // the document's srgb_texture to lin_rec709 conversion.
@@ -187,7 +191,7 @@ void checkArchivedRasterImages(WebGPURenderer& renderer, const JSValue& scene, c
     const auto target = nativeRenderTargetConstructor().construct({extent, extent});
     renderer.setRenderTarget(target);
     for (const auto& entry : cases) {
-        const auto material = result.get("materials").get(entry.name);
+        const auto material = materials.get(entry.name);
         if (!material.instanceOf(nativeMeshBasicNodeMaterialConstructor()))
             throw std::runtime_error(std::string("Missing archived MaterialX material ") + entry.name);
         mesh.set("material", material);
@@ -201,6 +205,49 @@ void checkArchivedRasterImages(WebGPURenderer& renderer, const JSValue& scene, c
     }
     renderer.setRenderTarget(nullptr);
     call(target, "dispose");
+}
+
+void checkDirectionalNormalMap(WebGPURenderer& renderer, const JSValue& scene, const JSValue& camera, JSValue mesh) {
+    const auto materials = archivedMaterials("lit-normal-map.mtlx.zip");
+    call(mesh.get("geometry"), "computeTangents");
+    const auto light = nativeDirectionalLightConstructor().construct({0xffffff, std::numbers::pi * .75});
+    call(scene, "add", {light, light.get("target")});
+    const auto target = nativeRenderTargetConstructor().construct({extent, extent});
+    renderer.setRenderTarget(target);
+    // Edge WebGPU measurements from materialx-directional-pixels.html. Both materials
+    // use the same sRGB JPEG albedo. Mapped also decodes a four-quadrant PNG normal map.
+    struct LitCase {
+        const char* name;
+        int x, y, z;
+        std::array<RGB, samples.size()> colors;
+    };
+    constexpr LitCase cases[] = {
+        {"Flat",   0,0,1, {{{8,25,107}, {130,83,8}, {28,67,26}, {117,8,19}, {10,87,30}}}},
+        {"Mapped", 0,0,1, {{{5,16,68}, {84,54,5}, {23,56,22}, {75,5,12}, {7,56,20}}}},
+        {"Mapped", 1,0,1, {{{4,12,49}, {60,38,4}, {6,14,5}, {116,8,19}, {0,0,0}}}},
+        {"Mapped",-1,0,1, {{{4,11,48}, {59,38,4}, {27,65,25}, {0,0,0}, {10,87,30}}}},
+        {"Mapped", 0,1,1, {{{8,25,106}, {0,0,0}, {14,35,13}, {53,3,9}, {5,40,14}}}},
+        {"Mapped", 0,0,-1, {{{0,0,0}, {0,0,0}, {0,0,0}, {0,0,0}, {0,0,0}}}}
+    };
+    for (const auto& entry : cases) {
+        const auto material = materials.get(entry.name);
+        if (!material.instanceOf(nativeMeshPhysicalNodeMaterialConstructor()))
+            throw std::runtime_error(std::string("Missing physical MaterialX material ") + entry.name);
+        mesh.set("material", material);
+        call(light.get("position"), "set", {entry.x, entry.y, entry.z});
+        renderer.render(scene, camera);
+        const auto pixels = readTarget(renderer, target);
+        const auto label = std::string(entry.name) + " directional light (" + std::to_string(entry.x)
+            + "," + std::to_string(entry.y) + "," + std::to_string(entry.z) + ")";
+        for (std::size_t i = 0; i < samples.size(); ++i) {
+            const auto [x,y] = samples[i];
+            check(pixels, x, y, entry.colors[i], 2, label.c_str());
+        }
+        check(pixels, 1, 1, {0,0,0}, 0, label.c_str());
+    }
+    renderer.setRenderTarget(nullptr);
+    call(target, "dispose");
+    call(scene, "remove", {light, light.get("target")});
 }
 
 void run(const std::filesystem::path& checkout, bool validation) {
@@ -230,6 +277,7 @@ void run(const std::filesystem::path& checkout, bool validation) {
     check(basicPixels, 1, 1, pixel(background, 1, 1), 0, "nodegraph exterior");
     checkArchivedTexture(renderer, scene, camera, mesh);
     checkArchivedRasterImages(renderer, scene, camera, mesh);
+    checkDirectionalNormalMap(renderer, scene, camera, mesh);
 
     // Without lighting the surface contributes black, so the two clear colors each
     // expose the 50% background contribution specified by the fixture.
@@ -277,7 +325,7 @@ void run(const std::filesystem::path& checkout, bool validation) {
     renderer.setRenderTarget(nullptr);
     call(target, "dispose");
     for (const auto& message : renderer.vulkanBackend().getValidationMessages()) throw std::runtime_error(message);
-    std::cout << "MaterialXLoader Vulkan pixels match node colors, archived HDR, PNG and JPEG samples, opacity and ambient lighting.\n";
+    std::cout << "MaterialXLoader Vulkan pixels match node colors, archived HDR, PNG and JPEG samples, directional normal maps, opacity and ambient lighting.\n";
 }
 }
 

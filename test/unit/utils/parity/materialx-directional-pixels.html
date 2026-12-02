@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>MaterialX directional lighting and normal map pixel reference</title>
+<!-- Serve the pinned three.js checkout at / and the fixture at /lit-normal-map.mtlx.zip. -->
+<script type="importmap">
+{"imports":{"three":"/build/three.webgpu.js","three/webgpu":"/build/three.webgpu.js","three/tsl":"/build/three.tsl.js"}}
+</script>
+<pre id="result"></pre>
+<script type="module">
+import { DirectionalLight, LinearSRGBColorSpace, Mesh, OrthographicCamera, PlaneGeometry,
+    RenderTarget, Scene, WebGPURenderer } from 'three/webgpu';
+import { MaterialXLoader } from '/examples/jsm/loaders/MaterialXLoader.js';
+
+try {
+    const renderer = new WebGPURenderer({antialias: false});
+    await renderer.init();
+    if (!renderer.backend.isWebGPUBackend) throw new Error('WebGPU backend required');
+    renderer.outputColorSpace = LinearSRGBColorSpace;
+    renderer.setSize(32, 32);
+    renderer.setClearColor(0, 1);
+    const target = new RenderTarget(32, 32);
+    renderer.setRenderTarget(target);
+    const camera = new OrthographicCamera(-1, 1, 1, -1, .1, 10);
+    camera.position.z = 3;
+    const loader = new MaterialXLoader();
+    const {log, materials} = await loader.loadAsync('lit-normal-map.mtlx.zip');
+    if (log.length) throw new Error(JSON.stringify(log));
+    loader.dispose();
+    const scene = new Scene();
+    const geometry = new PlaneGeometry(1.5, 1.5);
+    geometry.computeTangents();
+    const mesh = new Mesh(geometry, materials.Flat);
+    const light = new DirectionalLight(0xffffff, Math.PI * .75);
+    scene.add(mesh, light, light.target);
+    const result = [];
+    for (const [name, x, y, z] of [
+        ['Flat', 0, 0, 1], ['Mapped', 0, 0, 1],
+        ['Mapped', 1, 0, 1], ['Mapped', -1, 0, 1], ['Mapped', 0, 1, 1], ['Mapped', 0, 0, -1]
+    ]) {
+        if (!materials[name]?.isMeshPhysicalNodeMaterial) throw new Error('Missing ' + name);
+        mesh.material = materials[name];
+        light.position.set(x, y, z);
+        renderer.render(scene, camera);
+        const pixels = [];
+        for (const [px, py] of [[9,9], [22,9], [16,16], [9,22], [22,22], [1,1]]) {
+            const rgba = await renderer.readRenderTargetPixelsAsync(target, px, py, 1, 1);
+            pixels.push(Array.from(rgba));
+        }
+        result.push(pixels);
+    }
+    target.dispose();
+    await renderer.dispose();
+    document.querySelector('#result').textContent = JSON.stringify(result);
+} catch (error) {
+    document.querySelector('#result').textContent = error.stack || String(error);
+}
+</script>

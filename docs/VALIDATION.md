@@ -1,3 +1,9 @@
+# 2026-12-03 MaterialX 方向光与法线贴图
+
+- 测试归档有两种物理材质，共用一张 sRGB JPEG，第二种增加四象限 PNG 法线贴图。固定上游在 Edge WebGPU 中绘制正面、侧面、上方和背面光照，浏览器复测页为 test/unit/utils/parity/materialx-directional-pixels.html。
+- Windows Vulkan 在默认 1 MiB 线程栈和 Khronos 同步验证下通过六组绘制、36 处颜色对照。侧光从右移到左，左下采样点从 RGB (116, 8, 19) 降为黑色，右下从黑色升至 (10, 87, 30)。几何体通过 computeTangents() 提供显式切线。
+- 原实现触发 0xC00000FD。栈跟踪显示 NodeBuilder 的综合方法分发在多次嵌套时每层占约 75 KiB。将递归构建方法逐个绑定后，以原链接参数重跑 MaterialXLoaderPixelsTests，通过纹理、透明度、环境光和定向光回归。NodeBuilder 的 build、prebuild 和常规三个差分目标均通过。
+
 # 2026-12-03 ImageBitmap 关闭后的行为
 
 - 固定版 three.js 在 Edge 上测得原型属性、非法接收者、只读宽高、重复关闭和缓存命中行为。关闭后对 WebGL2 的 texImage2D、texSubImage2D 均返回 INVALID_VALUE。Windows Vulkan 匹配两种错误码。

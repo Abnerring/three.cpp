@@ -1,3 +1,7 @@
+# 2026-12-03 MaterialX 方向光与法线贴图
+
+NodeBuilder 的递归构建方法已独立注册。带 JPEG 底色与 PNG 法线贴图的物理材质可以在 Windows 默认 1 MiB 栈下完成绘制。固定版的 36 处光照像素、三组 NodeBuilder 差分和 Khronos 同步验证通过。此组用例使用显式顶点切线，下轮可检查没有切线属性的几何体。
+
 # 2026-12-03 ImageBitmap.close() 与缓存
 
 原生 ImageBitmap 实现关闭、只读宽高和像素释放。关闭后，缓存命中仍返回原来那张尺寸归零的位图，移除缓存后才会重新解码。复测页面为 test/unit/utils/parity/image-bitmap-close.html。

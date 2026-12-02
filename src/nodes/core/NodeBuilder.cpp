@@ -294,6 +294,152 @@ JSValue format(const JSValue& self, const Args& args) {
     return invoke(self, "getType")({to}).toString() + "( " + snippet.toString() + " )";
 }
 
+JSValue flowNode(const JSValue& receiver, const Args& args, const Args&) {
+    auto self = receiver;
+    const auto a = raw(args, 0);
+    const auto output = invoke(a, "getNodeType")({self}); const auto data = invoke(self, "flowChildNode")({a, output});
+    invoke(self.get("flowsData"), "set")({a, data}); return data;
+}
+
+JSValue buildFunctionNode(const JSValue& receiver, const Args& args, const Args& captures) {
+    auto self = receiver;
+    const auto a = raw(args, 0);
+    const auto backend = self.get("renderer").get("backend");
+    const auto functionNodeCache = captures[1].get("functionNodeCache");
+    auto cache = invoke(functionNodeCache, "get")({backend});
+    if (cache.isUndefined()) {
+        cache = createNativeWeakMap(); invoke(functionNodeCache, "set")({backend, cache});
+    }
+    auto function = invoke(cache, "get")({a});
+    if (function.isUndefined()) {
+        function = nativeFunctionNodeConstructor().construct();
+        const auto previous = self.get("currentFunctionNode"); self.set("currentFunctionNode", function);
+        function.set("code", invoke(self, "buildFunctionCode")({a}));
+        self.set("currentFunctionNode", previous);
+        invoke(cache, "set")({a, function});
+    }
+    return function;
+}
+
+JSValue flowShaderNode(const JSValue& receiver, const Args& args, const Args&) {
+    auto self = receiver;
+    const auto a = raw(args, 0);
+    const auto layout = a.get("layout");
+    auto inputs = object();
+    inputs.set(JSValue::wellKnownSymbol("iterator"), JSValue::function([](const JSValue& receiver, const Args&, const Args&) {
+        const auto values = invoke(JSValue::intrinsicObjectConstructor(), "values")({receiver});
+        auto state = object({{"index", 0}, {"values", values}});
+        auto iterator = object();
+        iterator.set("next", JSValue::function([](const JSValue&, const Args&, const Args& captures) {
+            auto state = captures[0]; const auto values = state.get("values");
+            const auto value = values.get(state.get("index"));
+            const auto index = state.get("index").toNumber(); state.set("index", index + 1);
+            return object({{"value", value}, {"done", index >= values.get("length").toNumber()}});
+        }, {state}, "next", 0));
+        return iterator;
+    }, {}, "[Symbol.iterator]", 0));
+    each(layout.get("inputs"), [&](const JSValue& input) {
+        const auto name = input.get("name");
+        const auto type = input.get("type"), parameterName = input.get("name");
+        inputs.set(name, nativeParameterNodeConstructor().construct({type, parameterName}));
+    });
+    put(a, "layout", nullptr);
+    const auto callNode = invoke(a, "call")({inputs});
+    const auto flowData = invoke(self, "flowStagesNode")({callNode, layout.get("type")});
+    put(a, "layout", layout);
+    return flowData;
+}
+
+JSValue flowBuildStage(const JSValue& receiver, const Args& args, const Args&) {
+    auto self = receiver;
+    const auto a = raw(args, 0);
+    const auto previous = invoke(self, "getBuildStage")(); invoke(self, "setBuildStage")({raw(args, 1)});
+    const auto result = invoke(a, "build")({self, arg(args, 2, nullptr)}); invoke(self, "setBuildStage")({previous}); return result;
+}
+
+JSValue flowStagesNode(const JSValue& receiver, const Args& args, const Args&) {
+    auto self = receiver;
+    const auto a = raw(args, 0);
+    const auto output = arg(args, 1, nullptr);
+    const auto previousFlow = self.get("flow"), previousVars = self.get("vars"), previousDeclarations = self.get("declarations"), previousCache = self.get("cache");
+    const auto previousStage = self.get("buildStage"), previousStack = self.get("stack"), previousBlock = self.get("flowBlock");
+    auto flow = object({{"code", ""}}); self.set("flow", flow); self.set("vars", object()); self.set("declarations", object());
+    self.set("cache", nativeNodeCacheConstructor().construct()); self.set("stack", nativeStackNodeConstructor().construct()); self.set("flowBlock", nullptr);
+    for (const auto* stage : {"setup", "analyze", "generate"}) { invoke(self, "setBuildStage")({stage}); flow.set("result", invoke(a, "build")({self, output})); }
+    flow.set("vars", invoke(self, "getVars")({self.get("shaderStage")}));
+    self.set("flow", previousFlow); self.set("vars", previousVars); self.set("declarations", previousDeclarations); self.set("cache", previousCache);
+    self.set("stack", previousStack); self.set("flowBlock", previousBlock); invoke(self, "setBuildStage")({previousStage}); return flow;
+}
+
+JSValue flowChildNode(const JSValue& receiver, const Args& args, const Args&) {
+    auto self = receiver;
+    const auto a = raw(args, 0);
+    const auto previous = self.get("flow"); auto flow = object({{"code", ""}}); self.set("flow", flow);
+    flow.set("result", invoke(a, "build")({self, arg(args, 1, nullptr)})); self.set("flow", previous); return flow;
+}
+
+JSValue flowNodeFromShaderStage(const JSValue& receiver, const Args& args, const Args&) {
+    auto self = receiver;
+    const auto a = raw(args, 0);
+    const auto node = raw(args, 1), output = arg(args, 2, nullptr), property = arg(args, 3, nullptr);
+    const auto previousTab = self.get("tab"), previousCache = self.get("cache"), previousStage = self.get("shaderStage"), previousContext = self.get("context"), previousBlock = self.get("flowBlock");
+    invoke(self, "setShaderStage")({a}); auto context = spread({self.get("context")}); context.erase("nodeBlock");
+    self.set("flowBlock", nullptr); self.set("cache", self.get("globalCache")); self.set("tab", "\t"); self.set("context", context);
+    JSValue result(nullptr);
+    if (self.get("buildStage").strictEquals("generate")) {
+        auto data = invoke(self, "flowChildNode")({node, output});
+        if (!property.isNull()) data.set("code", add(data.get("code"), add(self.get("tab"), property).toString() + " = " + data.get("result").toString() + ";\n"));
+        put(self.get("flowCode"), a, add(self.get("flowCode").get(a), data.get("code"))); result = data;
+    } else result = invoke(node, "build")({self});
+    invoke(self, "setShaderStage")({previousStage}); self.set("cache", previousCache); self.set("tab", previousTab);
+    self.set("context", previousContext); self.set("flowBlock", previousBlock); return result;
+}
+
+JSValue prebuild(const JSValue& receiver, const Args&, const Args&) {
+    auto self = receiver;
+    const auto renderer = self.get("renderer");
+    const auto material = self.get("material");
+    if (renderer.get("contextNode").get("isContextNode").strictEquals(true)) {
+        auto context = spread({self.get("context")});
+        const auto data = invoke(renderer.get("contextNode"), "getFlowContextData")();
+        spreadInto(context, data); self.set("context", context);
+    } else ThreeUtils::error({"NodeBuilder: \"renderer.contextNode\" must be an instance of `context()`."});
+    if (material.toBoolean() && material.get("contextNode").toBoolean()) {
+        if (material.get("contextNode").get("isContextNode").strictEquals(true)) {
+            auto context = spread({self.get("context")});
+            const auto data = invoke(material.get("contextNode"), "getFlowContextData")();
+            spreadInto(context, data); self.set("context", context);
+        } else ThreeUtils::error({"NodeBuilder: \"material.contextNode\" must be an instance of `context()`."});
+    }
+    if (!material.isNull()) {
+        auto nodeMaterial = invoke(renderer.get("library"), "fromMaterial")({material});
+        if (nodeMaterial.isNull()) {
+            ThreeUtils::error({"NodeBuilder: Material \"" + material.get("type").toString() + "\" is not compatible."});
+            nodeMaterial = nativeNodeMaterialConstructor().construct();
+        }
+        invoke(nodeMaterial, "build")({self});
+    } else invoke(self, "addFlow")({"compute", self.get("compute")});
+    return {};
+}
+
+JSValue build(const JSValue& receiver, const Args&, const Args& captures) {
+    auto self = receiver;
+    invoke(self, "prebuild")();
+    each(captures[1].get("buildStages"), [&](const JSValue& stage) {
+        invoke(self, "setBuildStage")({stage});
+        if (self.get("context").get("position").toBoolean() && self.get("context").get("position").get("isNode").toBoolean())
+            invoke(self, "flowNodeFromShaderStage")({"vertex", self.get("context").get("position")});
+        each(captures[1].get("shaderStages"), [&](const JSValue& shaderStage) {
+            invoke(self, "setShaderStage")({shaderStage});
+            each(self.get("flowNodes").get(shaderStage), [&](const JSValue& node) {
+                if (stage.strictEquals("generate")) invoke(self, "flowNode")({node}); else invoke(node, "build")({self});
+            });
+        });
+    });
+    invoke(self, "setBuildStage")({nullptr}); invoke(self, "setShaderStage")({nullptr});
+    invoke(self, "buildCode")(); invoke(self, "buildUpdateNodes")(); return self;
+}
+
 JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures) {
     auto self = receiver;
     const auto& name = captures[0].string();
@@ -732,89 +878,9 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
     if (name == "addFlowTab") { self.set("tab", add(self.get("tab"), "\t")); return self; }
     if (name == "removeFlowTab") { self.set("tab", invoke(self.get("tab"), "slice")({0, -1})); return self; }
     if (name == "getFlowData") return invoke(self.get("flowsData"), "get")({a});
-    if (name == "flowNode") {
-        const auto output = invoke(a, "getNodeType")({self}); const auto data = invoke(self, "flowChildNode")({a, output});
-        invoke(self.get("flowsData"), "set")({a, data}); return data;
-    }
     if (name == "addInclude") {
         if (!self.get("currentFunctionNode").isNull()) invoke(self.get("currentFunctionNode").get("includes"), "push")({a});
         return {};
-    }
-    if (name == "buildFunctionNode") {
-        const auto backend = self.get("renderer").get("backend");
-        const auto functionNodeCache = captures[1].get("functionNodeCache");
-        auto cache = invoke(functionNodeCache, "get")({backend});
-        if (cache.isUndefined()) {
-            cache = createNativeWeakMap(); invoke(functionNodeCache, "set")({backend, cache});
-        }
-        auto function = invoke(cache, "get")({a});
-        if (function.isUndefined()) {
-            function = nativeFunctionNodeConstructor().construct();
-            const auto previous = self.get("currentFunctionNode"); self.set("currentFunctionNode", function);
-            function.set("code", invoke(self, "buildFunctionCode")({a}));
-            self.set("currentFunctionNode", previous);
-            invoke(cache, "set")({a, function});
-        }
-        return function;
-    }
-    if (name == "flowShaderNode") {
-        const auto layout = a.get("layout");
-        auto inputs = object();
-        inputs.set(JSValue::wellKnownSymbol("iterator"), JSValue::function([](const JSValue& receiver, const Args&, const Args&) {
-            const auto values = invoke(JSValue::intrinsicObjectConstructor(), "values")({receiver});
-            auto state = object({{"index", 0}, {"values", values}});
-            auto iterator = object();
-            iterator.set("next", JSValue::function([](const JSValue&, const Args&, const Args& captures) {
-                auto state = captures[0]; const auto values = state.get("values");
-                const auto value = values.get(state.get("index"));
-                const auto index = state.get("index").toNumber(); state.set("index", index + 1);
-                return object({{"value", value}, {"done", index >= values.get("length").toNumber()}});
-            }, {state}, "next", 0));
-            return iterator;
-        }, {}, "[Symbol.iterator]", 0));
-        each(layout.get("inputs"), [&](const JSValue& input) {
-            const auto name = input.get("name");
-            const auto type = input.get("type"), parameterName = input.get("name");
-            inputs.set(name, nativeParameterNodeConstructor().construct({type, parameterName}));
-        });
-        put(a, "layout", nullptr);
-        const auto callNode = invoke(a, "call")({inputs});
-        const auto flowData = invoke(self, "flowStagesNode")({callNode, layout.get("type")});
-        put(a, "layout", layout);
-        return flowData;
-    }
-    if (name == "flowBuildStage") {
-        const auto previous = invoke(self, "getBuildStage")(); invoke(self, "setBuildStage")({raw(args, 1)});
-        const auto result = invoke(a, "build")({self, arg(args, 2, nullptr)}); invoke(self, "setBuildStage")({previous}); return result;
-    }
-    if (name == "flowStagesNode") {
-        const auto output = arg(args, 1, nullptr);
-        const auto previousFlow = self.get("flow"), previousVars = self.get("vars"), previousDeclarations = self.get("declarations"), previousCache = self.get("cache");
-        const auto previousStage = self.get("buildStage"), previousStack = self.get("stack"), previousBlock = self.get("flowBlock");
-        auto flow = object({{"code", ""}}); self.set("flow", flow); self.set("vars", object()); self.set("declarations", object());
-        self.set("cache", nativeNodeCacheConstructor().construct()); self.set("stack", nativeStackNodeConstructor().construct()); self.set("flowBlock", nullptr);
-        for (const auto* stage : {"setup", "analyze", "generate"}) { invoke(self, "setBuildStage")({stage}); flow.set("result", invoke(a, "build")({self, output})); }
-        flow.set("vars", invoke(self, "getVars")({self.get("shaderStage")}));
-        self.set("flow", previousFlow); self.set("vars", previousVars); self.set("declarations", previousDeclarations); self.set("cache", previousCache);
-        self.set("stack", previousStack); self.set("flowBlock", previousBlock); invoke(self, "setBuildStage")({previousStage}); return flow;
-    }
-    if (name == "flowChildNode") {
-        const auto previous = self.get("flow"); auto flow = object({{"code", ""}}); self.set("flow", flow);
-        flow.set("result", invoke(a, "build")({self, arg(args, 1, nullptr)})); self.set("flow", previous); return flow;
-    }
-    if (name == "flowNodeFromShaderStage") {
-        const auto node = raw(args, 1), output = arg(args, 2, nullptr), property = arg(args, 3, nullptr);
-        const auto previousTab = self.get("tab"), previousCache = self.get("cache"), previousStage = self.get("shaderStage"), previousContext = self.get("context"), previousBlock = self.get("flowBlock");
-        invoke(self, "setShaderStage")({a}); auto context = spread({self.get("context")}); context.erase("nodeBlock");
-        self.set("flowBlock", nullptr); self.set("cache", self.get("globalCache")); self.set("tab", "\t"); self.set("context", context);
-        JSValue result(nullptr);
-        if (self.get("buildStage").strictEquals("generate")) {
-            auto data = invoke(self, "flowChildNode")({node, output});
-            if (!property.isNull()) data.set("code", add(data.get("code"), add(self.get("tab"), property).toString() + " = " + data.get("result").toString() + ";\n"));
-            put(self.get("flowCode"), a, add(self.get("flowCode").get(a), data.get("code"))); result = data;
-        } else result = invoke(node, "build")({self});
-        invoke(self, "setShaderStage")({previousStage}); self.set("cache", previousCache); self.set("tab", previousTab);
-        self.set("context", previousContext); self.set("flowBlock", previousBlock); return result;
     }
     if (name == "getAttributesArray") return invoke(self.get("attributes"), "concat")({self.get("bufferAttributes")});
     if (name == "getVar") {
@@ -849,50 +915,9 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
         const auto subBuild = !node.isNull() ? invoke(self, "getClosestSubBuild")({node}) : self.get("subBuildFn");
         return subBuild.toBoolean() ? (property.toBoolean() ? add(add(subBuild, "_"), property) : subBuild) : property;
     }
-    if (name == "prebuild") {
-        const auto renderer = self.get("renderer");
-        const auto material = self.get("material");
-        if (renderer.get("contextNode").get("isContextNode").strictEquals(true)) {
-            auto context = spread({self.get("context")});
-            const auto data = invoke(renderer.get("contextNode"), "getFlowContextData")();
-            spreadInto(context, data); self.set("context", context);
-        } else ThreeUtils::error({"NodeBuilder: \"renderer.contextNode\" must be an instance of `context()`."});
-        if (material.toBoolean() && material.get("contextNode").toBoolean()) {
-            if (material.get("contextNode").get("isContextNode").strictEquals(true)) {
-                auto context = spread({self.get("context")});
-                const auto data = invoke(material.get("contextNode"), "getFlowContextData")();
-                spreadInto(context, data); self.set("context", context);
-            } else ThreeUtils::error({"NodeBuilder: \"material.contextNode\" must be an instance of `context()`."});
-        }
-        if (!material.isNull()) {
-            auto nodeMaterial = invoke(renderer.get("library"), "fromMaterial")({material});
-            if (nodeMaterial.isNull()) {
-                ThreeUtils::error({"NodeBuilder: Material \"" + material.get("type").toString() + "\" is not compatible."});
-                nodeMaterial = nativeNodeMaterialConstructor().construct();
-            }
-            invoke(nodeMaterial, "build")({self});
-        } else invoke(self, "addFlow")({"compute", self.get("compute")});
-        return {};
-    }
     if (name == "buildAsync") {
         const auto state = captures[1];
         return buildNodeBuilderAsync(self, arg(args, 0, state.get("yieldToMain")), state.get("buildStages"), state.get("shaderStages"));
-    }
-    if (name == "build") {
-        invoke(self, "prebuild")();
-        each(captures[1].get("buildStages"), [&](const JSValue& stage) {
-            invoke(self, "setBuildStage")({stage});
-            if (self.get("context").get("position").toBoolean() && self.get("context").get("position").get("isNode").toBoolean())
-                invoke(self, "flowNodeFromShaderStage")({"vertex", self.get("context").get("position")});
-            each(captures[1].get("shaderStages"), [&](const JSValue& shaderStage) {
-                invoke(self, "setShaderStage")({shaderStage});
-                each(self.get("flowNodes").get(shaderStage), [&](const JSValue& node) {
-                    if (stage.strictEquals("generate")) invoke(self, "flowNode")({node}); else invoke(node, "build")({self});
-                });
-            });
-        });
-        invoke(self, "setBuildStage")({nullptr}); invoke(self, "setShaderStage")({nullptr});
-        invoke(self, "buildCode")(); invoke(self, "buildUpdateNodes")(); return self;
     }
     if (name == "format") return format(self, args);
     if (name == "getNodeUniform") {
@@ -914,8 +939,16 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
     // These are abstract extension points in the upstream base class itself.
     ThreeUtils::warn({"Abstract function."}); return {};
 }
-void method(JSValue prototype, const char* name, unsigned arity, const JSValue& state) {
-    JSPropertyDescriptor d; d.value = JSValue::function(dispatch, {name, state}, name, arity);
+// Recursive operations have individual handlers so a parent build keeps only
+// its own locals on the native stack while it builds a child.
+struct BuilderMethod {
+    const char* name;
+    unsigned arity;
+    JSValue::NativeFunction handler = dispatch;
+};
+void method(JSValue prototype, const BuilderMethod& entry, const JSValue& state) {
+    const auto [name, arity, handler] = entry;
+    JSPropertyDescriptor d; d.value = JSValue::function(handler, {name, state}, name, arity);
     d.writable = d.configurable = true; prototype.defineProperty(name, d);
 }
 void getter(JSValue prototype, const char* name) {
@@ -973,13 +1006,13 @@ JSValue nativeNodeBuilderConstructor() {
     state.set("yieldToMain", JSValue::function(+[](const JSValue&, const Args&, const Args&) { return ThreeUtils::yieldToMain(); }, {}, "yieldToMain", 0));
     auto constructor = JSValue::constructor(initialize, {state}, "NodeBuilder", 3);
     auto prototype = constructor.get("prototype");
-    for (const auto [name, arity] : {
-        std::pair{"isFlatShading", 0u}, {"isOpaque", 0u}, {"createRenderTarget", 3u}, {"createCubeRenderTarget", 2u}, {"includes", 1u}, {"getOutputType", 0u}, {"getOutputStructName", 0u},
+    for (const auto& entry : {
+        BuilderMethod{"isFlatShading", 0u}, {"isOpaque", 0u}, {"createRenderTarget", 3u}, {"createCubeRenderTarget", 2u}, {"includes", 1u}, {"getOutputType", 0u}, {"getOutputStructName", 0u},
         {"_getBindGroup", 2u}, {"getBindGroupArray", 2u}, {"getBindings", 0u}, {"sortBindingGroups", 0u},
-        {"setHashNode", 2u}, {"addNode", 1u}, {"addSequentialNode", 1u}, {"buildUpdateNodes", 0u}}) method(prototype, name, arity, state);
+        {"setHashNode", 2u}, {"addNode", 1u}, {"addSequentialNode", 1u}, {"buildUpdateNodes", 0u}}) method(prototype, entry, state);
     getter(prototype, "currentNode"); getter(prototype, "renderPipeline");
-    for (const auto [name, arity] : {
-        std::pair{"isFilteredTexture", 1u}, {"getUniformBufferLimit", 0u}, {"addChain", 1u}, {"removeChain", 1u},
+    for (const auto& entry : {
+        BuilderMethod{"isFilteredTexture", 1u}, {"getUniformBufferLimit", 0u}, {"addChain", 1u}, {"removeChain", 1u},
         {"getMethod", 1u}, {"getTernary", 0u}, {"getVectorSelect", 3u}, {"getNodeFromHash", 1u}, {"addFlow", 2u},
         {"setContext", 1u}, {"getContext", 0u}, {"addContext", 1u}, {"getSharedContext", 0u},
         {"setCache", 1u}, {"getCache", 0u}, {"getCacheFromNode", 1u}, {"isAvailable", 0u},
@@ -1000,16 +1033,16 @@ JSValue nativeNodeBuilderConstructor() {
         {"getStructTypeNode", 1u}, {"getStructTypeFromNode", 2u}, {"getOutputStructTypeFromNode", 2u},
         {"getUniformFromNode", 2u}, {"getVarFromNode", 1u}, {"isDeterministic", 1u}, {"getVaryingFromNode", 1u},
         {"registerDeclaration", 1u}, {"getCodeFromNode", 2u}, {"addLineFlowCode", 1u}, {"addFlowCode", 1u},
-        {"addFlowTab", 0u}, {"removeFlowTab", 0u}, {"getFlowData", 1u}, {"flowNode", 1u}, {"addInclude", 1u}, {"buildFunctionNode", 1u},
-        {"flowShaderNode", 1u}, {"flowBuildStage", 2u}, {"flowStagesNode", 1u}, {"getFunctionOperator", 0u}, {"buildFunctionCode", 0u},
-        {"flowChildNode", 1u}, {"flowNodeFromShaderStage", 2u}, {"getAttributesArray", 0u}, {"getAttributes", 0u},
+        {"addFlowTab", 0u}, {"removeFlowTab", 0u}, {"getFlowData", 1u}, {"flowNode", 1u, flowNode}, {"addInclude", 1u}, {"buildFunctionNode", 1u, buildFunctionNode},
+        {"flowShaderNode", 1u, flowShaderNode}, {"flowBuildStage", 2u, flowBuildStage}, {"flowStagesNode", 1u, flowStagesNode}, {"getFunctionOperator", 0u}, {"buildFunctionCode", 0u},
+        {"flowChildNode", 1u, flowChildNode}, {"flowNodeFromShaderStage", 2u, flowNodeFromShaderStage}, {"getAttributesArray", 0u}, {"getAttributes", 0u},
         {"getVaryings", 0u}, {"getVar", 2u}, {"generateConstStatement", 2u}, {"generateVarStatement", 2u},
         {"generateLetStatement", 2u}, {"getVars", 1u}, {"getUniforms", 0u}, {"getCodes", 1u}, {"getHash", 0u},
-        {"setShaderStage", 1u}, {"getShaderStage", 0u}, {"setBuildStage", 1u}, {"getBuildStage", 0u}, {"buildCode", 0u}}) method(prototype, name, arity, state);
+        {"setShaderStage", 1u}, {"getShaderStage", 0u}, {"setBuildStage", 1u}, {"getBuildStage", 0u}, {"buildCode", 0u}}) method(prototype, entry, state);
     getter(prototype, "subBuild");
-    for (const auto [name, arity] : {
-        std::pair{"addSubBuild", 1u}, {"removeSubBuild", 0u}, {"getClosestSubBuild", 1u}, {"getSubBuildOutput", 1u},
-        {"getSubBuildProperty", 0u}, {"prebuild", 0u}, {"build", 0u}, {"buildAsync", 0u}, {"getNodeUniform", 2u}, {"format", 3u}, {"getSignature", 0u}, {"needsPreviousData", 0u}}) method(prototype, name, arity, state);
+    for (const auto& entry : {
+        BuilderMethod{"addSubBuild", 1u}, {"removeSubBuild", 0u}, {"getClosestSubBuild", 1u}, {"getSubBuildOutput", 1u},
+        {"getSubBuildProperty", 0u}, {"prebuild", 0u, prebuild}, {"build", 0u, build}, {"buildAsync", 0u}, {"getNodeUniform", 2u}, {"format", 3u}, {"getSignature", 0u}, {"needsPreviousData", 0u}}) method(prototype, entry, state);
     constructor.retainForHeapLifetime(); weak = JSWeakValue(constructor); return constructor;
 }
 NodeBuilder::NodeBuilder(JSValue nodeObject, JSValue renderer, JSValue parser) {
