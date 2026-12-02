@@ -1,16 +1,14 @@
 #pragma once
 
+#include "core/JSValue.h"
 #include <optional>
 #include <string>
 #include <vector>
 
-// Native port of examples/jsm/loaders/materialx/MaterialXLog.js from the pinned three.js revision
-// (see upstream.json).
-//
-// The addon is a small diagnostics sink for the MaterialX loader: a table of nine log codes with
-// their severity, and a log that collects entries and filters them by severity. The pinned class
-// exposes errors and warnings through getters; C++ has no getters, so they are plain accessors
-// returning the filtered vector.
+// The loader uses these shared, mutable JavaScript exports. The typed convenience API follows below.
+JSValue nativeMaterialXLogConstructor();
+JSValue nativeMaterialXLogCodes();
+
 namespace MaterialXLogCodes {
 
 struct Code {

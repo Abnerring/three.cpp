@@ -247,9 +247,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 668,
+    "partial-unverified": 669,
     "vulkan-port-pending": 290,
-    "missing": 273,
+    "missing": 272,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -263,8 +263,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 273,
-        "partial-unverified": 203,
+        "missing": 272,
+        "partial-unverified": 204,
         "dependency-unverified": 20
       }
     }
@@ -512,7 +512,7 @@
       "path": "examples/jsm/loaders/materialx",
       "upstreamFiles": 10,
       "moduleCount": 10,
-      "modulesWithCppFiles": 6,
+      "modulesWithCppFiles": 7,
       "verifiedComplete": 0
     },
     {
@@ -29026,11 +29026,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "6f71f43b92dfcf46848f77496294cb7921939c66b6b893ae2dbe6b0eaab3d828",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/loaders/materialx/MaterialXNodeLibrary.h",
+      "implementation": "examples/jsm/loaders/materialx/MaterialXNodeLibrary.cpp",
       "expectedHeader": "examples/jsm/loaders/materialx/MaterialXNodeLibrary.h",
       "expectedImplementation": "examples/jsm/loaders/materialx/MaterialXNodeLibrary.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "partial-static",
       "verification": {

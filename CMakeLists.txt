@@ -675,6 +675,7 @@ if(THREECPP_BUILD_ADDONS)
     examples/jsm/loaders/materialx/MaterialXLog.cpp
     examples/jsm/loaders/materialx/MaterialXNodeInterfaceRegistry.cpp
     examples/jsm/loaders/materialx/MaterialXNodeDefs.cpp
+    examples/jsm/loaders/materialx/MaterialXNodeLibrary.cpp
     examples/jsm/loaders/materialx/MaterialXUtils.cpp
     examples/jsm/loaders/materialx/MaterialXHextile.cpp
     examples/jsm/loaders/materialx/MaterialXInterfaceValidation.cpp

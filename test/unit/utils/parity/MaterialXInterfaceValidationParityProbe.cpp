@@ -1,5 +1,7 @@
 #include "core/JSJSON.h"
 #include "loaders/materialx/MaterialXInterfaceValidation.h"
+#include "loaders/materialx/MaterialXLog.h"
+#include "loaders/materialx/MaterialXNodeLibrary.h"
 #include <iostream>
 #include <stdexcept>
 
@@ -42,7 +44,8 @@ JSValue hydrate(JSValue node, const JSValue& material, const JSValue& trace) {
 JSValue evaluate(const JSValue& input) {
     auto result = JSValue::object();
     auto trace = input.get("trace").toBoolean() ? JSValue::array() : JSValue{};
-    auto entries = JSValue::array();
+    auto log = nativeMaterialXLogConstructor().construct();
+    auto entries = log.get("entries");
     result.set("trace", trace);
     result.set("entries", entries);
     auto sources = JSValue::object();
@@ -57,26 +60,23 @@ JSValue evaluate(const JSValue& input) {
         for (const auto& key : data.keys()) sources.set(key, hydrate(data.get(key), material, trace));
     }
     const auto root = hydrate(input.get("root"), material, trace);
-    auto log = JSValue::object();
-    log.set("entries", entries);
+    const auto originalAdd = log.get("add");
     log.set("add", JSValue::function(+[](const JSValue& self, const Values& args, const Values& captures) -> JSValue {
         if (!self.get("entries").strictEquals(captures[0])) throw std::runtime_error("log receiver");
         if (!captures[1].isUndefined()) append(captures[1], "add " + args[0].get("label").toString());
         if (captures[2].toBoolean()) throw std::runtime_error("log stopped");
-        auto entry = JSValue::object();
-        entry.set("code", args[0].get("label"));
-        entry.set("severity", args[0].get("severity"));
-        entry.set("message", args[1]);
-        if (!args[2].isNull() && !args[2].isUndefined()) entry.set("nodeName", args[2]);
-        append(self.get("entries"), entry);
-        return {};
-    }, {entries, trace, input.get("throwOnAdd")}));
+        if (captures[4].toBoolean() && !args[0].strictEquals(nativeMaterialXLogCodes().get("UNKNOWN_INPUT")))
+            throw std::runtime_error("copied log code");
+        return captures[3].call(self, args);
+    }, {entries, trace, input.get("throwOnAdd"), originalAdd, input.get("replacementCode")}));
     log = traceReads(log, trace, "log");
     auto validator = createStrictInterfaceValidator();
+    auto codes = nativeMaterialXLogCodes();
+    const auto original = codes.get("UNKNOWN_INPUT");
+    if (input.hasOwn("replacementCode")) codes.set("UNKNOWN_INPUT", input.get("replacementCode"));
+    const auto changes = input.get("libraryChanges");
+    auto library = MaterialXNodeLibrary::library();
     if (input.hasOwn("libraryChanges")) {
-        auto library = JSValue::object();
-        validator = createStrictInterfaceValidator(library);
-        auto changes = input.get("libraryChanges");
         for (const auto& key : changes.keys()) library.set(key, changes.get(key));
     }
     try {
@@ -93,12 +93,20 @@ JSValue evaluate(const JSValue& input) {
     } catch (const std::runtime_error& error) {
         result.set("threw", error.what());
     }
+    if (input.hasOwn("libraryChanges")) {
+        for (const auto& key : changes.keys()) library.erase(key);
+    }
+    if (input.hasOwn("replacementCode")) {
+        codes.set("UNKNOWN_INPUT", original);
+        result.set("warnings", log.get("warnings"));
+    }
     return result;
 }
 }
 
 int main() {
     try {
+        const auto library = MaterialXNodeLibrary::library();
         std::string line;
         while (std::getline(std::cin, line)) {
             auto input = nativeJSONParse(line);

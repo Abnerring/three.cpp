@@ -1,4 +1,5 @@
 #include "loaders/materialx/MaterialXInterfaceValidation.h"
+#include "loaders/materialx/MaterialXNodeLibrary.h"
 #include "loaders/materialx/MaterialXLog.h"
 #include "core/JSIterator.h"
 #include <initializer_list>
@@ -15,47 +16,6 @@ void own(JSValue& object, const JSValue& key, const JSValue& value) {
     property.writable = property.enumerable = property.configurable = true;
     property.value = value;
     object.defineProperty(key, property);
-}
-
-// MaterialXNodeLibrary.js dispatches 105 categories at the pinned revision.
-// Validation only tests if the lookup is undefined. An ordinary object also
-// preserves inherited lookups such as "constructor".
-JSValue builtinCategories() {
-    auto library = JSValue::object();
-    for (const auto* name : {
-        "add", "subtract", "multiply", "divide", "modulo", "absval", "sign", "floor", "ceil",
-        "round", "power", "sin", "cos", "tan", "asin", "acos", "atan2", "sqrt", "ln", "exp",
-        "fract", "clamp", "min", "max", "normalize", "magnitude", "dot", "dotproduct",
-        "viewdirection", "crossproduct", "distance", "invert", "transformmatrix", "transformnormal",
-        "transformpoint", "transformvector", "normalmap", "transpose", "determinant", "invertmatrix",
-        "creatematrix", "remap", "range", "open_pbr_anisotropy", "smoothstep", "luminance",
-        "rgbtohsv", "hsvtorgb", "mix", "minus", "difference", "screen", "overlay", "burn", "dodge",
-        "colorcorrect", "unpremult", "combine2", "combine3", "combine4", "ramplr", "ramptb",
-        "ramp4", "ramp_gradient", "ramp", "splitlr", "splittb", "noise2d", "noise3d", "fractal2d",
-        "fractal3d", "cellnoise2d", "cellnoise3d", "randomfloat", "randomcolor", "worleynoise2d",
-        "worleynoise3d", "unifiednoise2d", "unifiednoise3d", "place2d", "safepower", "contrast",
-        "saturate", "extract", "separate2", "separate3", "separate4", "reflect", "refract", "time",
-        "frame", "ifgreater", "ifgreatereq", "ifequal", "rotate2d", "rotate3d", "heighttonormal",
-        "and", "or", "xor", "not", "checkerboard", "circle", "bump", "blackbody",
-    }) own(library, name, true);
-    return library;
-}
-
-JSValue moduleData() {
-    static thread_local JSWeakValue cached;
-    if (auto data = cached.lock(); data && data->isObject()) return *data;
-    auto data = JSValue::object();
-    own(data, "library", builtinCategories());
-    for (const auto& code : {MaterialXLogCodes::UNKNOWN_INPUT, MaterialXLogCodes::TYPE_MISMATCH,
-                             MaterialXLogCodes::INVALID_OUTPUT_CONNECTION}) {
-        auto object = JSValue::object();
-        own(object, "label", code.label);
-        own(object, "severity", code.severity);
-        own(data, code.label, object);
-    }
-    data.retainForHeapLifetime();
-    cached = JSWeakValue(data);
-    return data;
 }
 
 template<class Visitor>
@@ -140,9 +100,9 @@ struct Validator {
     // Obtain the log method before formatting, matching JS argument evaluation
     // when a document getter or a diagnostic handler mutates the log.
     template<class Format>
-    void report(const MaterialXLogCodes::Code& code, const JSValue& parent, Format format) const {
+    void report(const char* code, const JSValue& parent, Format format) const {
         const auto add = log.get("add");
-        add.call(log, {codes.get(code.label), format(), parent.get("name")});
+        add.call(log, {codes.get(code), format(), parent.get("name")});
     }
 
     void connection(const JSValue& input, const JSValue& parent) const {
@@ -156,13 +116,13 @@ struct Validator {
         const auto snippet = formatElement(input, "input",
             {"name", "type", "nodename", "nodegraph", "interfacename", "output", "value"});
         if (input.get("output").toBoolean() && outputType.isNull()) {
-            report(MaterialXLogCodes::INVALID_OUTPUT_CONNECTION, parent, [&] {
+            report("INVALID_OUTPUT_CONNECTION", parent, [&] {
                 return "No output found for port connection: " + snippet;
             });
             return;
         }
         if (!typesCompatible(input.get("type"), outputType)) {
-            report(MaterialXLogCodes::TYPE_MISMATCH, parent, [&] {
+            report("TYPE_MISMATCH", parent, [&] {
                 return "Mismatched types in port connection: " + snippet;
             });
         }
@@ -173,7 +133,7 @@ struct Validator {
         const auto name = child.get("name");
         if (!name.toBoolean()) return;
         if (iface.inputs.get(name).isUndefined()) {
-            report(MaterialXLogCodes::UNKNOWN_INPUT, node, [&] {
+            report("UNKNOWN_INPUT", node, [&] {
                 auto message = "Node interface error: Input '" + name.toString() + "' doesn't match declaration: ";
                 return message + formatNode(node);
             });
@@ -181,7 +141,7 @@ struct Validator {
                    child.get("hasReference").strictEquals(false)) {
             const auto expected = iface.inputs.get(name);
             if (!typesCompatible(expected, child.get("type"))) {
-                report(MaterialXLogCodes::TYPE_MISMATCH, node, [&] {
+                report("TYPE_MISMATCH", node, [&] {
                     auto message = "Input '" + name.toString() + "' type '";
                     message += child.get("type").toString();
                     message += "' doesn't match nodedef type '" + iface.inputs.get(name).toString() + "' on ";
@@ -224,10 +184,10 @@ JSValue createStrictInterfaceValidator(const JSValue& nodeLibrary) {
         const Validator validator{captures[0], captures[1], args.size() > 1 ? args[1] : JSValue{}};
         validator.validate(args.empty() ? JSValue{} : args[0]);
         return {};
-    }, {nodeLibrary, moduleData()}, "validateMaterialXInterfaces", 2, JSValue::ConstructorKind::Callable);
+    }, {nodeLibrary, nativeMaterialXLogCodes()}, "validateMaterialXInterfaces", 2, JSValue::ConstructorKind::Callable);
 }
 
 JSValue createStrictInterfaceValidator() {
-    return createStrictInterfaceValidator(moduleData().get("library"));
+    return createStrictInterfaceValidator(MaterialXNodeLibrary::library());
 }
 }

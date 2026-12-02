@@ -1,3 +1,8 @@
+# 2026-12-03 MaterialX 节点库与共享诊断
+
+- MaterialXNodeLibrary::MtlXLibrary 导出当前运行环境共享的可变注册表。校验器读取这份注册表和 MaterialXLog 的错误码，创建后添加类别或替换错误码也会影响后续诊断。
+- 下一步接入 MaterialXCompileRegistry、MaterialXSurfaceMappings、MaterialXDocument、归档资源和公开 MaterialXLoader。已有真实样本的 XML 树和六边形平铺的 Vulkan 像素作对照，完整材质加载和绘制仍待验收。固定版审计剩余 272 个自有扩展缺对应文件，估算详见 docs/NEXT-STEPS.md。
+
 # 2026-12-03 MaterialX XML 解析、接口验证与六边形平铺
 
 - MaterialX 文本解析使用固定版 Expat 2.11.0。离线配置可用 THREECPP_EXPAT_ARCHIVE 指向原版 tar.xz，CMake 会核对 SHA-256。树遍历、接口校验、材质工具和六边形平铺节点的固定版差分通过。真实 .mtlx 样本也核对了元素与回调顺序。

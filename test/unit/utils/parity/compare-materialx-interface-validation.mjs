@@ -9,7 +9,7 @@ const lock = JSON.parse(readFileSync(new URL('../../../../upstream.json', import
 assert.equal(execFileSync('git', ['-C', upstream, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), lock.commit);
 const load = name => import(pathToFileURL(path.resolve(upstream, 'examples/jsm/loaders/materialx', name + '.js')));
 const { createStrictInterfaceValidator } = await load('MaterialXInterfaceValidation');
-const { MaterialXLog } = await load('MaterialXLog');
+const { MaterialXLog, MaterialXLogCodes } = await load('MaterialXLog');
 const { MtlXLibrary } = await load('MaterialXNodeLibrary');
 const { default: registry } = await load('MaterialXNodeInterfaceRegistry');
 
@@ -85,7 +85,9 @@ for (const value of [null, false, 0, {}, 'yes']) {
     add({element:'custom', children:[wire()]}, {sources, libraryChanges: { custom:value }});
 }
 
-function expected({ root, sources = {}, trace: wantsTrace, throwOnAdd, libraryChanges, factory }) {
+add(destination([pin('unknown', 'float')]), { replacementCode: { label: 'custom-unknown', severity: 'warning' } });
+
+function expected({ root, sources = {}, trace: wantsTrace, throwOnAdd, libraryChanges, factory, replacementCode }) {
     const trace = wantsTrace ? [] : undefined;
     function traceReads(target, label) {
         if (!trace) return target;
@@ -123,10 +125,13 @@ function expected({ root, sources = {}, trace: wantsTrace, throwOnAdd, libraryCh
         assert.equal(this.entries, entries);
         trace?.push('add ' + code.label);
         if (throwOnAdd) throw new Error('log stopped');
+        if (replacementCode) assert.equal(code, MaterialXLogCodes.UNKNOWN_INPUT);
         MaterialXLog.prototype.add.call(this, code, message, nodeName);
     };
     const log = traceReads(realLog, 'log');
     const validate = createStrictInterfaceValidator();
+    const original = MaterialXLogCodes.UNKNOWN_INPUT;
+    if (replacementCode) MaterialXLogCodes.UNKNOWN_INPUT = replacementCode;
     // Each fixture uses fresh, previously unknown keys when changing the upstream library.
     if (libraryChanges) Object.assign(MtlXLibrary, libraryChanges);
     try {
@@ -141,6 +146,10 @@ function expected({ root, sources = {}, trace: wantsTrace, throwOnAdd, libraryCh
         result.threw = e instanceof TypeError ? 'TypeError' : e.message;
     } finally {
         for (const name of Object.keys(libraryChanges ?? {})) delete MtlXLibrary[name];
+        if (replacementCode) {
+            MaterialXLogCodes.UNKNOWN_INPUT = original;
+            result.warnings = log.warnings;
+        }
     }
     return result;
 }
