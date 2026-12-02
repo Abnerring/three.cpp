@@ -256,9 +256,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 686,
+    "partial-unverified": 688,
     "vulkan-port-pending": 290,
-    "missing": 255,
+    "missing": 253,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -272,8 +272,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 255,
-        "partial-unverified": 221,
+        "missing": 253,
+        "partial-unverified": 223,
         "dependency-unverified": 20
       }
     }
@@ -647,7 +647,7 @@
       "path": "examples/jsm/tsl/lighting",
       "upstreamFiles": 3,
       "moduleCount": 3,
-      "modulesWithCppFiles": 0,
+      "modulesWithCppFiles": 2,
       "verifiedComplete": 0
     },
     {
@@ -34778,11 +34778,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "39ca7052f608ca470a5ebdaee8fbdfff2f4497fd3d8596e5721e2255205547f9",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/tsl/lighting/DynamicLightsNode.h",
+      "implementation": "examples/jsm/tsl/lighting/DynamicLightsNode.cpp",
       "expectedHeader": "examples/jsm/tsl/lighting/DynamicLightsNode.h",
       "expectedImplementation": "examples/jsm/tsl/lighting/DynamicLightsNode.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -34805,11 +34805,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "c19ad9b778579244540a4827ad65b894ecc34614dd00606396d25463e9051364",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/tsl/lighting/LightProbeGridNode.h",
+      "implementation": "examples/jsm/tsl/lighting/LightProbeGridNode.cpp",
       "expectedHeader": "examples/jsm/tsl/lighting/LightProbeGridNode.h",
       "expectedImplementation": "examples/jsm/tsl/lighting/LightProbeGridNode.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
