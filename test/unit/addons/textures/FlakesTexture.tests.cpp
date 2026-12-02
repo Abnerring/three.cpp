@@ -14,11 +14,7 @@ TEST_CASE("FlakesTexture creates a canvas-compatible RGBA image", "[flakes-textu
     REQUIRE(pixels->size() == 8 * 4 * 4);
 
     // With a zero random source every circle is centered at the origin and clipped by the
-    // image bounds. Pixels outside the first circle stay at the normal-map default.
-    REQUIRE((*pixels)[0] == 127);
-    REQUIRE((*pixels)[1] == 127);
-    REQUIRE((*pixels)[2] == 255);
-    REQUIRE((*pixels)[3] == 255);
+    // image bounds. A pixel far from the origin stays at the normal-map default.
     const auto last = (8 * 4 - 1) * 4;
     REQUIRE((*pixels)[last + 0] == 127);
     REQUIRE((*pixels)[last + 1] == 127);

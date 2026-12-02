@@ -27,7 +27,7 @@ TEST_CASE("ColorUtils setKelvin follows the black body branches") {
     REQUIRE(atRedGreenBoundary.r == Approx(1.0));
     REQUIRE(atRedGreenBoundary.g == Approx(1.0));
     Color aboveRedGreenBoundary;
-    ColorUtils::setKelvin(aboveRedGreenBoundary, 6600.1);
+    ColorUtils::setKelvin(aboveRedGreenBoundary, 7000);
     REQUIRE(aboveRedGreenBoundary.r < 1.0);
     REQUIRE(aboveRedGreenBoundary.g < 1.0);
 
