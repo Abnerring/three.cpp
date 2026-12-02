@@ -1,5 +1,11 @@
 #include "lights/webgpu/ProjectorLight.h"
+#include "lights/webgpu/SpotLightClass.h"
 #include <stdexcept>
+
+JSValue nativeProjectorLightConstructor() {
+    static thread_local JSWeakValue cached;
+    return WebGPULightDetail::spotLightClass(cached, "ProjectorLight", "aspect");
+}
 void ProjectorLight::registerNode(const JSValue& nodeClass) { registerNodeFor("ProjectorLight", nodeClass); }
 JSValue ProjectorLight::getLightNode() const { auto node = registeredNodeFor("ProjectorLight"); return node ? *node : SpotLight::getLightNode(); }
 ProjectorLight& ProjectorLight::copy(const Object3D& source, bool recursive) {

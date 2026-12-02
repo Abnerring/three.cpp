@@ -5,6 +5,7 @@
 #include "core/RenderTarget.h"
 #include "core/RenderTarget3D.h"
 #include "geometries/PlaneGeometry.h"
+#include "materials/MeshBasicMaterial.h"
 #include "materials/nodes/MeshBasicNodeMaterial.h"
 #include "math/Color.h"
 #include "math/Vector4.h"
@@ -17,6 +18,7 @@
 #include "nodes/accessors/StorageTextureNode.h"
 #include "nodes/accessors/Texture3DNode.h"
 #include "nodes/accessors/TextureNode.h"
+#include "nodes/functions/BSDF/DFGLUT.h"
 #include "nodes/core/IndexNode.h"
 #include "nodes/core/MRTNode.h"
 #include "nodes/core/PropertyNode.h"
@@ -166,6 +168,20 @@ void runCustomSort(WebGPURenderer& renderer, const JSValue& camera) {
     expectOrder(green, red);
     renderer.setTransparentSort(nullptr);
     expectOrder(green, green);
+}
+
+void runBasicMaterial(WebGPURenderer& renderer, const JSValue& camera) {
+    const auto material = nativeMeshBasicMaterialConstructor().construct();
+    const auto geometry = nativePlaneGeometryConstructor().construct({1, 1});
+    const auto mesh = nativeMeshConstructor().construct({geometry, material});
+    const auto scene = nativeSceneConstructor().construct();
+    call(scene, "add", {mesh});
+    call(material.get("color"), "setRGB", {1, 0, 0});
+    renderer.render(scene, camera);
+    expectPixel(renderer.vulkanBackend().readPixels(), size / 2, red, "MeshBasicMaterial");
+    call(material.get("color"), "setRGB", {0, 1, 0});
+    renderer.render(scene, camera);
+    expectPixel(renderer.vulkanBackend().readPixels(), size / 2, green, "Updated MeshBasicMaterial");
 }
 
 void runPositionNode(WebGPURenderer& renderer, const JSValue& camera) {
@@ -483,6 +499,61 @@ void runTextureLoad(WebGPURenderer& renderer, const JSValue& camera) {
     load.set("value", makeImage(blue, magenta));
     renderer.render(scene, camera);
     expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, magenta, "textureLoad after replacing its texture");
+}
+
+void runSampledDataFormats(WebGPURenderer& renderer, const JSValue& camera) {
+    // Read halfway between two texels using the same filters as the DFG lookup texture.
+    const auto uv = nativeTSLBaseBinding("vec2").call({}, {.5, .5});
+    const auto vec4 = nativeTSLBaseBinding("vec4");
+    struct Case {
+        const char* name;
+        const char* array;
+        double format, type;
+        std::vector<double> components;
+        RGB expected;
+    };
+    const std::vector<Case> cases{
+        {"RG16F linear", "Uint16Array", RGFormat, HalfFloatType, {0xb800, 0x3400, 0x3c00, 0x3a00}, {64, 128, 255}},
+        {"RGBA16F linear", "Uint16Array", RGBAFormat, HalfFloatType,
+         {0xb800, 0x3400, 0x3000, 0x3400, 0x3c00, 0x3a00, 0x3600, 0x3800}, {64, 128, 96}},
+        {"R16F linear", "Uint16Array", RedFormat, HalfFloatType, {0x3800, 0x3c00}, {191, 191, 191}},
+        {"RG8 linear", "Uint8Array", RGFormat, UnsignedByteType, {16, 128, 64, 192}, {40, 160, 255}},
+        // The backend lacks float32-filterable, so filtered sample() reads the second texel.
+        {"RG32F unfilterable", "Float32Array", RGFormat, FloatType, {0, 0, .75, .25}, {191, 64, 255}},
+    };
+    for (const auto& row : cases) {
+        // Use a view into a larger array so an upload that ignores byteOffset reads the guard word.
+        auto backing = nativeGlobalBinding(row.array).construct({double(row.components.size() + 1)});
+        for (std::size_t i = 0; i < row.components.size(); ++i)
+            backing.set(JSValue(double(i + 1)), row.components[i]);
+        const auto data = call(backing, "subarray", {1});
+        auto image = nativeDataTextureConstructor().construct({data, 2, 1, row.format, row.type});
+        image.set("minFilter", LinearFilter);
+        image.set("magFilter", LinearFilter);
+        image.set("needsUpdate", true);
+        const auto sample = nativeTextureNodeBinding("texture").call({}, {image, uv});
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        // Read alpha as a color channel. TSL treats RedFormat as a scalar, so each swizzle returns R.
+        material.set("fragmentNode", vec4.call({}, {sample.get("r"), sample.get("g"), sample.get("a"), 1}));
+        renderer.render(textureScene(material), camera);
+        expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, row.expected, row.name, 1);
+        if (row.format == RGBAFormat) {
+            material.set("fragmentNode", vec4.call({}, {sample.get("rgb"), 1}));
+            material.set("needsUpdate", true);
+            renderer.render(textureScene(material), camera);
+            expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, {64, 128, 64}, "RGBA16F blue component", 1);
+        }
+    }
+    // First texel of the pinned 16x16 lookup table contains half words 0x30b5 and 0x3ad1.
+    const auto firstCenter = nativeTSLBaseBinding("float").call({}, {0.5 / 16});
+    auto parameters = JSValue::object();
+    parameters.set("roughness", firstCenter);
+    parameters.set("dotNV", firstCenter);
+    const auto dfg = nativeDFGLUT().call({}, {parameters});
+    auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+    material.set("fragmentNode", vec4.call({}, {dfg, 0, 1}));
+    renderer.render(textureScene(material), camera);
+    expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, {38, 217, 0}, "Pinned physical DFG lookup", 1);
 }
 
 void runComputeTexture(WebGPURenderer& renderer, const JSValue& camera) {
@@ -3040,11 +3111,13 @@ void run(bool validation) {
     expectPixel(pixels, 7, red, "Moved first mesh only");
     expectPixel(pixels, 20, green, "Overlap with second mesh in front");
 
+    runBasicMaterial(renderer, camera);
     runCustomSort(renderer, camera);
     runPositionNode(renderer, camera);
     runArrayCamera(renderer, camera);
     runTextureMap(renderer, camera);
     runTextureLoad(renderer, camera);
+    runSampledDataFormats(renderer, camera);
     runComputeTexture(renderer, camera);
     runComputeTextureMipmaps(renderer, camera);
     runExplicitStorageMipLevels(renderer, camera);

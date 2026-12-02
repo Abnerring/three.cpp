@@ -1002,7 +1002,7 @@
       "path": "src/renderers/common/nodes",
       "upstreamFiles": 9,
       "moduleCount": 9,
-      "modulesWithCppFiles": 3,
+      "modulesWithCppFiles": 4,
       "verifiedComplete": 0
     },
     {
@@ -1072,7 +1072,7 @@
       "path": "src/renderers/webgpu/nodes",
       "upstreamFiles": 5,
       "moduleCount": 5,
-      "modulesWithCppFiles": 3,
+      "modulesWithCppFiles": 4,
       "verifiedComplete": 0
     },
     {
@@ -15735,8 +15735,8 @@
       "scope": "src",
       "kind": "core",
       "upstreamSha256": "82a7886703cf4b8e170debbc9554ae94d7bdc0d50d8bfda265fafbd491cd1d8a",
-      "header": null,
-      "implementation": null,
+      "header": "src/renderers/common/nodes/NodeLibrary.h",
+      "implementation": "src/renderers/common/nodes/NodeLibrary.cpp",
       "expectedHeader": "src/renderers/common/nodes/NodeLibrary.h",
       "expectedImplementation": "src/renderers/common/nodes/NodeLibrary.cpp",
       "status": "vulkan-port-pending",
@@ -21426,8 +21426,8 @@
       "scope": "src",
       "kind": "core",
       "upstreamSha256": "9d2bebed7375a8a210b3de31b8a4d8aa6493cd29daf9cb32107162363b6e8cec",
-      "header": null,
-      "implementation": null,
+      "header": "src/renderers/webgpu/nodes/StandardNodeLibrary.h",
+      "implementation": "src/renderers/webgpu/nodes/StandardNodeLibrary.cpp",
       "expectedHeader": "src/renderers/webgpu/nodes/StandardNodeLibrary.h",
       "expectedImplementation": "src/renderers/webgpu/nodes/StandardNodeLibrary.cpp",
       "status": "vulkan-port-pending",

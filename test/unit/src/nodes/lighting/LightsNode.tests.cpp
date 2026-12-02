@@ -1,4 +1,27 @@
 #include "nodes/lighting/LightsNode.h"
+#include "core/JSMap.h"
+#include "constants.h"
+#include "lights/AmbientLight.h"
+#include "lights/DirectionalLight.h"
+#include "lights/HemisphereLight.h"
+#include "lights/PointLight.h"
+#include "lights/SpotLight.h"
+#include "lights/webgpu/IESSpotLight.h"
+#include "lights/webgpu/ProjectorLight.h"
+#include "loaders/ObjectLoader.h"
+#include "materials/nodes/MeshBasicNodeMaterial.h"
+#include "nodes/display/ToneMappingFunctions.h"
+#include "nodes/lighting/PointLightNode.h"
+#include "nodes/lighting/DirectionalLightNode.h"
+#include "nodes/lighting/RectAreaLightNode.h"
+#include "nodes/lighting/SpotLightNode.h"
+#include "nodes/lighting/AmbientLightNode.h"
+#include "nodes/lighting/HemisphereLightNode.h"
+#include "nodes/lighting/LightProbeNode.h"
+#include "nodes/lighting/IESSpotLightNode.h"
+#include "nodes/lighting/ProjectorLightNode.h"
+#include "renderers/common/nodes/NodeLibrary.h"
+#include "renderers/webgpu/nodes/StandardNodeLibrary.h"
 
 #include "nodes/core/Node.h"
 #include "nodes/tsl/TSLBase.h"
@@ -138,4 +161,86 @@ TEST_CASE("LightsNode module factory builds a node with the given lights") {
     // With no argument the source defaults to an empty array.
     const auto empty = factory.call({}, {});
     REQUIRE(empty.get("getLights").call(empty, {}).length() == 0);
+}
+
+TEST_CASE("StandardNodeLibrary registers canonical light constructors and shares analytic nodes across builders", "[node-library]") {
+    // Register onto prototypes, including lights constructed before the module loads.
+    const auto ambient = nativeAmbientLightConstructor().construct();
+    const auto standardClass = nativeStandardNodeLibraryConstructor();
+    const auto standard = standardClass.construct();
+    REQUIRE(standard.instanceOf(nativeNodeLibraryConstructor()));
+    REQUIRE(AmbientLight().getLightNode().sameValue(nativeAmbientLightNodeConstructor()));
+    REQUIRE(IESSpotLight().getLightNode().sameValue(nativeIESSpotLightNodeConstructor()));
+    for (const auto& [light, node] : std::initializer_list<std::pair<JSValue, JSValue>>{
+        {nativePointLightConstructor(), nativePointLightNodeConstructor()},
+        {nativeDirectionalLightConstructor(), nativeDirectionalLightNodeConstructor()},
+        {nativeObjectLoaderBinding("RectAreaLight"), nativeRectAreaLightNodeConstructor()},
+        {nativeSpotLightConstructor(), nativeSpotLightNodeConstructor()},
+        {nativeAmbientLightConstructor(), nativeAmbientLightNodeConstructor()},
+        {nativeHemisphereLightConstructor(), nativeHemisphereLightNodeConstructor()},
+        {nativeObjectLoaderBinding("LightProbe"), nativeLightProbeNodeConstructor()},
+        {nativeIESSpotLightConstructor(), nativeIESSpotLightNodeConstructor()},
+        {nativeProjectorLightConstructor(), nativeProjectorLightNodeConstructor()},
+    }) {
+        CAPTURE(light.get("name").toString());
+        REQUIRE(light.get("prototype").get("_lightNode").sameValue(node));
+        REQUIRE(light.construct().get("_lightNode").sameValue(node));
+    }
+
+    auto lightList = JSValue::array();
+    lightList.set(JSValue(0), ambient);
+    auto group = nativeLightsFactory().call({}, {lightList});
+    auto build = [&](const JSValue& lights, const JSValue& builder) {
+        const auto result = lights.get("getLightNodes").call(lights, {builder});
+        REQUIRE(result.length() == 1);
+        return result.get("0");
+    };
+    const auto builder = makeBuilder(JSValue::object());
+    const auto first = build(group, builder);
+    REQUIRE(first.instanceOf(nativeAmbientLightNodeConstructor()));
+    REQUIRE(first.get("light").sameValue(ambient));
+    REQUIRE(build(group, builder).sameValue(first));
+    ambient.collectGarbage();
+    const auto nextGroup = nativeLightsFactory().call({}, {lightList});
+    REQUIRE(build(nextGroup, makeBuilder(JSValue::object())).sameValue(first));
+    auto otherList = JSValue::array();
+    otherList.set(JSValue(0), nativeAmbientLightConstructor().construct());
+    REQUIRE_FALSE(build(nativeLightsFactory().call({}, {otherList}), makeBuilder(JSValue::object())).sameValue(first));
+
+    // New libraries must leave custom registrations made after the module import intact.
+    const auto klass = nativeAmbientLightConstructor();
+    const auto proto = klass.get("prototype");
+    struct Restore { JSValue proto, node; ~Restore() { proto.set("_lightNode", node); } } restore{proto, first.get("constructor")};
+    AmbientLight::registerNode(nativePointLightNodeConstructor());
+    standardClass.construct();
+    REQUIRE(ambient.get("_lightNode").sameValue(nativePointLightNodeConstructor()));
+    REQUIRE(build(nextGroup, makeBuilder(JSValue::object())).sameValue(first));
+}
+
+TEST_CASE("StandardNodeLibrary maps materials and tone mapping through per-instance maps", "[node-library]") {
+    auto standard = nativeStandardNodeLibraryConstructor().construct();
+    auto base = nativeNodeLibraryConstructor().construct();
+    REQUIRE(JSMap(standard.get("materialNodes")).size() == 13);
+    REQUIRE(JSMap(standard.get("toneMappingNodes")).size() == 6);
+    REQUIRE(JSMap(base.get("materialNodes")).size() == 0);
+    REQUIRE(JSMap(base.get("toneMappingNodes")).size() == 0);
+    auto materialClass = nativeMeshBasicNodeMaterialConstructor();
+    REQUIRE(standard.get("getMaterialNodeClass").call(standard, {"MeshBasicMaterial"}).sameValue(materialClass));
+    REQUIRE(standard.get("getToneMappingFunction").call(standard, {AgXToneMapping}).sameValue(nativeToneMappingFunctionsBinding("agxToneMapping")));
+    REQUIRE(standard.get("getToneMappingFunction").call(standard, {NoToneMapping}).isNull());
+
+    auto inherited = JSValue::object();
+    inherited.set("inheritedField", 9);
+    auto material = JSValue::object(inherited);
+    material.set("type", "MeshBasicMaterial");
+    auto color = JSValue::object();
+    material.set("color", color);
+    const auto converted = standard.get("fromMaterial").call(standard, {material});
+    REQUIRE(converted.instanceOf(materialClass));
+    REQUIRE(converted.get("color").sameValue(color));
+    REQUIRE(converted.get("inheritedField").strictEquals(9));
+    REQUIRE(standard.get("fromMaterial").call(standard, {converted}).sameValue(converted));
+    REQUIRE(base.get("fromMaterial").call(base, {material}).isNull());
+    base.get("addMaterial").call(base, {materialClass, "MeshBasicMaterial"});
+    REQUIRE(base.get("fromMaterial").call(base, {material}).instanceOf(materialClass));
 }

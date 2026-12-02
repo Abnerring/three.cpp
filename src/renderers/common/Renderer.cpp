@@ -23,7 +23,6 @@
 #include "nodes/core/UniformNode.h"
 #include "nodes/display/RenderOutputNode.h"
 #include "nodes/display/ScreenNode.h"
-#include "nodes/display/ToneMappingFunctions.h"
 #include "nodes/lighting/LightsNode.h"
 #include "renderers/common/Animation.h"
 #include "renderers/common/CanvasTarget.h"
@@ -36,6 +35,7 @@
 #include "renderers/common/QuadMesh.h"
 #include "renderers/common/RenderLists.h"
 #include "renderers/common/RendererComputeProgram.h"
+#include "renderers/common/nodes/NodeLibrary.h"
 #include "renderers/common/XRManager.h"
 #include "renderers/vulkan/VulkanCompute.h"
 #include "renderers/vulkan/VulkanNodeRender.h"
@@ -1013,9 +1013,6 @@ struct Renderer::State {
         const auto group = item.get("group");
         const Args callback{renderer, scene, camera, geometry, material, group};
         call(object, "onBeforeRender", callback);
-        if (!material.get("isNodeMaterial").strictEquals(true))
-            throw std::logic_error("Vulkan node drawing requires a node material");
-
         const auto range = geometry.get("drawRange");
         const auto index = geometry.get("index");
         const auto position = geometry.get("attributes").get("position");
@@ -1751,20 +1748,7 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     object_.set("toneMappingExposure", 1);
     xr = nativeXRManagerConstructor().construct({object_, parameters.multiview});
     object_.set("xr", xr);
-    auto library = JSValue::object();
-    library.set("getToneMappingFunction", JSValue::function(+[](const JSValue&, const Args& args, const Args&) -> JSValue {
-        const auto mode = argument(args, 0);
-        for (const auto& [id, name] : {std::pair{LinearToneMapping, "linearToneMapping"},
-             {ReinhardToneMapping, "reinhardToneMapping"}, {CineonToneMapping, "cineonToneMapping"},
-             {ACESFilmicToneMapping, "acesFilmicToneMapping"}, {AgXToneMapping, "agxToneMapping"}, {NeutralToneMapping, "neutralToneMapping"}})
-            if (mode.strictEquals(id)) return nativeToneMappingFunctionsBinding(name);
-        return nullptr;
-    }, {}, "getToneMappingFunction", 1));
-    library.set("fromMaterial", JSValue::function(+[](const JSValue&, const Args& args, const Args&) -> JSValue {
-        const auto material = argument(args, 0);
-        return material.isObject() && material.get("isNodeMaterial").toBoolean() ? material : JSValue(nullptr);
-    }, {}, "fromMaterial", 1));
-    object_.set("library", library);
+    object_.set("library", nativeNodeLibraryConstructor().construct());
     auto lighting = JSValue::object();
     lighting.set("enabled", true);
     lighting.set("getNode", JSValue::function(+[](const JSValue&, const Args&, const Args&) -> JSValue {

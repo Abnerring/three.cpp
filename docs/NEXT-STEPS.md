@@ -12,7 +12,7 @@
 | `src` | 755 | 0（非渲染器） | 465 | 290 个渲染器模块 |
 | `examples/jsm` | 496 | 268 | 208 | 20 个第三方依赖模块 |
 
-审计把全部 290 个 `src/renderers` 模块列为 `vulkan-port-pending`。其中 209 个已有同路径 C++ 文件，81 个未发现同路径文件，部分功能由共享 Vulkan 后端承担。20 个 `examples/jsm/libs` 模块单独接受依赖验收。文件清单衡量的是源码对应关系，公开 API、差分、GPU 实测和平台验收的覆盖范围见 `docs/VALIDATION.md`。
+审计把全部 290 个 `src/renderers` 模块列为 `vulkan-port-pending`。其中 211 个已有同路径 C++ 文件，79 个未发现同路径文件，部分功能由共享 Vulkan 后端承担。20 个 `examples/jsm/libs` 模块单独接受依赖验收。文件清单衡量的是源码对应关系，公开 API、差分、GPU 实测和平台验收的覆盖范围见 `docs/VALIDATION.md`。
 
 2026-11-06 的 `a25f6376` 与本轮清单中的 1,251 个源码路径及其 SHA-256 逐项相同。按这份固定清单检查 Git 文件树，11 月 6 日缺 322 个自有扩展，到 12 月 3 日的 `152ca37f` 缺 272 个。本轮补入 MaterialXArchive、MaterialXDocument、MaterialXSurfaceMappings 和 MaterialXCompileRegistry 后降至 268 个。现有缺口集中在 `tsl`（57 个）、`inspector`（41 个）、`generators` 和 `misc`（各 15 个）。
 

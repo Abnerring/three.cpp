@@ -112,8 +112,7 @@ bool usesTextureLoad(const JSValue& builder, const JSValue& texture) {
     // The backend does not expose WebGPU's optional float32-filterable feature.
     const bool comparison = supportsTextureComparison(builder, texture);
     if (texture.get("type").strictEquals(FloatType) &&
-        (texture.get("isStorageTexture").strictEquals(true) || texture.get("isFramebufferTexture").strictEquals(true) ||
-         (isDepthTexture(texture) && !comparison)))
+        !comparison)
         return true;
     return !comparison && texture.get("minFilter").strictEquals(NearestFilter) &&
         texture.get("magFilter").strictEquals(NearestFilter);
@@ -159,12 +158,13 @@ std::string_view requireTexture(const JSValue& builder, const JSValue& texture, 
     const auto dimension = textureDimension(texture);
     const bool renderTargetTexture = texture.get("isRenderTargetTexture").strictEquals(true);
     if (texture.get("isFramebufferTexture").strictEquals(true) && dimension == TextureDimension::TwoD) return {};
-    // The linear output buffer is a filterable rgba16float attachment. Like
-    // rgba8unorm, its sampled WGSL component type is f32.
-    if (renderTargetTexture && texture.get("type").strictEquals(HalfFloatType) && texture.get("format").strictEquals(RGBAFormat)) return {};
-    if ((dimension != TextureDimension::TwoD && !renderTargetTexture) ||
-        !texture.get("type").strictEquals(UnsignedByteType) || !texture.get("format").strictEquals(RGBAFormat))
-        throw std::invalid_argument("WGSLNodeBuilder: expected RGBA8 for a sampled color texture");
+    if (dimension != TextureDimension::TwoD && !renderTargetTexture)
+        throw std::invalid_argument("WGSLNodeBuilder: ordinary sampled color textures must be 2D");
+    const auto type = texture.get("type");
+    const auto format = texture.get("format");
+    if (!(type.strictEquals(UnsignedByteType) || type.strictEquals(HalfFloatType) || type.strictEquals(FloatType)) ||
+        !(format.strictEquals(RedFormat) || format.strictEquals(RGFormat) || format.strictEquals(RGBAFormat)))
+        throw std::invalid_argument("WGSLNodeBuilder: unsupported sampled color texture format or type");
     return {};
 }
 

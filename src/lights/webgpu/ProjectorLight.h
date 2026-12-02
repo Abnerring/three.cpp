@@ -1,5 +1,6 @@
 #pragma once
 #include "lights/SpotLight.h"
+JSValue nativeProjectorLightConstructor();
 class ProjectorLight : public SpotLight {
   public:
     std::optional<double> aspect;

@@ -1,11 +1,59 @@
 #include "lights/Light.h"
-#include <unordered_map>
+#include "core/JSMap.h"
+#include "lights/AmbientLight.h"
+#include "lights/DirectionalLight.h"
+#include "lights/HemisphereLight.h"
+#include "lights/PointLight.h"
+#include "lights/SpotLight.h"
+#include "lights/webgpu/IESSpotLight.h"
+#include "lights/webgpu/ProjectorLight.h"
+#include "loaders/ObjectLoader.h"
 #include <stdexcept>
 
-namespace { std::unordered_map<std::string, JSValue>& nodeClasses() { static std::unordered_map<std::string, JSValue> values; return values; } }
+namespace {
+JSValue lightClass(const std::string& name) {
+    if (name == "RectAreaLight" || name == "LightProbe") return nativeObjectLoaderBinding(name);
+    using Constructor = JSValue (*)();
+    static constexpr std::pair<const char*, Constructor> classes[] = {
+        {"Light", nativeLightConstructor},
+        {"AmbientLight", nativeAmbientLightConstructor},
+        {"DirectionalLight", nativeDirectionalLightConstructor},
+        {"HemisphereLight", nativeHemisphereLightConstructor},
+        {"PointLight", nativePointLightConstructor},
+        {"SpotLight", nativeSpotLightConstructor},
+        {"IESSpotLight", nativeIESSpotLightConstructor},
+        {"ProjectorLight", nativeProjectorLightConstructor},
+    };
+    for (const auto& [key, constructor] : classes) if (name == key) return constructor();
+    return {};
+}
+// Native subclasses may use the protected hook without supplying a managed constructor.
+JSMap customLightNodes() {
+    static thread_local JSWeakValue cached;
+    if (auto map = cached.lock(); map && map->isObject()) return JSMap(*map);
+    auto map = createNativeMap();
+    map.retainForHeapLifetime();
+    cached = JSWeakValue(map);
+    return JSMap(map);
+}
+} // namespace
 Light::Light(const Color& color, double intensity) : color(color), intensity(intensity) { isLight = true; type = "Light"; }
-void Light::registerNodeFor(const std::string& className, const JSValue& nodeClass) { nodeClasses().insert_or_assign(className, nodeClass); }
-std::optional<JSValue> Light::registeredNodeFor(const std::string& className) { const auto& values = nodeClasses(); const auto found = values.find(className); return found == values.end() ? std::nullopt : std::optional<JSValue>(found->second); }
+void Light::registerNodeFor(const std::string& className, const JSValue& nodeClass) {
+    const auto ctor = lightClass(className);
+    if (ctor.isUndefined()) customLightNodes().set(className, nodeClass);
+    else ctor.get("registerNode").call(ctor, {nodeClass});
+}
+std::optional<JSValue> Light::registeredNodeFor(const std::string& className) {
+    const auto ctor = lightClass(className);
+    if (!ctor.isUndefined()) {
+        const auto prototype = ctor.get("prototype");
+        if (prototype.has("_lightNode")) return prototype.get("_lightNode");
+    } else {
+        const auto nodes = customLightNodes();
+        if (nodes.has(className)) return nodes.get(className);
+    }
+    return std::nullopt;
+}
 void Light::registerNode(const JSValue& nodeClass) { registerNodeFor("Light", nodeClass); }
 JSValue Light::getLightNode() const { return registeredNodeFor("Light").value_or(JSValue()); }
 Light& Light::copy(const Object3D& source, bool recursive) {

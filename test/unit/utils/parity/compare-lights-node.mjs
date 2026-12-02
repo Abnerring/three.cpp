@@ -9,6 +9,11 @@ assert.equal(execFileSync('git', [ '-C', upstream, 'rev-parse', 'HEAD' ], { enco
 const mod = await import(pathToFileURL(path.join(upstream, 'src/nodes/lighting/LightsNode.js')).href);
 const LightsNode = mod.default;
 const lights = mod.lights;
+const fromSource = name => import(pathToFileURL(path.join(upstream, 'src', name)).href);
+const {default: StandardNodeLibrary} = await fromSource('renderers/webgpu/nodes/StandardNodeLibrary.js');
+const {AmbientLight} = await fromSource('lights/AmbientLight.js');
+const tones = await fromSource('nodes/display/ToneMappingFunctions.js');
+const library = new StandardNodeLibrary();
 
 // The same stand-ins the probe builds: a builder that answers one persistent data object and an empty
 // material lighting list, and lights that are already nodes so no light node class is constructed.
@@ -39,8 +44,19 @@ const lightNodes = hashNode.getLightNodes(builder);
 
 const built = lights(list);
 const empty = lights();
+const ambient = new AmbientLight(), lighting = lights([ambient]);
+const freshBuilder = () => makeBuilder({});
+const first = lighting.getLightNodes(freshBuilder())[0];
+const previous = { isAnalyticLightNode:true, light:{ id:String(ambient.id) } };
+const withPrevious = () => lighting.setupLightsNode(makeBuilder({ lightNodes:[previous] }))[0];
+const mismatchedId = withPrevious() === first;
+previous.light.id = ambient.id;
 
 const expected = {
+  standardMaterials: [...library.materialNodes].map(([key,value]) => [key,value.name]),
+  standardTones: [...library.toneMappingNodes].map(([key,value]) => [key,Object.keys(tones).find(k => tones[k] === value)]),
+  registration: [first.constructor.name,first.light === ambient,lights([ambient]).getLightNodes(freshBuilder())[0] === first,
+    mismatchedId,withPrevious() === previous],
   name: LightsNode.name,
   length: LightsNode.length,
   staticType: LightsNode.type,

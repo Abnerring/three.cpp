@@ -1,4 +1,5 @@
 #include "renderers/webgpu/WebGPURenderer.h"
+#include "renderers/webgpu/nodes/StandardNodeLibrary.h"
 
 WebGPURenderer::WebGPURenderer()
     : WebGPURenderer([] {
@@ -8,7 +9,11 @@ WebGPURenderer::WebGPURenderer()
       }()) {}
 
 WebGPURenderer::WebGPURenderer(const VulkanRendererParameters& parameters)
-    : Renderer(parameters, true) {}
+    : Renderer(parameters, true) {
+    object().set("library", nativeStandardNodeLibraryConstructor().construct());
+}
 
 WebGPURenderer::WebGPURenderer(VulkanRenderer& backend)
-    : Renderer(backend, true) {}
+    : Renderer(backend, true) {
+    object().set("library", nativeStandardNodeLibraryConstructor().construct());
+}

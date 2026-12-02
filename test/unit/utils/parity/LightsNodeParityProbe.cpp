@@ -1,6 +1,10 @@
 #include "nodes/lighting/LightsNode.h"
 
 #include "core/JSValue.h"
+#include "core/JSIterator.h"
+#include "lights/AmbientLight.h"
+#include "nodes/display/ToneMappingFunctions.h"
+#include "renderers/webgpu/nodes/StandardNodeLibrary.h"
 #include "nodes/core/Node.h"
 
 #include <iostream>
@@ -79,6 +83,45 @@ int main() {
         const auto empty = factory.call({}, {});
 
         auto output = JSValue::object(nullptr);
+        auto library = nativeStandardNodeLibraryConstructor().construct();
+        auto tones = nativeToneMappingFunctions();
+        for (const auto& [mapName, field] : {std::pair{"materialNodes", "standardMaterials"}, {"toneMappingNodes", "standardTones"}}) {
+            auto table = JSValue::array();
+            auto iterator = getJSIterator(library.get(mapName));
+            while (const auto entry = stepJSIterator(iterator)) {
+                auto row = JSValue::array();
+                row.set(JSValue(0), entry->get("0"));
+                const auto mapped = entry->get("1");
+                if (std::string(mapName) == "materialNodes") row.set(JSValue(1), mapped.get("name"));
+                else for (const auto& name : tones.ownPropertyNames()) {
+                    if (tones.get(name).sameValue(mapped)) { row.set(JSValue(1), name); break; }
+                }
+                table.set(table.length(), row);
+            }
+            output.set(field, table);
+        }
+        auto ambient = nativeAmbientLightConstructor().construct();
+        auto sceneLights = JSValue::array();
+        sceneLights.set(JSValue(0), ambient);
+        auto group = factory.call({}, {sceneLights});
+        const auto run = [](JSValue node, const char* method, JSValue data) {
+            return node.get(method).call(node, {makeBuilder(data)}).get("0");
+        };
+        const auto first = run(group, "getLightNodes", JSValue::object());
+        auto sceneData = JSValue::object(), previous = JSValue::object(), oldLight = JSValue::object(), saved = JSValue::array();
+        oldLight.set("id", ambient.get("id").toString());
+        previous.set("light", oldLight);
+        previous.set("isAnalyticLightNode", true);
+        saved.set(JSValue(0), previous);
+        sceneData.set("lightNodes", saved);
+        auto registration = JSValue::array();
+        registration.set(JSValue(0), first.get("constructor").get("name"));
+        registration.set(JSValue(1), first.get("light").sameValue(ambient));
+        registration.set(JSValue(2), run(factory.call({}, {sceneLights}), "getLightNodes", JSValue::object()).sameValue(first));
+        registration.set(JSValue(3), run(group, "setupLightsNode", sceneData).sameValue(first));
+        oldLight.set("id", ambient.get("id"));
+        registration.set(JSValue(4), run(group, "setupLightsNode", sceneData).sameValue(previous));
+        output.set("registration", registration);
         output.set("name", ctor.get("name"));
         output.set("length", ctor.get("length"));
         output.set("staticType", ctor.get("type"));

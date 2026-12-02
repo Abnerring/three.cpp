@@ -1,5 +1,6 @@
 #pragma once
 #include "lights/SpotLight.h"
+JSValue nativeIESSpotLightConstructor();
 class IESSpotLight : public SpotLight {
   public:
     std::shared_ptr<Texture> iesMap;

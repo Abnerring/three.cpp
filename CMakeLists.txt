@@ -560,6 +560,8 @@ target_sources(threecpp PRIVATE
     src/renderers/common/DataMap.cpp
     src/renderers/common/ChainMap.cpp
     src/renderers/common/nodes/NodeBuilderState.cpp
+    src/renderers/common/nodes/NodeLibrary.cpp
+    src/renderers/webgpu/nodes/StandardNodeLibrary.cpp
     src/renderers/common/RenderObject.cpp
     src/renderers/common/RenderObjects.cpp
     src/nodes/fog/Fog.cpp

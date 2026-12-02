@@ -16,8 +16,6 @@ namespace {
 using namespace LightingNodeRuntime;
 
 JSWeakValue& lexical() { static thread_local JSWeakValue weak; return weak; }
-// _lightsNodeRef: the per light cache of lighting nodes.
-JSWeakValue& lightsNodeRef() { static thread_local JSWeakValue weak; return weak; }
 // _hashData: the array reused across hash computations and always left empty.
 JSWeakValue& hashDataArray() { static thread_local JSWeakValue weak; return weak; }
 // The three shared property nodes the class hands to every instance.
@@ -29,13 +27,6 @@ JSValue propertyNode(JSWeakValue& slot, const char* name) {
     if (const auto cached = slot.lock(); cached && cached->toBoolean()) return *cached;
     const auto created =
         nativeTSLBaseBinding("property").call({}, {JSValue("vec3"), JSValue(name)});
-    slot = JSWeakValue(created);
-    return created;
-}
-
-JSValue weakMapObject(JSWeakValue& slot) {
-    if (const auto cached = slot.lock(); cached && cached->toBoolean()) return *cached;
-    const auto created = createNativeWeakMap();
     slot = JSWeakValue(created);
     return created;
 }
@@ -58,12 +49,12 @@ std::string joinHashes(const JSValue& lightNodes) {
 }
 
 // getLightNodeById( id, lightNodes ): the first analytic light node whose light has that id.
-JSValue getLightNodeById(double id, const JSValue& lightNodes) {
+JSValue getLightNodeById(const JSValue& id, const JSValue& lightNodes) {
     const auto count = lightNodes.length();
     for (unsigned i = 0; i < count; ++i) {
         const auto candidate = lightNodes.get(JSValue(static_cast<double>(i)));
         if (!candidate.get("isAnalyticLightNode").toBoolean()) continue;
-        if (candidate.get("light").get("id").toNumber() == id) return candidate;
+        if (candidate.get("light").get("id").strictEquals(id)) return candidate;
     }
     return JSValue(nullptr);
 }
@@ -123,13 +114,13 @@ JSValue getHash(const JSValue& self, const Args& args, const Args&) {
 }
 
 // setupLightsNode( builder ) { ... }
-JSValue setupLightsNode(const JSValue& self, const Args& args, const Args&) {
+JSValue setupLightsNode(const JSValue& self, const Args& args, const Args& captures) {
     const auto builder = arg(args, 0, nullptr);
     auto nodeData = invoke(builder, "getDataFromNode")({self});
     auto lightNodes = JSValue::array();
 
     auto previousLightNodes = nodeData.get("lightNodes");
-    if (previousLightNodes.isUndefined()) previousLightNodes = JSValue(nullptr);
+    if (!previousLightNodes.toBoolean()) previousLightNodes = JSValue(nullptr);
     const auto materialLightings = builder.get("context").get("materialLightings");
 
     auto lights = JSValue::array();
@@ -150,9 +141,9 @@ JSValue setupLightsNode(const JSValue& self, const Args& args, const Args&) {
             continue;
         }
 
-        JSValue lightNode;
+        JSValue lightNode = nullptr;
         if (!previousLightNodes.isNull()) {
-            lightNode = getLightNodeById(light.get("id").toNumber(), previousLightNodes);
+            lightNode = getLightNodeById(light.get("id"), previousLightNodes);
         }
         if (lightNode.isNull()) {
             const auto lightNodeClass = light.get("_lightNode");
@@ -161,7 +152,7 @@ JSValue setupLightsNode(const JSValue& self, const Args& args, const Args&) {
                                           light.get("constructor").get("name").string())});
                 continue;
             }
-            JSWeakMap refs(weakMapObject(lightsNodeRef()));
+            JSWeakMap refs(captures[0]);
             if (!refs.has(light)) refs.set(light, lightNodeClass.construct({light}));
             lightNode = refs.get(light);
         }
@@ -315,7 +306,7 @@ JSValue nativeLightsNodeModule() {
     method(prototype, "customCacheKey", 0, customCacheKey, {},
            LightsNodeSource::customCacheKeySource);
     method(prototype, "getHash", 1, getHash, {}, LightsNodeSource::getHashSource);
-    method(prototype, "setupLightsNode", 1, setupLightsNode, {},
+    method(prototype, "setupLightsNode", 1, setupLightsNode, {createNativeWeakMap()},
            LightsNodeSource::setupLightsNodeSource);
     method(prototype, "setupDirectLight", 3, setupDirectLight, {},
            LightsNodeSource::setupDirectLightSource);

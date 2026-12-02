@@ -430,7 +430,7 @@ void releaseRendererResources(const void* user) {
         owner.get("removeEventListener").call(owner, {"dispose", listener});
 }
 
-std::uint32_t nodeColorAttachmentFormat(const JSValue& texture) {
+std::uint32_t nodeColorTextureFormat(const JSValue& texture) {
     const auto format = texture.get("format").toNumber();
     const auto type = texture.get("type").toNumber();
     if (format == RGBAFormat) {
@@ -446,7 +446,7 @@ std::uint32_t nodeColorAttachmentFormat(const JSValue& texture) {
         if (type == HalfFloatType) return 0x822d;
         if (type == FloatType) return 0x822e;
     }
-    throw std::invalid_argument("Unsupported Vulkan node attachment format or type");
+    throw std::invalid_argument("Unsupported Vulkan node color texture format or type");
 }
 
 // The managed texture's logical format carries its component type. The native
@@ -665,7 +665,7 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
             throw std::invalid_argument("Vulkan node cube render targets must be square");
         const bool arrayImage = array || (xrImage && xrImage->arrayLayers > 1);
         colorShapes.emplace_back(volume ? tex3D : cube ? texCube : arrayImage ? texArray : tex2D, layers);
-        formats.push_back(xrImage ? nodeXRColorFormat(xrImage->format) : nodeColorAttachmentFormat(texture));
+        formats.push_back(xrImage ? nodeXRColorFormat(xrImage->format) : nodeColorTextureFormat(texture));
         const auto explicitLevels = nodeInputInteger(texture.get("mipmaps").get("length"), "render target mip count");
         const auto levels = explicitLevels ? explicitLevels :
             texture.get("generateMipmaps").strictEquals(true) ? maxGeneratedLevels : 1u;
@@ -1297,26 +1297,6 @@ void clearNodeRenderTarget(const JSValue& target, bool color, bool depth, bool s
     if (resolve) resolveNodeRenderColor(*current);
 }
 
-TextureConfig nodeDataTextureFormat(const JSValue& texture) {
-    const auto format = texture.get("format").toNumber();
-    const auto type = texture.get("type").toNumber();
-    const bool srgb = texture.get("colorSpace").strictEquals(SRGBColorSpace);
-    if (format == RGBAFormat) {
-        if (type == UnsignedByteType) return managedTextureFormat(srgb ? 0x8c43 : 0x8058);
-        if (type == HalfFloatType) return managedTextureFormat(0x881a);
-        if (type == FloatType) return managedTextureFormat(0x8814);
-    } else if (format == RGFormat) {
-        if (type == UnsignedByteType) return managedTextureFormat(0x822b);
-        if (type == HalfFloatType) return managedTextureFormat(0x822f);
-        if (type == FloatType) return managedTextureFormat(0x8230);
-    } else if (format == RedFormat) {
-        if (type == UnsignedByteType) return managedTextureFormat(0x8229);
-        if (type == HalfFloatType) return managedTextureFormat(0x822d);
-        if (type == FloatType) return managedTextureFormat(0x822e);
-    }
-    throw std::invalid_argument("Unsupported Vulkan node DataTexture format or type");
-}
-
 TextureRef nodeDataTextureSampler(const JSValue& texture, NodeDataTexture& entry, bool comparison) {
     const bool depth = texture.get("isDepthTexture").strictEquals(true);
     const auto compareFunction = texture.get("compareFunction");
@@ -1402,7 +1382,7 @@ TextureRef nodeDataTextureImage(const JSValue& texture, NodeDataTexture& entry) 
     const auto image = texture.get("image");
     if (version <= 0 || image.isUndefined() || image.get("complete").strictEquals(false)) {
         if (!entry.image) {
-            const auto config = nodeDataTextureFormat(texture);
+            const auto config = managedTextureFormat(nodeColorTextureFormat(texture));
             auto& fallback = nodeDefaultImages[config.format];
             if (!fallback) fallback = createTextureResource(config, {}, {}, false, false);
             entry.image = fallback;
@@ -1413,7 +1393,7 @@ TextureRef nodeDataTextureImage(const JSValue& texture, NodeDataTexture& entry) 
     const auto mipmaps = texture.get("mipmaps");
     const auto mipCount = nodeInputInteger(mipmaps.get("length"), "DataTexture mip count");
     const bool generate = texture.get("generateMipmaps").strictEquals(true);
-    auto config = entry.placeholder ? nodeDataTextureFormat(texture) : entry.image->config;
+    auto config = entry.placeholder ? managedTextureFormat(nodeColorTextureFormat(texture)) : entry.image->config;
     if (entry.placeholder) {
         config.width = nodeTextureDimension(image.get("width"), maxTextureSize);
         config.height = nodeTextureDimension(image.get("height"), maxTextureSize);
