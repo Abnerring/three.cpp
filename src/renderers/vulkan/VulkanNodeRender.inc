@@ -122,12 +122,12 @@ struct NodeRenderTarget {
     using Subresource = std::pair<std::uint32_t, std::uint32_t>;
 
     struct SubresourceFramebuffer {
-        JSValue framebuffer, resolveFramebuffer, depth;
+        JSValue framebuffer, resolveFramebuffer;
     };
     JSWeakValue owner, disposeListener;
-    JSValue framebuffer, multisampleFramebuffer, depth;
-    JSValue depthImage, multisampleDepthImage, implicitDepthImage;
-    JSWeakValue depthTexture;
+    JSValue framebuffer, multisampleFramebuffer;
+    JSValue depthImage, multisampleDepthImage;
+    JSWeakValue depthTexture, implicitDepthMips;
     std::vector<JSValue> images;
     // Color storage survives framebuffer rebuilds when only depth changes.
     std::map<Subresource, std::vector<JSValue>> multisampleColors;
@@ -135,13 +135,11 @@ struct NodeRenderTarget {
     std::vector<std::uint32_t> formats, mipLevels;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> colorShapes;
     std::map<Subresource, SubresourceFramebuffer> subresourceFramebuffers;
-    std::map<std::uint32_t, JSValue> sharedDepthMips;
-    // Textures.updateRenderTarget chooses an implicit DepthTexture's type once per mip.
-    std::map<std::uint32_t, std::uint32_t> implicitDepthFormats;
     std::uint32_t width = 0, height = 0, depthFormat = 0, samples = 1;
     std::uint32_t requestedSamples = 1;
     bool resolveColor = true, depthAttached = false, stencilAttached = false;
     bool useArrayDepth = false;
+    bool passOpen = false;
 
     JSValue drawFramebuffer() const {
         return samples > 1 ? multisampleFramebuffer : framebuffer;
@@ -173,17 +171,13 @@ static JSValue nodeFramebufferCall(const JSValue& gl, const char* name, const st
 void releaseNodeSubresourceFramebuffer(const JSValue& gl, const NodeRenderTarget::SubresourceFramebuffer& level) {
     if (!level.framebuffer.isUndefined()) nodeFramebufferCall(gl, "deleteFramebuffer", {level.framebuffer});
     if (!level.resolveFramebuffer.isUndefined()) nodeFramebufferCall(gl, "deleteFramebuffer", {level.resolveFramebuffer});
-    if (!level.depth.isUndefined()) nodeFramebufferCall(gl, "deleteRenderbuffer", {level.depth});
 }
 
 void releaseNodeRenderTarget(const JSValue& gl, const NodeRenderTarget& entry, bool releaseColors = true) {
     for (const auto& item : entry.subresourceFramebuffers) releaseNodeSubresourceFramebuffer(gl, item.second);
-    for (const auto& [mip, depth] : entry.sharedDepthMips)
-        nodeFramebufferCall(gl, "deleteRenderbuffer", {depth});
     nodeFramebufferCall(gl, "deleteFramebuffer", {entry.framebuffer});
     if (!entry.multisampleFramebuffer.isUndefined())
         nodeFramebufferCall(gl, "deleteFramebuffer", {entry.multisampleFramebuffer});
-    if (!entry.depth.isUndefined()) nodeFramebufferCall(gl, "deleteRenderbuffer", {entry.depth});
     if (!releaseColors) return;
     for (const auto& [subresource, colors] : entry.multisampleColors)
         for (const auto& attachment : colors)
@@ -238,15 +232,13 @@ std::shared_ptr<NodeDataTexture> nodeDataTexture(const JSValue& texture) {
     return entry;
 }
 
-void releaseOwnedNodeDepthTexture(const NodeRenderTarget& target) {
-    const auto owner = target.owner.lock();
-    const auto texture = target.depthTexture.lock();
-    if (!owner || !texture || !texture->isObject() || !texture->get("renderTarget").strictEquals(*owner)) return;
-    const auto found = findNodeDataTexture(*texture);
+void releaseOwnedNodeDepthTexture(const JSValue& owner, const JSValue& texture) {
+    if (!texture.isObject() || !texture.get("renderTarget").strictEquals(owner)) return;
+    const auto found = findNodeDataTexture(texture);
     if (found == nodeDataTextures.end()) return;
     const auto listener = (*found)->disposeListener.lock();
     nodeDataTextures.erase(found);
-    if (listener) texture->get("removeEventListener").call(*texture, {"dispose", *listener});
+    if (listener) texture.get("removeEventListener").call(texture, {"dispose", *listener});
 }
 
 void clearNodeDataTextures() {
@@ -389,6 +381,23 @@ void updateNodeScreenDepth(bool stencil, bool reversedDepth, std::uint32_t sampl
     screen.nodeScreenDepthSamples = samples;
 }
 
+JSValue nodeTargetDepthTexture(const JSValue& target, std::uint32_t mip) const {
+    if (!target.isObject()) return nullptr;
+    const auto explicitTexture = target.get("depthTexture");
+    if (explicitTexture.toBoolean()) return explicitTexture;
+    const auto cached = std::ranges::find_if(nodeRenderTargets, [&](const auto& entry) {
+        const auto owner = entry.owner.lock();
+        return owner && owner->strictEquals(target);
+    });
+    if (cached != nodeRenderTargets.end()) {
+        if (const auto mips = cached->implicitDepthMips.lock()) {
+            const auto texture = mips->get(JSValue(mip));
+            if (texture.isObject()) return texture;
+        }
+    }
+    return nullptr;
+}
+
 void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_t mip, bool reversedDepth = false) {
     if (rendering || recording || computing || disposing)
         throw std::logic_error("Cannot switch a Vulkan node target during a pass");
@@ -417,14 +426,13 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
     if (target.get("multiview").toBoolean())
         throw std::invalid_argument("Vulkan node render targets do not yet support multiview attachments");
     const bool volumeTarget = target.get("isRenderTarget3D").toBoolean();
-    const auto depthTexture = target.get("depthTexture");
-    const bool explicitDepth = depthTexture.toBoolean();
+    auto depthTexture = target.get("depthTexture");
     // WebGPUUtils.getSampleCount selects between single-sample and four-sample images.
     const auto requestedSamples = std::max(1u, nodeInputInteger(target.get("samples"), "render target sample count"));
     const auto samples = requestedSamples >= 4 ? 4u : 1u;
     if (volumeTarget && samples > 1)
         throw std::invalid_argument("Vulkan node 3D render targets require a single sample");
-    if (explicitDepth && (!depthTexture.get("isDepthTexture").strictEquals(true) ||
+    if (depthTexture.toBoolean() && (!depthTexture.get("isDepthTexture").strictEquals(true) ||
                           depthTexture.get("isCubeTexture").toBoolean()))
         throw std::invalid_argument("Vulkan node explicit depth attachments require a DepthTexture");
     const auto resolveColor = target.get("resolveColorBuffer").strictEquals(true);
@@ -490,41 +498,54 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
     const auto targetViewport = targetRect("viewport"), targetScissor = targetRect("scissor");
     const auto targetScissorTest = target.get("scissorTest").toBoolean();
     const auto colorLayers = colorShapes.front().second;
-    const auto depthImage = explicitDepth ? depthTexture.get("image") : JSValue{};
-    const bool hasArrayDepth = explicitDepth && depthImage.get("depth").toNumber() > 1;
-    const bool useArrayDepth = (useDepth || explicitDepth) && colorLayers > 1 &&
-        (target.get("useArrayDepthTexture").toBoolean() || hasArrayDepth);
-    // Layered MSAA renders to separate attachments and samples the primary array.
-    const bool splitDepth = useArrayDepth && samples > 1;
-    const auto depthTarget = useArrayDepth ? texArray : tex2D;
     auto current = std::ranges::find_if(nodeRenderTargets, [&](const auto& entry) {
         const auto owner = entry.owner.lock();
         return owner && owner->strictEquals(target);
     });
-    const auto implicitFormat = [&](std::uint32_t level) {
-        if (current != nodeRenderTargets.end()) {
-            const auto saved = current->implicitDepthFormats.find(level);
-            if (saved != current->implicitDepthFormats.end()) return saved->second;
-        }
-        return nodeImplicitDepthFormat(stencil, reversedDepth);
-    };
-    const auto depthFormat = explicitDepth ? nodeDepthAttachmentFormat(depthTexture) : useDepth ? implicitFormat(mip) : 0u;
+    // The target's dispose listener retains these textures. The backend keeps a weak
+    // reference, so the texture.renderTarget back-reference does not root a dead target.
+    const auto oldMips = current != nodeRenderTargets.end() ? current->implicitDepthMips.lock() : std::nullopt;
+    auto implicitMips = oldMips ? *oldMips : JSValue::object(nullptr);
+    if (!depthTexture.toBoolean()) depthTexture = implicitMips.get(JSValue(mip));
+    bool hasArrayDepth = depthTexture.isObject() && depthTexture.get("image").get("depth").toNumber() > 1;
+    // The native draw path rebinds its framebuffer between commands of one pass.
+    // A mip created after the base may already report the full image depth. Keep
+    // its selected view until the next pass updates the target, just as WebGPU does.
+    if (hasArrayDepth && current != nodeRenderTargets.end() && current->passOpen) {
+        const auto activeDepth = current->depthTexture.lock();
+        if (activeDepth && activeDepth->strictEquals(depthTexture)) hasArrayDepth = current->useArrayDepth;
+    }
+    const bool useArrayDepth = (useDepth || depthTexture.isObject()) && colorLayers > 1 &&
+        (target.get("useArrayDepthTexture").toBoolean() || hasArrayDepth);
+    const bool createImplicit = !depthTexture.isObject() && useDepth;
+    if (createImplicit) {
+        depthTexture = nativeDepthTextureConstructor().construct();
+        depthTexture.set("format", stencil ? DepthStencilFormat : DepthFormat);
+        depthTexture.set("type", reversedDepth ? FloatType : stencil ? UnsignedInt248Type : UnsignedIntType);
+        auto image = depthTexture.get("image");
+        image.set("width", targetWidth >> mip);
+        image.set("height", targetHeight >> mip);
+        image.set("depth", colorLayers);
+        depthTexture.set("renderTarget", target);
+    }
+    const bool hasDepthTexture = depthTexture.isObject();
+    // Layered MSAA renders to separate attachments and samples the primary array.
+    const bool splitDepth = useArrayDepth && samples > 1;
+    const auto depthTarget = useArrayDepth ? texArray : tex2D;
+    const auto depthFormat = hasDepthTexture ? nodeDepthAttachmentFormat(depthTexture) : 0u;
     const bool packedDepth = depthFormat == 0x88f0 || depthFormat == 0x8cad;
     if (useDepth && stencil && !packedDepth)
         throw std::invalid_argument("A Vulkan node stencil attachment needs a depth-stencil texture");
     std::shared_ptr<NodeDataTexture> depthData;
     std::uint32_t depthWidth = 0, depthHeight = 0, depthLayers = 1;
-    if (explicitDepth) {
-        auto image = depthImage;
+    if (hasDepthTexture) {
+        auto image = depthTexture.get("image");
         auto texture = depthTexture;
         texture.set("isArrayTexture", useArrayDepth);
         const auto depthOwner = depthTexture.get("renderTarget");
         const auto mipWidth = targetWidth >> mip, mipHeight = targetHeight >> mip;
         if (depthOwner.strictEquals(target)) {
-            // The explicit depth texture represents a single image shared by all color mips.
-            // Its owner resizes it when its base render target dimensions change.
-            if (current == nodeRenderTargets.end() || current->width != targetWidth || current->height != targetHeight ||
-                current->colorShapes.front().second != colorLayers || current->useArrayDepth != useArrayDepth) {
+            if (current == nodeRenderTargets.end() || current->width != targetWidth || current->height != targetHeight) {
                 texture.set("needsUpdate", true);
                 image.set("width", mipWidth);
                 image.set("height", mipHeight);
@@ -550,7 +571,7 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
     }
     const ManagedTextureShape depthShape{depthTarget, depthLayers};
     const auto primarySamples = splitDepth ? VK_SAMPLE_COUNT_1_BIT : VkSampleCountFlagBits(samples);
-    const auto depthVersion = explicitDepth ? depthTexture.get("version").toNumber() : -1;
+    const auto depthVersion = hasDepthTexture ? depthTexture.get("version").toNumber() : -1;
     const auto depthConfig = depthFormat ? nodeDepthTextureConfig(depthFormat) : TextureConfig{};
     const bool reuseDepth = depthData && depthData->image && !depthData->depthImage.isUndefined() &&
         depthData->version == depthVersion &&
@@ -569,10 +590,10 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
             const auto previous = weak.lock();
             return previous && previous->strictEquals(value);
         });
-    const bool cached = matchingColors && current->depthFormat == (explicitDepth ? depthFormat : 0u) &&
+    const bool cached = matchingColors && current->depthFormat == depthFormat &&
         current->useArrayDepth == useArrayDepth &&
         current->depthAttached == depth && current->stencilAttached == stencil &&
-        (explicitDepth ? reuseDepth && current->depthImage.strictEquals(depthData->depthImage) :
+        (hasDepthTexture ? reuseDepth && current->depthImage.strictEquals(depthData->depthImage) :
                          current->depthImage.isUndefined());
     const bool reuseColors = matchingColors;
     const auto createFramebuffer = [&] {
@@ -592,7 +613,6 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
     const auto subresource = NodeRenderTarget::Subresource{mip, face};
     NodeRenderTarget::SubresourceFramebuffer newLevel;
     std::vector<JSValue> newLevelColors;
-    JSValue newSharedDepth, newBaseDepth;
     const auto attachTexture = [&](std::uint32_t attachment, std::uint32_t binding, const JSValue& image,
                                    std::uint32_t level, std::uint32_t layer) {
         if (binding == texArray || binding == tex3D) {
@@ -640,31 +660,6 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
         }
         nodeFramebufferCall(gl, "bindRenderbuffer", {renderbuffer, oldRenderbuffer});
     };
-    const auto bindDepthBuffer = [&](const JSValue& depthBuffer) {
-        nodeFramebufferCall(gl, "framebufferRenderbuffer", {framebuffer,
-            stencil ? (depth ? 0x821a : 0x8d20) : 0x8d00, renderbuffer, depthBuffer});
-    };
-    const auto attachDepth = [&](JSValue& depthBuffer, std::uint32_t level) {
-        if (!depthFormat) return;
-        const auto storageFormat = nodeDepthStorageFormat(depthFormat);
-        const auto oldRenderbuffer = managedTextureCommands->boundRenderbuffer();
-        depthBuffer = nodeFramebufferCall(gl, "createRenderbuffer");
-        try {
-            nodeFramebufferCall(gl, "bindRenderbuffer", {renderbuffer, depthBuffer});
-            if (samples > 1) {
-                nodeFramebufferCall(gl, "renderbufferStorageMultisample",
-                    {renderbuffer, samples, storageFormat, targetWidth, targetHeight});
-            } else {
-                nodeFramebufferCall(gl, "renderbufferStorage", {renderbuffer, storageFormat,
-                    std::max(1u, targetWidth >> level), std::max(1u, targetHeight >> level)});
-            }
-            bindDepthBuffer(depthBuffer);
-        } catch (...) {
-            nodeFramebufferCall(gl, "bindRenderbuffer", {renderbuffer, oldRenderbuffer});
-            throw;
-        }
-        nodeFramebufferCall(gl, "bindRenderbuffer", {renderbuffer, oldRenderbuffer});
-    };
     auto previousView = currentViewport, previousScissor = currentScissor;
     const auto previousScissorTest = currentScissorTest;
     try {
@@ -676,8 +671,8 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
             next.formats = formats;
             next.mipLevels = mipLevels;
             next.colorShapes = colorShapes;
-            next.depthFormat = explicitDepth ? depthFormat : 0u;
-            if (current != nodeRenderTargets.end()) next.implicitDepthFormats = current->implicitDepthFormats;
+            next.depthFormat = depthFormat;
+            next.implicitDepthMips = JSWeakValue(implicitMips);
             next.depthAttached = depth;
             next.stencilAttached = stencil;
             next.useArrayDepth = useArrayDepth;
@@ -720,7 +715,7 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
                 }
                 const auto outputs = attachColors(0, 0);
                 if (samples > 1) attachMultisampleColors(selected, outputs, next.multisampleColors[{0, 0}]);
-                if (explicitDepth) {
+                if (hasDepthTexture) {
                     next.depthTexture = JSWeakValue(depthTexture);
                     if (reuseDepth) {
                         next.depthImage = depthData->depthImage;
@@ -736,23 +731,12 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
                     }
                     if (useDepth && depthWidth == targetWidth && depthHeight == targetHeight)
                         attachDepthTexture(splitDepth ? next.multisampleDepthImage : next.depthImage, 0);
-                } else if (splitDepth) {
-                    // The primary array is cleared at allocation and never resolved from the MSAA attachments.
-                    auto config = depthConfig;
-                    config.width = targetWidth;
-                    config.height = targetHeight;
-                    config.mag = config.min = VK_FILTER_NEAREST;
-                    next.implicitDepthImage = createNodeDepthTexture(config, VK_SAMPLE_COUNT_1_BIT, {texArray, colorLayers});
                 }
             } catch (...) {
                 restoreBindings();
                 throw;
             }
             restoreBindings();
-        }
-        if (!explicitDepth && useDepth && !mip && entry.depth.isUndefined()) {
-            nodeFramebufferCall(gl, "bindFramebuffer", {framebuffer, selected});
-            attachDepth(newBaseDepth, 0);
         }
         if (mip || face) {
             if (const auto found = entry.subresourceFramebuffers.find(subresource); found != entry.subresourceFramebuffers.end()) {
@@ -769,18 +753,8 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
                     attachMultisampleColors(selected, outputs,
                         colors == entry.multisampleColors.end() ? newLevelColors : colors->second);
                 }
-                if (explicitDepth && useDepth) {
+                if (useDepth) {
                     attachDepthTexture(splitDepth ? entry.multisampleDepthImage : entry.depthImage, face);
-                } else if (useDepth) {
-                    if (useArrayDepth) {
-                        attachDepth(newLevel.depth, mip);
-                    } else if (mip == 0) {
-                        bindDepthBuffer(newBaseDepth.isUndefined() ? entry.depth : newBaseDepth);
-                    } else if (const auto existing = entry.sharedDepthMips.find(mip); existing != entry.sharedDepthMips.end()) {
-                        bindDepthBuffer(existing->second);
-                    } else {
-                        attachDepth(newSharedDepth, mip);
-                    }
                 }
             }
         }
@@ -792,16 +766,12 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
         releaseNodeSubresourceFramebuffer(gl, newLevel);
         for (const auto& attachment : newLevelColors)
             nodeFramebufferCall(gl, "deleteRenderbuffer", {attachment});
-        if (!newSharedDepth.isUndefined()) nodeFramebufferCall(gl, "deleteRenderbuffer", {newSharedDepth});
-        if (!newBaseDepth.isUndefined()) nodeFramebufferCall(gl, "deleteRenderbuffer", {newBaseDepth});
         if (!cached) releaseNodeRenderTarget(gl, next, !reuseColors);
         throw;
     }
     if (!newLevel.framebuffer.isUndefined()) entry.subresourceFramebuffers.emplace(subresource, std::move(newLevel));
     if (!newLevelColors.empty()) entry.multisampleColors.emplace(subresource, std::move(newLevelColors));
-    if (!newSharedDepth.isUndefined()) entry.sharedDepthMips.emplace(mip, std::move(newSharedDepth));
-    if (!newBaseDepth.isUndefined()) entry.depth = std::move(newBaseDepth);
-    if (!explicitDepth && useDepth) entry.implicitDepthFormats.try_emplace(mip, depthFormat);
+    if (createImplicit) implicitMips.set(JSValue(mip), depthTexture);
     if (!cached) {
         if (current == nodeRenderTargets.end()) {
             const auto token = JSValue::hostObject(lifecycle, lifecycle.get(), "VulkanRenderer.Lifecycle");
@@ -819,11 +789,12 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
                 const auto retired = std::move(*found);
                 renderer.nodeRenderTargets.erase(found);
                 renderer.releaseNodeRenderTarget(renderer.managedTextureCommands->object(), retired);
-                renderer.releaseOwnedNodeDepthTexture(retired);
+                if (const auto depth = retired.depthTexture.lock()) renderer.releaseOwnedNodeDepthTexture(source, *depth);
+                for (const auto& mip : captures[1].keys()) renderer.releaseOwnedNodeDepthTexture(source, captures[1].get(mip));
                 if (const auto callback = retired.disposeListener.lock())
                     source.get("removeEventListener").call(source, {"dispose", *callback});
                 return {};
-            }, {token});
+            }, {token, implicitMips});
             next.disposeListener = JSWeakValue(listener);
             target.get("addEventListener").call(target, {"dispose", listener});
             nodeRenderTargets.push_back(std::move(next));
@@ -839,7 +810,7 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
             data->image = storage->resource;
             data->placeholder = false;
         }
-        if (explicitDepth && !reuseDepth) {
+        if (hasDepthTexture && !reuseDepth) {
             const auto storage = std::dynamic_pointer_cast<ManagedTextureStorage>(
                 managedTextureCommands->storage(current->depthImage));
             depthData->depthImage = current->depthImage;
@@ -918,6 +889,7 @@ void beginNodeRenderPass(VulkanNodeRender::PassState& pass, bool color, bool dep
             return entry.ownsDrawFramebuffer(framebuffer);
         });
         if (current != nodeRenderTargets.end()) {
+            current->passOpen = true;
             pass.multisampled = current->samples > 1;
             if (pass.multisampled) {
                 const auto target = current->owner.lock();
@@ -955,7 +927,7 @@ void beginNodeRenderPass(VulkanNodeRender::PassState& pass, bool color, bool dep
     }
     if (!color && !depth && !stencil) return;
     clearNodeRenderAttachments(color, depth, stencil, clearColor, clearDepth, clearStencil,
-                               !pass.multisampled, attachmentColors);
+                               false, attachmentColors);
 }
 
 void clearNodeRenderTarget(const JSValue& target, bool color, bool depth, bool stencil,
@@ -1312,7 +1284,6 @@ void copyNodeFramebufferToTexture(const JSValue& target, const VulkanNodeRender:
     ensureBoundTarget();
     auto sourceSurface = active;
     TextureRef sourceTexture;
-    std::shared_ptr<ManagedRenderbufferImage> sourceDepthBuffer;
     VkImage sourceImage = VK_NULL_HANDLE;
     VkFormat sourceFormat = VK_FORMAT_UNDEFINED;
     auto sourceSamples = VK_SAMPLE_COUNT_1_BIT;
@@ -1328,41 +1299,14 @@ void copyNodeFramebufferToTexture(const JSValue& target, const VulkanNodeRender:
         if (entry == nodeRenderTargets.end())
             throw std::logic_error("Missing Vulkan node framebuffer for texture copy");
         if (depth) {
-            const auto selected = std::ranges::find_if(entry->subresourceFramebuffers, [&](const auto& item) {
-                return item.second.framebuffer.strictEquals(nodeRenderFramebuffer);
-            });
-            const auto mip = selected == entry->subresourceFramebuffers.end() ? 0u : selected->first.first;
-            if (entry->depthFormat) sourceDepthType = managedTextureFormat(entry->depthFormat).type;
-            else if (const auto saved = entry->implicitDepthFormats.find(mip); saved != entry->implicitDepthFormats.end())
-                sourceDepthType = managedTextureFormat(saved->second).type;
-            const auto& primaryDepth = entry->depthImage.isUndefined() ? entry->implicitDepthImage : entry->depthImage;
-            if (!primaryDepth.isUndefined()) {
-                const auto storage = std::dynamic_pointer_cast<ManagedTextureStorage>(
-                    managedTextureCommands->storage(primaryDepth));
-                sourceTexture = storage->resource;
-                sourceLayer = entry->useArrayDepth ? layer : 0;
-                if (sourceLayer >= sourceTexture->config.arrayLayers)
-                    throw std::out_of_range("Framebuffer copy depth layer exceeds the primary depth texture");
-            } else {
-                auto buffer = entry->depth;
-                if (entry->useArrayDepth && (mip || layer)) {
-                    const auto src = entry->subresourceFramebuffers.find({mip, layer});
-                    buffer = src == entry->subresourceFramebuffers.end() ? JSValue{} : src->second.depth;
-                } else if (mip) {
-                    const auto src = entry->sharedDepthMips.find(mip);
-                    buffer = src == entry->sharedDepthMips.end() ? JSValue{} : src->second;
-                }
-                if (!buffer.isUndefined()) {
-                    const auto storage = std::dynamic_pointer_cast<ManagedRenderbufferStorage>(
-                        managedTextureCommands->renderbufferStorage(buffer));
-                    sourceDepthBuffer = storage->image;
-                    sourceFormat = sourceDepthBuffer->format;
-                    sourceImage = sourceDepthBuffer->image.image;
-                    sourceWidth = sourceDepthBuffer->width;
-                    sourceHeight = sourceDepthBuffer->height;
-                    sourceSamples = sourceDepthBuffer->samples;
-                }
-            }
+            if (entry->depthImage.isUndefined()) throw std::invalid_argument("The node render target has no depth texture");
+            sourceDepthType = managedTextureFormat(entry->depthFormat).type;
+            const auto storage = std::dynamic_pointer_cast<ManagedTextureStorage>(
+                managedTextureCommands->storage(entry->depthImage));
+            sourceTexture = storage->resource;
+            sourceLayer = entry->useArrayDepth ? layer : 0;
+            if (sourceLayer >= sourceTexture->config.arrayLayers)
+                throw std::out_of_range("Framebuffer copy depth layer exceeds the primary depth texture");
         } else {
             if (resolveColor && entry->samples > 1) resolveNodeRenderColor(*entry);
             const auto storage = std::dynamic_pointer_cast<ManagedTextureStorage>(
@@ -1407,9 +1351,8 @@ void copyNodeFramebufferToTexture(const JSValue& target, const VulkanNodeRender:
     if (!copyWidth || !copyHeight) return;
 
     const bool isScreen = !target.isObject();
-    const bool initialized = isScreen ? ((sourceSurface->initializedLayers & 1) ||
-        (depth ? sourceSurface->screenDepthInitialized : sourceSurface->screenColorInitialized)) :
-        (!sourceDepthBuffer || sourceDepthBuffer->initialized);
+    const bool initialized = !isScreen || (sourceSurface->initializedLayers & 1) ||
+        (depth ? sourceSurface->screenDepthInitialized : sourceSurface->screenColorInitialized);
 
     constexpr auto shaderLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
     constexpr auto readLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
@@ -1475,7 +1418,6 @@ void copyNodeFramebufferToTexture(const JSValue& target, const VulkanNodeRender:
     submit.pCommandBuffers = &commands;
     check(api.vkQueueSubmit(queue, 1, &submit, textureFence), "vkQueueSubmit(node framebuffer copy)");
     check(api.vkWaitForFences(device, 1, &textureFence, VK_TRUE, UINT64_MAX), "vkWaitForFences(node framebuffer copy)");
-    if (sourceDepthBuffer) sourceDepthBuffer->initialized = true;
     if (isScreen) {
         if (depth) sourceSurface->screenDepthInitialized = true;
         else sourceSurface->screenColorInitialized = true;
@@ -1490,6 +1432,7 @@ void finishNodeRenderTarget(const JSValue& target, const VulkanNodeRender::PassS
         return owner && owner->strictEquals(target);
     });
     if (entry == nodeRenderTargets.end()) return;
+    entry->passOpen = false;
 
     if (pass.multisampled) {
         // The renderer splits one logical pass into multiple Vulkan passes.
@@ -1863,7 +1806,8 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::P
         const auto pipeline = managedProgramPipeline(snapshot, *draw->gpu, command.mode, vertexBindings, vertexAttributes);
         managedProgramPrepared.push_back(draw);
         for (const auto& buffer : draw->buffers) buffer->usedEpoch = recordingEpoch;
-        applyViewportAndScissor(true, command.viewport ? &*command.viewport : nullptr);
+        applyViewportAndScissor(true, command.viewport ? &*command.viewport : nullptr,
+                                command.scissor ? &*command.scissor : nullptr);
         api.vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
         if (snapshot.nodeStencil)
             api.vkCmdSetStencilReference(commandBuffer, VK_STENCIL_FACE_FRONT_AND_BACK, snapshot.nodeStencil->reference);

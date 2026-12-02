@@ -3,6 +3,8 @@
 #include "core/SharedArray.h"
 #include "math/Plane.h"
 
+JSValue nativeClippingGroupConstructor();
+
 class ClippingGroup : public Group {
   public:
     SharedArray<std::shared_ptr<Plane>> clippingPlanes;

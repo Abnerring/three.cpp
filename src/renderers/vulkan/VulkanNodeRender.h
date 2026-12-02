@@ -1,6 +1,7 @@
 #pragma once
 
 #include "renderers/vulkan/VulkanCompute.h"
+#include "math/Vector4.h"
 #include <array>
 #include <memory>
 #include <optional>
@@ -55,10 +56,12 @@ struct VulkanNodeRender {
         // An empty span applies material blending to every attachment.
         std::span<const JSValue> attachmentBlendModes;
         std::optional<Viewport> viewport;
+        std::optional<Vector4> scissor;
     };
 
     static void setRenderTarget(VulkanRenderer& renderer, const JSValue& target,
                                 std::uint32_t face, std::uint32_t mip, bool reversedDepth);
+    static JSValue getTargetDepthTexture(VulkanRenderer& renderer, const JSValue& target, std::uint32_t mip);
     static void updateScreenDepth(VulkanRenderer& renderer, bool stencil, bool reversedDepth,
                                   std::uint32_t samples, bool copyingDepth);
     static bool defaultStencil(const VulkanRenderer& renderer);

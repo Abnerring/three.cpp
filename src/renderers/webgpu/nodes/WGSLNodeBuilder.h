@@ -77,4 +77,5 @@ struct WGSLGraphicsProgram {
 WGSLGraphicsProgram buildWGSLGraphicsProgram(const JSValue& object, const JSValue& renderer,
                                              const JSValue& scene, const JSValue& camera,
                                              const JSValue& lightsNode = nullptr,
-                                             const JSValue& material = {});
+                                             const JSValue& material = {},
+                                             const JSValue& clippingContext = nullptr);

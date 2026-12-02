@@ -30,6 +30,7 @@
 #include "renderers/common/StorageArrayTexture.h"
 #include "renderers/common/StorageBufferAttribute.h"
 #include "renderers/common/StorageTexture.h"
+#include "renderers/vulkan/VulkanNodeRender.h"
 #include "renderers/webgpu/WebGPURenderer.h"
 #include "scenes/Scene.h"
 #include "textures/DataTexture.h"
@@ -1397,6 +1398,64 @@ void runRenderTargetDepthTextureMip(WebGPURenderer& renderer) {
     renderer.setRenderTarget(target, 0, 2);
     renderer.render(scene, camera);
     verifyDepth(5, {128, 255, 0}, resizeVersion + 2);
+}
+
+void runImplicitDepthTextureSampling(WebGPURenderer& renderer) {
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
+    call(camera.get("position"), "set", {.1, 0, 4});
+    auto options = JSValue::object();
+    options.set("generateMipmaps", true);
+    options.set("mipmapsAutoUpdate", false);
+    options.set("minFilter", NearestMipmapNearestFilter);
+    const auto target = nativeRenderTargetConstructor().construct({16, 12, options});
+    const auto other = nativeRenderTargetConstructor().construct({16, 12, options});
+
+    const auto vec4 = nativeTSLBaseBinding("vec4");
+    const auto mesh = quad(nativePlaneGeometryConstructor().construct({2, 2}), vec4.call({}, {1}), .1, 0, 0);
+    const auto scene = nativeSceneConstructor().construct();
+    call(scene, "add", {mesh});
+    const auto depth = [&](const JSValue& owner, unsigned mip) {
+        return VulkanNodeRender::getTargetDepthTexture(renderer.vulkanBackend(), owner, mip);
+    };
+    const auto write = [&](const JSValue& owner, unsigned mip, double z) {
+        mesh.get("position").set("z", z);
+        renderer.setRenderTarget(owner, 0, mip);
+        renderer.render(scene, camera);
+        renderer.setRenderTarget(nullptr);
+        return depth(owner, mip);
+    };
+    const auto texel = nativeTSLBaseBinding("ivec2").call({}, {2, 2});
+    const auto load = nativeTextureNodeBinding("textureLoad");
+    const auto sample = [&](const JSValue& base, const JSValue& mip, const JSValue& second, RGB expected, const char* label) {
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        material.set("fragmentNode", vec4.call({}, {
+            load.call({}, {base, texel}), load.call({}, {mip, texel}), load.call({}, {second, texel}), 1}));
+        renderer.render(textureScene(material), camera);
+        expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, expected, label, 1);
+    };
+
+    const auto base = write(target, 0, 2);
+    const auto otherBase = write(other, 0, 0);
+    const auto mip = write(target, 1, 1);
+    require(base.isObject() && mip.isObject() && otherBase.isObject() &&
+            !base.strictEquals(mip) && !base.strictEquals(otherBase), "Implicit depth textures must belong to each target and mip");
+    require(mip.get("image").get("width").strictEquals(8) && mip.get("image").get("height").strictEquals(6),
+            "Implicit depth texture must use the selected mip dimensions");
+    sample(base, mip, otherBase, {64, 128, 191}, "Independent GPU depth samples from two targets and two mips");
+
+    require(write(target, 0, 2.5).strictEquals(base) && depth(target, 1).strictEquals(mip),
+            "Selecting the base mip again must reuse both depth textures");
+    sample(base, mip, otherBase, {32, 128, 191}, "Base mip update preserves the other mip and target");
+
+    call(target, "setSize", {20, 16});
+    require(depth(target, 0).isNull() && depth(target, 1).isNull(), "Resize must invalidate this target's implicit mip cache");
+    const auto resizedMip = write(target, 1, -.5);
+    const auto resizedBase = write(target, 0, 1);
+    require(!resizedMip.strictEquals(mip) && !resizedBase.strictEquals(base) && depth(other, 0).strictEquals(otherBase),
+            "Resize must replace only the resized target's depth textures");
+    require(resizedMip.get("image").get("width").strictEquals(10) && resizedMip.get("image").get("height").strictEquals(8),
+            "Resized implicit depth texture must reflect the mip dimensions");
+    sample(resizedBase, resizedMip, otherBase, {128, 223, 191}, "Reallocated depth mips and unchanged second target");
 }
 
 void runMultisampledRenderTargetDepthTexture(WebGPURenderer& renderer) {
@@ -2998,6 +3057,7 @@ void run(bool validation) {
     runRenderTargetMipLevel(renderer, camera);
     runRenderTargetDepthTexture(renderer);
     runRenderTargetDepthTextureMip(renderer);
+    runImplicitDepthTextureSampling(renderer);
     runMultisampledRenderTargetDepthTexture(renderer);
     runLayeredRenderTargets(renderer, camera, 0);
     runLayeredRenderTargets(renderer, camera, 4);

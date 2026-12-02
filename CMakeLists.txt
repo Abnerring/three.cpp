@@ -125,7 +125,7 @@ target_sources(threecpp PRIVATE
     src/core/UnicodeNormalization.cpp
     src/core/Clock.cpp src/core/Timer.cpp src/core/InstancedBufferGeometry.cpp
     src/cameras/ArrayCamera.cpp src/cameras/StereoCamera.cpp
-    src/math/FrustumArray.cpp src/objects/ClippingGroup.cpp
+    src/math/FrustumArray.cpp src/objects/Group.cpp src/objects/ClippingGroup.cpp
     src/helpers/ArrowHelper.cpp src/helpers/AxesHelper.cpp
     src/helpers/Box3Helper.cpp src/helpers/BoxHelper.cpp src/helpers/CameraHelper.cpp
     src/helpers/DirectionalLightHelper.cpp src/helpers/GridHelper.cpp
@@ -153,6 +153,9 @@ target_sources(threecpp PRIVATE
     src/textures/TextureRuntime.cpp
     src/math/VectorRuntime.cpp
     src/renderers/common/CanvasTarget.cpp
+    src/renderers/common/ClippingContext.cpp
+    src/renderers/common/RenderContext.cpp
+    src/renderers/common/RenderContexts.cpp
     src/renderers/common/CubeRenderTarget.cpp
     src/nodes/parsers/GLSLNodeParser.cpp
     src/nodes/parsers/GLSLNodeFunction.cpp

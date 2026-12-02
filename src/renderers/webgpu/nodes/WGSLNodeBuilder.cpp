@@ -922,7 +922,8 @@ WGSLComputeProgram buildWGSLComputeProgram(const JSValue& computeNode, const JSV
 
 WGSLGraphicsProgram buildWGSLGraphicsProgram(const JSValue& object, const JSValue& renderer,
                                              const JSValue& scene, const JSValue& camera,
-                                             const JSValue& lightsNode, const JSValue& material) {
+                                             const JSValue& lightsNode, const JSValue& material,
+                                             const JSValue& clippingContext) {
     if (!object.isObject() || !object.get("geometry").isObject())
         throw std::invalid_argument("WGSLNodeBuilder: expected an object with material and geometry");
     const auto activeMaterial = material.isUndefined() ? object.get("material") : material;
@@ -935,6 +936,7 @@ WGSLGraphicsProgram buildWGSLGraphicsProgram(const JSValue& object, const JSValu
     builder.set("scene", scene);
     builder.set("camera", camera);
     builder.set("lightsNode", lightsNode);
+    builder.set("clippingContext", clippingContext);
     const auto onBuilderCreated = renderer.get("debug").get("onNodeBuilderCreated");
     if (onBuilderCreated.isCallable()) onBuilderCreated.call({}, {builder, object});
     call(builder, "build");

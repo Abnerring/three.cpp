@@ -1,3 +1,10 @@
+# 2026-12-03 现代 Vulkan 渲染上下文、分组裁剪与隐式深度纹理
+
+- 现代 Renderer 依照附件配置、MRT 和调用深度复用 RenderContext。场景 onBeforeRender 已更新视口，此时上下文中的目标和相机仍来自上次使用。物体回调看到本次绘制的目标和相机。嵌套绘制结束时恢复外层上下文。公开 render() 返回 undefined，内部 _renderScene() 返回实际上下文。
+- Group 和 ClippingGroup 的原生构造器已接入。ClippingContext 将场景分组的平面变换传给 WGSL，像素测试覆盖平面修改、相机移动、组禁用以及并集与交集。
+- Vulkan 按目标和 mip 缓存可采样的隐式 DepthTexture。清除后开始绘制时复用同一深度视图，数组目标第 2 层在 mip 1 的采样回归通过。改变一个目标尺寸只会重建它自己的深度纹理。
+- 对固定版 three.js 的上下文差分通过，Windows 的输出目标、反向深度和完整 Vulkan 节点绘制套件均通过同步验证。接下来核对 initRenderTarget()、场景回调早期 copyFramebufferToTexture() 选择的目标以及 Renderer 释放上下文的时机。
+
 # 2026-12-03 TSL boxBlur 与现代 Vulkan 数组输出
 
 - 新增原生 boxBlur，验证采样半径、间隔、二维循环、纹理输入转换和预乘透明度。扩展差分探针对固定版 three.js 的 25 个场景全部通过，其中 5 个覆盖 boxBlur。9 个新增的 Vulkan 像素断言通过。

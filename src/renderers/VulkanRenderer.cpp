@@ -39,6 +39,7 @@
 #include "core/JSPromise.h"
 #include "core/InterleavedBufferAttribute.h"
 #include "core/RenderTarget.h"
+#include "textures/DepthTexture.h"
 #include "core/WebGLCubeRenderTarget.h"
 #include "cameras/CubeCamera.h"
 #include "cameras/PerspectiveCamera.h"
@@ -3480,13 +3481,14 @@ struct VulkanRenderer::Impl {
         if (std::trunc(requested.z) < 0 || std::trunc(requested.w) < 0) return;
         effective.copy(requested);
     }
-    VkRect2D scissorRectangle(bool nodeCoordinates = false) const {
-        if (!currentScissorTest) return {{0, 0}, {width, height}};
+    VkRect2D scissorRectangle(bool nodeCoordinates = false, const Vector4* overrideScissor = nullptr) const {
+        if (!overrideScissor && !currentScissorTest) return {{0, 0}, {width, height}};
         // WebGL's integer rectangle may extend beyond the framebuffer. Vulkan
         // requires nonnegative offsets, so intersect in lower-left coordinates
         // before converting to the top-to-bottom image/readback coordinates.
-        const auto x = std::trunc(gpuScissor.x), y = std::trunc(gpuScissor.y);
-        const auto w = std::trunc(gpuScissor.z), h = std::trunc(gpuScissor.w);
+        const auto& scissor = overrideScissor ? *overrideScissor : gpuScissor;
+        const auto x = std::trunc(scissor.x), y = std::trunc(scissor.y);
+        const auto w = std::trunc(scissor.z), h = std::trunc(scissor.w);
         if (!std::isfinite(x) || !std::isfinite(y) || !std::isfinite(w) || !std::isfinite(h) || w <= 0 || h <= 0)
             return {};
         const auto left = std::clamp(x, 0.0, double(width));
@@ -3497,7 +3499,8 @@ struct VulkanRenderer::Impl {
                 {static_cast<std::uint32_t>(right - left), static_cast<std::uint32_t>(top - bottom)}};
     }
     void applyViewportAndScissor(bool nodeCoordinates = false,
-                                 const VulkanNodeRender::Viewport* overrideViewport = nullptr) {
+                                 const VulkanNodeRender::Viewport* overrideViewport = nullptr,
+                                 const Vector4* overrideScissor = nullptr) {
         if (!recording) return;
         const auto rectangleValues = overrideViewport ? overrideViewport->rectangle :
             std::array<double, 4>{gpuViewport.x, gpuViewport.y, gpuViewport.z, gpuViewport.w};
@@ -3510,7 +3513,7 @@ struct VulkanRenderer::Impl {
         const auto maxDepth = overrideViewport ? overrideViewport->maxDepth : 1;
         if (!(0 <= minDepth && minDepth <= maxDepth && maxDepth <= 1))
             throw std::invalid_argument("Viewport depth limits must be ordered between zero and one");
-        auto rectangle = scissorRectangle(nodeCoordinates);
+        auto rectangle = scissorRectangle(nodeCoordinates, overrideScissor);
         VkViewport viewport{0, 0, 1, 1, 0, 1};
         if (w > 0 && h > 0) {
             const auto flipY = nodeCoordinates || active->managedAttachment;
@@ -3744,6 +3747,10 @@ void VulkanNodeRender::draw(VulkanRenderer& renderer, const Draw& command, PassS
 void VulkanNodeRender::setRenderTarget(VulkanRenderer& renderer, const JSValue& target, std::uint32_t face,
                                       std::uint32_t mip, bool reversedDepth) {
     renderer.impl->setNodeRenderTarget(target, face, mip, reversedDepth);
+}
+
+JSValue VulkanNodeRender::getTargetDepthTexture(VulkanRenderer& renderer, const JSValue& target, std::uint32_t mip) {
+    return renderer.impl->nodeTargetDepthTexture(target, mip);
 }
 
 void VulkanNodeRender::updateScreenDepth(VulkanRenderer& renderer, bool stencil, bool reversedDepth,

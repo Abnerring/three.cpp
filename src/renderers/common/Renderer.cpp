@@ -23,6 +23,8 @@
 #include "nodes/display/ToneMappingFunctions.h"
 #include "nodes/lighting/LightsNode.h"
 #include "renderers/common/CanvasTarget.h"
+#include "renderers/common/ClippingContext.h"
+#include "renderers/common/RenderContexts.h"
 #include "renderers/common/InspectorBase.h"
 #include "renderers/common/QuadMesh.h"
 #include "renderers/common/RenderLists.h"
@@ -41,7 +43,6 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
-#include <map>
 #include <optional>
 #include <stdexcept>
 #include <string_view>
@@ -169,11 +170,14 @@ JSValue updateCamera(const JSValue& renderer, const Args& args, const Args&) {
 }
 
 void projectObject(const JSValue& renderer, const JSValue& object, const JSValue& camera, const JSValue& list,
-                   const JSValue& frustum, const JSValue& projection, const JSValue& position, JSValue groupOrder) {
+                   const JSValue& frustum, const JSValue& projection, const JSValue& position, JSValue groupOrder,
+                   JSValue clippingContext) {
     if (object.get("visible").strictEquals(false)) return;
     if (call(object.get("layers"), "test", {camera.get("layers")}).toBoolean()) {
         if (object.get("isGroup").toBoolean()) {
             groupOrder = object.get("renderOrder");
+            if (object.get("isClippingGroup").toBoolean() && object.get("enabled").toBoolean())
+                clippingContext = call(clippingContext, "getGroupContext", {object});
         } else if (object.get("isLOD").toBoolean()) {
             if (object.get("autoUpdate").strictEquals(true)) call(object, "update", {camera});
         } else if (object.get("isLight").toBoolean()) {
@@ -190,7 +194,7 @@ void projectObject(const JSValue& renderer, const JSValue& object, const JSValue
             }
             const auto push = [&](const JSValue& selected, const JSValue& group) {
                 if (selected.isObject() && selected.get("visible").toBoolean())
-                    call(list, "push", {object, geometry, selected, groupOrder, position.get("z"), group, nullptr});
+                    call(list, "push", {object, geometry, selected, groupOrder, position.get("z"), group, clippingContext});
             };
             if (material.type() == JSValue::Type::Array)
                 forEach(geometry.get("groups"), [&](const JSValue& group) { push(material.get(group.get("materialIndex")), group); });
@@ -198,7 +202,7 @@ void projectObject(const JSValue& renderer, const JSValue& object, const JSValue
         }
     }
     forEach(object.get("children"), [&](const JSValue& child) {
-        projectObject(renderer, child, camera, list, frustum, projection, position, groupOrder);
+        projectObject(renderer, child, camera, list, frustum, projection, position, groupOrder, clippingContext);
     });
 }
 
@@ -288,6 +292,51 @@ std::uint32_t stencilClearValue(const JSValue& value) {
     const auto truncated = std::fmod(std::trunc(number), modulus);
     return static_cast<std::uint32_t>(truncated < 0 ? truncated + modulus : truncated);
 }
+
+// JavaScript signed right shift converts the dimension to a 32-bit integer first.
+int mipDimension(const JSValue& value, unsigned mip) {
+    return static_cast<std::int32_t>(stencilClearValue(value)) >> (mip & 31);
+}
+
+void updateContextRectangles(JSValue context, const JSValue& canvas, const JSValue& target, unsigned mip) {
+    const auto viewport = target.isNull() ? canvas.get("_viewport") : target.get("viewport");
+    const auto scissor = target.isNull() ? canvas.get("_scissor") : target.get("scissor");
+    const auto ratio = target.isNull() ? canvas.get("_pixelRatio") : JSValue(1);
+    const auto update = [&](JSValue rect, const JSValue& source) {
+        call(rect, "copy", {source});
+        call(rect, "multiplyScalar", {ratio});
+        call(rect, "floor");
+        for (const auto* axis : {"width", "height"}) rect.set(axis, mipDimension(rect.get(axis), mip));
+    };
+    auto value = context.get("viewportValue");
+    update(value, viewport);
+    const auto minDepth = viewport.get("minDepth"), maxDepth = viewport.get("maxDepth");
+    value.set("minDepth", minDepth.isUndefined() ? JSValue(0) : minDepth);
+    value.set("maxDepth", maxDepth.isUndefined() ? JSValue(1) : maxDepth);
+    update(context.get("scissorValue"), scissor);
+}
+
+void finishContextRectangles(JSValue context, const JSValue& canvas) {
+    const auto width = context.get("width").toNumber(), height = context.get("height").toNumber();
+    auto scissor = context.get("scissorValue");
+    for (const auto* field : {"x", "y", "width", "height"})
+        scissor.set(field, std::max(0., scissor.get(field).toNumber()));
+    const auto clamp = [&](const char* axis, const char* size, double limit) {
+        const auto offset = scissor.get(axis).toNumber();
+        if (offset + scissor.get(size).toNumber() > limit) scissor.set(size, std::max(0., limit - offset));
+    };
+    clamp("x", "width", width);
+    clamp("y", "height", height);
+    const auto screen = nativeVector4Constructor().construct({0, 0, width, height});
+    context.set("viewport", !call(context.get("viewportValue"), "equals", {screen}).toBoolean());
+    context.set("scissor", canvas.get("_scissorTest").toBoolean() && !call(scissor, "equals", {screen}).toBoolean());
+}
+
+void setContextColor(JSValue context, const std::array<double, 4>& color) {
+    auto value = context.get("clearColorValue");
+    std::size_t index = 0;
+    for (const auto* channel : {"r", "g", "b", "a"}) value.set(channel, color[index++]);
+}
 }
 
 struct Renderer::State {
@@ -304,8 +353,6 @@ struct Renderer::State {
     JSWeakMap renderTargetData;
     JSValue initPromise;
     std::vector<JSValue> renderLists;
-    // Three.js RenderContexts shares the background clear value for compatible passes.
-    std::map<std::string, std::array<double, 4>> renderContextClearColors;
     std::size_t renderDepth = 0;
     JSValue fallbackScene;
 
@@ -321,6 +368,34 @@ struct Renderer::State {
             renderTargetData.set(target, data);
         }
         return data;
+    }
+
+    // The active attachments have already been allocated by bindTarget.
+    void updateContextAttachments(JSValue context, const JSValue& renderer, const JSValue& target, unsigned mip) {
+        if (target.isNull()) {
+            const auto size = call(renderer, "getDrawingBufferSize", {nativeVector2Constructor().construct()});
+            context.set("textures", nullptr);
+            context.set("depthTexture", nullptr);
+            context.set("width", size.get("width"));
+            context.set("height", size.get("height"));
+            context.set("depth", renderer.get("depth"));
+            context.set("stencil", renderer.get("stencil"));
+            return;
+        }
+        const auto textures = target.get("textures");
+        const auto texture = textures.length() ? textures.get(JSValue(0)) : target.get("depthTexture");
+        const auto images = texture.get("images");
+        auto image = images.toBoolean() ? images.get(JSValue(0)) : texture.get("image");
+        if (image.toBoolean() && !image.get("image").isUndefined()) image = image.get("image");
+        for (const auto* dimension : {"width", "height"}) {
+            const auto value = image.toBoolean() ? image.get(dimension) : JSValue{};
+            context.set(dimension, value.toBoolean() ? value : JSValue(1));
+        }
+        context.set("textures", textures);
+        context.set("depthTexture", VulkanNodeRender::getTargetDepthTexture(*backend, target, mip));
+        context.set("renderTarget", target);
+        context.set("depth", target.get("depthBuffer"));
+        context.set("stencil", target.get("stencilBuffer"));
     }
 
     void bindTarget(const JSValue& renderer, const RenderTargetSelection& selection, bool copyingScreenDepth = false) {
@@ -398,15 +473,16 @@ struct Renderer::State {
         double minDepth = 0;
         double maxDepth = 1;
         std::optional<VulkanNodeRender::Viewport> viewport;
+        Vector4 scissor;
         std::optional<LayeredDraws> layered;
     };
 
-    struct RenderContext {
+    struct ActivePass {
         const RenderTargetSelection& target;
         ViewState& views;
         bool drawing = false;
     };
-    RenderContext* currentRenderContext = nullptr;
+    ActivePass* currentPass = nullptr;
 
     const Color& getClearColor() const { return backend ? backend->getClearColor() : initialClearColor; }
     double getClearAlpha() const { return backend ? backend->getClearAlpha() : initialClearAlpha; }
@@ -434,17 +510,31 @@ struct Renderer::State {
         const auto clearTarget = explicitTarget.toBoolean() ? explicitTarget : call(renderer, "_getFrameBufferTarget");
         const RenderTargetSelection selected{clearTarget, nullptr,
             framebufferIndex(call(renderer, "getActiveCubeFace")), framebufferIndex(call(renderer, "getActiveMipmapLevel"))};
-        bindTarget(renderer, selected);
         const bool offscreen = selected.target.isObject();
+        // The manual clear obtains attachment metadata from mip zero.
+        if (offscreen && selected.mip) bindTarget(renderer, {selected.target, nullptr, 0, 0});
+        else bindTarget(renderer, selected);
+        auto context = offscreen ? call(renderer.get("_renderContexts"), "get", {selected.target, nullptr, -1}) : JSValue{};
+        if (offscreen) {
+            updateContextAttachments(context, renderer, selected.target, 0);
+            if (selected.mip) bindTarget(renderer, selected);
+        }
         const auto clearColor = clearColorValue(renderer);
-        const auto clearDepth = call(renderer, "getClearDepth").toNumber();
-        const auto clearStencil = stencilClearValue(call(renderer, "getClearStencil"));
+        const auto clearDepth = call(renderer, "getClearDepth");
+        const auto clearStencil = call(renderer, "getClearStencil");
+        if (offscreen) {
+            setContextColor(context, clearColor);
+            context.set("clearDepthValue", clearDepth);
+            context.set("clearStencilValue", clearStencil);
+            context.set("activeCubeFace", selected.face);
+            context.set("activeMipmapLevel", selected.mip);
+        }
         if (offscreen && selected.target.get("depthBuffer").strictEquals(true))
             getRenderTargetData(selected.target).set("depthInitialized", true);
         VulkanNodeRender::clear(*backend, selected.target, argument(args, 0, true).toBoolean(),
             argument(args, 1, true).toBoolean() && (offscreen || renderer.get("depth").toBoolean()),
             argument(args, 2, true).toBoolean() && (offscreen || renderer.get("stencil").toBoolean()),
-            clearColor, clearDepth, clearStencil);
+            clearColor, clearDepth.toNumber(), stencilClearValue(clearStencil));
         if (offscreen && renderer.get("_renderTarget").isNull()) renderOutput(renderer, clearTarget);
     }
 
@@ -466,7 +556,7 @@ struct Renderer::State {
             whole ? 0u : dimension(rectangle.get("y").toNumber()),
             dimension(area4 ? rectangle.get("z").toNumber() : image.get("width").toNumber()),
             dimension(area4 ? rectangle.get("w").toNumber() : image.get("height").toNumber())};
-        const auto current = currentRenderContext;
+        const auto current = currentPass;
         const auto target = [&]() -> RenderTargetSelection {
             if (current) return current->target;
             const auto selected = renderer.get("_renderTarget");
@@ -529,6 +619,7 @@ struct Renderer::State {
                     return nativeRenderOutputNodeBinding("renderOutput").call({}, {sample, c[0].get("toneMapping"), c[0].get("currentColorSpace")});
                 }, {renderer, layer}, "getOutputNode", 1));
                 renderer.set("_nodes", nodes);
+                renderer.set("_renderContexts", nativeRenderContextsConstructor().construct({renderer}));
                 renderer.set("_initialized", true);
             } catch (...) {
                 captures[3].call({}, {nativeExceptionValue(std::current_exception())});
@@ -622,7 +713,8 @@ struct Renderer::State {
         end = std::min(end, count);
 
         if (end >= start) {
-            const auto program = buildWGSLGraphicsProgram(object, renderer, scene, camera, lights, material);
+            const auto program = buildWGSLGraphicsProgram(object, renderer, scene, camera, lights, material,
+                                                          item.get("clippingContext"));
             auto vertex = VulkanWgslCompiler::compile(program.vertexSource, "main", "TSL vertex");
             if (!vertex.compiled) throw std::runtime_error(vertex.diagnostics);
             auto fragment = VulkanWgslCompiler::compile(program.fragmentSource, "main", "TSL fragment");
@@ -684,6 +776,7 @@ struct Renderer::State {
             }
 
             auto& command = draw.command;
+            command.scissor = views.scissor;
             command.geometry = geometry;
             command.material = material;
             command.start = static_cast<std::uint32_t>(byteIndex(start));
@@ -793,10 +886,10 @@ struct Renderer::State {
                 for (unsigned layer = 0; layer < layers; ++layer) {
                     call(nodes, "setOutputLayerIndex", {layer});
                     renderer.set("_activeCubeFace", layer);
-                    render(renderer, quad, quad.get("camera"), false);
+                    call(renderer, "_renderScene", {quad, quad.get("camera"), false});
                 }
             } else {
-                render(renderer, quad, quad.get("camera"), false);
+                call(renderer, "_renderScene", {quad, quad.get("camera"), false});
             }
         } catch (...) {
             restore();
@@ -806,13 +899,11 @@ struct Renderer::State {
     }
 
     JSValue render(JSValue renderer, const JSValue& scene, JSValue camera, bool useFrameBufferTarget = true) {
-        if (renderer.get("_initialized").strictEquals(false))
-            throw std::logic_error("THREE.Renderer: .render() called before the backend is initialized. Use \"await renderer.init();\" before rendering.");
         if (renderer.get("_isDeviceLost").strictEquals(true)) return {};
         const auto buffer = useFrameBufferTarget ? call(renderer, "_getFrameBufferTarget") : JSValue(nullptr);
         struct Restore {
             State& state;
-            RenderContext* renderContext;
+            ActivePass* pass;
             JSValue renderId, renderer, material, camera, object, scene, compute;
             JSValue receiver, previousContext;
             bool active = true;
@@ -820,7 +911,8 @@ struct Renderer::State {
                 if (!active) return;
                 active = false;
                 --state.renderDepth;
-                state.currentRenderContext = renderContext;
+                receiver.set("_callDepth", static_cast<double>(state.renderDepth) - 1);
+                state.currentPass = pass;
                 receiver.set("_currentRenderContext", previousContext);
                 state.frame.renderId = renderId;
                 state.frame.renderer = renderer;
@@ -831,9 +923,10 @@ struct Renderer::State {
                 state.frame.compute = compute;
             }
             ~Restore() { finish(); }
-        } restore{*this, currentRenderContext, frame.renderId, frame.renderer, frame.material, frame.camera, frame.objectReference,
+        } restore{*this, currentPass, frame.renderId, frame.renderer, frame.material, frame.camera, frame.objectReference,
                   frame.scene, frame.compute, renderer, renderer.get("_currentRenderContext")};
         const auto depth = renderDepth++;
+        renderer.set("_callDepth", depth);
         const auto explicitTarget = renderer.get("_renderTarget");
         const auto outputTarget = explicitTarget.toBoolean() ? explicitTarget : renderer.get("_outputRenderTarget");
         const RenderTargetSelection target{buffer.isNull() ? outputTarget : buffer, call(renderer, "getMRT"),
@@ -862,6 +955,8 @@ struct Renderer::State {
                 data.set("depthInitialized", true);
             }
         }
+        auto managedContext = call(renderer.get("_renderContexts"), "get", {target.target, target.mrt, depth});
+        renderer.set("_currentRenderContext", managedContext);
         if (depth == renderLists.size()) renderLists.push_back(nativeRenderListsConstructor().construct());
         const auto lists = renderLists[depth];
         auto info = renderer.get("info");
@@ -874,41 +969,23 @@ struct Renderer::State {
         const auto timestamp = "r:" + stats.get("frameCalls").toString() + ":f" + info.get("frame").toString();
         const auto inspector = renderer.get("inspector");
         ViewState views;
-        RenderContext context{target, views};
-        currentRenderContext = &context;
-        auto managedContext = JSValue::object();
-        managedContext.set("renderTarget", target.target);
-        renderer.set("_currentRenderContext", managedContext);
+        ActivePass context{target, views};
+        currentPass = &context;
         call(inspector, "beginRender", {timestamp, scene, camera, target.target});
         if (scene.get("matrixWorldAutoUpdate").strictEquals(true)) call(scene, "updateMatrixWorld");
         camera = call(renderer, "_updateCamera", {camera, useXRCamera});
         const bool arrayCamera = camera.get("isArrayCamera").toBoolean();
         if (arrayCamera && camera.get("isMultiViewCamera").strictEquals(true))
             throw std::logic_error("Vulkan ArrayCamera drawing does not yet support hardware multiview");
-        bool layeredDepth = false;
-        double colorLayerCount = 1;
-        if (arrayCamera) {
-            if (target.target.isObject()) {
-                const auto colorTexture = target.target.get("texture");
-                const auto colorImage = colorTexture.isObject() ? colorTexture.get("image") : JSValue{};
-                if (colorImage.isObject()) colorLayerCount = colorImage.get("depth").toNumber();
-                const auto depthTexture = target.target.get("depthTexture");
-                const auto depthImage = depthTexture.isObject() ? depthTexture.get("image") : JSValue{};
-                layeredDepth = colorLayerCount > 1 && (depthTexture.isObject() ||
-                    target.target.get("depthBuffer").toBoolean() || target.target.get("stencilBuffer").toBoolean()) &&
-                    (target.target.get("useArrayDepthTexture").toBoolean() ||
-                     (depthImage.isObject() && depthImage.get("depth").toNumber() > 1));
-                const auto viewport = target.target.get("viewport");
-                const auto minDepth = viewport.get("minDepth"), maxDepth = viewport.get("maxDepth");
-                if (!minDepth.isUndefined()) views.minDepth = minDepth.toNumber();
-                if (!maxDepth.isUndefined()) views.maxDepth = maxDepth.toNumber();
-            }
-            if ((!target.target.isObject() || target.target.get("isPostProcessingRenderTarget").strictEquals(true)) &&
-                renderer.get("getPixelRatio").isCallable())
-                views.pixelRatio = call(renderer, "getPixelRatio").toNumber();
-        }
+        if (arrayCamera && (!target.target.isObject() || target.target.get("isPostProcessingRenderTarget").strictEquals(true)))
+            views.pixelRatio = call(renderer, "getPixelRatio").toNumber();
         if (fallbackScene.isUndefined()) fallbackScene = nativeSceneConstructor().construct();
         const auto sceneRef = scene.get("isScene").strictEquals(true) ? scene : fallbackScene;
+        const auto canvas = renderer.get("_canvasTarget");
+        updateContextRectangles(managedContext, canvas, target.target, target.mip);
+        if (!managedContext.get("clippingContext").toBoolean())
+            managedContext.set("clippingContext", nativeClippingContextConstructor().construct());
+        call(managedContext.get("clippingContext"), "updateGlobal", {sceneRef, camera});
         call(sceneRef, "onBeforeRender", {renderer, scene, camera, target.target});
         const auto projection = nativeMatrix4Constructor().construct();
         call(projection, "multiplyMatrices", {camera.get("projectionMatrix"), camera.get("matrixWorldInverse")});
@@ -918,39 +995,66 @@ struct Renderer::State {
         call(lists, "update", {JSValue(frame.frameId)});
         const auto list = call(lists, "get", {scene, camera, renderer.get("lighting")});
         call(list, "begin");
-        projectObject(renderer, scene, camera, list, frustum, projection, nativeVector4Constructor().construct(), 0);
+        projectObject(renderer, scene, camera, list, frustum, projection, nativeVector4Constructor().construct(), 0,
+                      managedContext.get("clippingContext"));
         call(list, "finish");
         if (renderer.get("sortObjects").strictEquals(true))
             call(list, "sort", {renderer.get("_opaqueSort"), renderer.get("_transparentSort")});
 
         const auto background = sceneRef.get("background");
-        managedContext.set("fullscreenPass", scene.get("isQuadMesh").strictEquals(true));
         const bool backgroundColor = background.isObject() && background.get("isColor").strictEquals(true);
+        managedContext.set("fullscreenPass", scene.get("isQuadMesh").strictEquals(true));
         bindTarget(renderer, target);
+        updateContextAttachments(managedContext, renderer, target.target, target.mip);
+        for (const auto* key : {"width", "height"})
+            managedContext.set(key, mipDimension(managedContext.get(key), target.mip));
+        managedContext.set("activeCubeFace", target.face);
+        managedContext.set("activeMipmapLevel", target.mip);
+        managedContext.set("occlusionQueryCount", list.get("occlusionQueryCount"));
+        finishContextRectangles(managedContext, canvas);
+        const auto vp = managedContext.get("viewportValue");
+        views.minDepth = vp.get("minDepth").toNumber();
+        views.maxDepth = vp.get("maxDepth").toNumber();
+        const auto fullWidth = managedContext.get("width").toNumber();
+        const auto fullHeight = managedContext.get("height").toNumber();
+        if (managedContext.get("viewport").toBoolean()) {
+            views.viewport = VulkanNodeRender::Viewport{
+                {vp.get("x").toNumber(), vp.get("y").toNumber(), vp.get("width").toNumber(), vp.get("height").toNumber()},
+                views.minDepth, views.maxDepth};
+        } else {
+            views.viewport = VulkanNodeRender::Viewport{{0, 0, fullWidth, fullHeight}};
+        }
+        const auto sc = managedContext.get("scissorValue");
+        if (managedContext.get("scissor").toBoolean())
+            views.scissor.set(sc.get("x").toNumber(), sc.get("y").toNumber(), sc.get("width").toNumber(), sc.get("height").toNumber());
+        else
+            views.scissor.set(0, 0, fullWidth, fullHeight);
         const bool autoClear = renderer.get("autoClear").strictEquals(true) || backgroundColor;
         auto clearColor = clearColorValue(renderer);
         if (backgroundColor) {
             clearColor = {background.get("r").toNumber(), background.get("g").toNumber(),
                           background.get("b").toNumber(), 1};
         }
-        if (target.target.isObject() && target.target.get("samples").toNumber() >= 4) {
-            const auto texture = target.target.get("texture");
-            const auto key = target.target.get("textures").get("length").toString() + ":" +
-                texture.get("format").toString() + ":" + texture.get("type").toString() + ":" +
-                target.target.get("samples").toString() + ":" + target.target.get("depthBuffer").toString() + ":" +
-                target.target.get("stencilBuffer").toString() + "-" +
-                (target.mrt.isObject() ? target.mrt.get("id").toString() : "default") + "-" + std::to_string(depth);
-            auto& saved = renderContextClearColors.try_emplace(key, std::array<double, 4>{0, 0, 0, 1}).first->second;
-            if (autoClear) saved = clearColor;
-            clearColor = saved;
+        if (autoClear) {
+            setContextColor(managedContext, clearColor);
+            managedContext.set("depthClearValue", call(renderer, "getClearDepth"));
+            managedContext.set("stencilClearValue", call(renderer, "getClearStencil"));
+        } else {
+            const auto color = managedContext.get("clearColorValue");
+            clearColor = {color.get("r").toNumber(), color.get("g").toNumber(),
+                          color.get("b").toNumber(), color.get("a").toNumber()};
         }
-        const bool clearColorBuffer = autoClear && renderer.get("autoClearColor").toBoolean();
-        const bool clearDepthBuffer = autoClear && renderer.get("autoClearDepth").toBoolean() &&
+        managedContext.set("clearColor", autoClear && renderer.get("autoClearColor").strictEquals(true));
+        managedContext.set("clearDepth", autoClear && renderer.get("autoClearDepth").strictEquals(true));
+        managedContext.set("clearStencil", autoClear && renderer.get("autoClearStencil").strictEquals(true));
+        managedContext.set("camera", camera);
+        const bool clearColorBuffer = managedContext.get("clearColor").toBoolean();
+        const bool clearDepthBuffer = managedContext.get("clearDepth").toBoolean() &&
             (target.target.isObject() || renderer.get("depth").toBoolean());
-        const bool clearStencilBuffer = autoClear && renderer.get("autoClearStencil").toBoolean() &&
+        const bool clearStencilBuffer = managedContext.get("clearStencil").toBoolean() &&
             (target.target.isObject() || renderer.get("stencil").toBoolean());
-        const auto clearDepth = call(renderer, "getClearDepth").toNumber();
-        const auto clearStencil = stencilClearValue(call(renderer, "getClearStencil"));
+        const auto clearDepth = managedContext.get("clearDepthValue").toNumber();
+        const auto clearStencil = stencilClearValue(managedContext.get("clearStencilValue"));
         const auto beginPass = [&](VulkanNodeRender::PassState& pass) {
             VulkanNodeRender::begin(*backend, pass, clearColorBuffer, clearDepthBuffer, clearStencilBuffer,
                                     target.mrt, clearColor, clearDepth, clearStencil);
@@ -967,7 +1071,9 @@ struct Renderer::State {
             }
             context.drawing = false;
         };
-        if (layeredDepth) {
+        const auto depthTexture = managedContext.get("depthTexture");
+        if (arrayCamera && depthTexture.isObject() && depthTexture.get("isArrayTexture").strictEquals(true)) {
+            const auto colorLayerCount = target.target.get("texture").get("image").get("depth").toNumber();
             const auto layerCount = camera.get("cameras").length();
             if (layerCount > colorLayerCount)
                 throw std::invalid_argument("ArrayCamera has more views than the render target has layers");
@@ -984,12 +1090,6 @@ struct Renderer::State {
                     bindTarget(renderer, selection);
                     VulkanNodeRender::PassState layerPass;
                     beginPass(layerPass);
-                    if (views.minDepth != 0 || views.maxDepth != 1) {
-                        Vector4 viewport;
-                        backend->getCurrentViewport(viewport);
-                        views.viewport = VulkanNodeRender::Viewport{{viewport.x, viewport.y, viewport.z, viewport.w},
-                                                                  views.minDepth, views.maxDepth};
-                    }
                     auto next = layers[layer].begin();
                     const auto drawUpTo = [&](std::size_t drawCount) {
                         while (next != layers[layer].end() && *next < drawCount) {
@@ -1025,7 +1125,7 @@ struct Renderer::State {
         }
         call(sceneRef, "onAfterRender", {renderer, scene, camera, target.target});
         call(inspector, "finishRender", {timestamp});
-        return {};
+        return managedContext;
     }
 
     JSValue programFor(const JSValue& node, const JSValue& renderer) {
@@ -1281,6 +1381,8 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     object_.set("_outputRenderTarget", nullptr);
     object_.set("_outputBufferType", HalfFloatType);
     object_.set("_currentRenderContext", nullptr);
+    object_.set("_renderContexts", nullptr);
+    object_.set("_callDepth", -1);
     object_.set("_frameBufferTargets", createNativeMap());
     object_.set("_quadCache", createNativeMap());
     object_.set("_getFrameBufferTarget", JSValue::function(frameBufferTarget, {}, "_getFrameBufferTarget", 0));
@@ -1451,7 +1553,7 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
             return {};
         }, {token, name}, name, arity));
     }
-    for (const auto* name : {"init", "render", "compute", "computeAsync", "getArrayBufferAsync",
+    for (const auto* name : {"init", "render", "_renderScene", "compute", "computeAsync", "getArrayBufferAsync",
                              "setRenderTarget", "getRenderTarget", "getActiveCubeFace", "getActiveMipmapLevel", "hasCompatibility",
                              "setMRT", "getMRT", "getCanvasTarget", "setCanvasTarget",
                              "setOutputRenderTarget", "getOutputRenderTarget", "getOutputBufferType",
@@ -1464,8 +1566,14 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
             const auto state = State::lock(c[0]);
             if (method.strictEquals("compute"))
                 return state->compute(renderer, argument(args, 0), argument(args, 1, nullptr));
-            if (method.strictEquals("render"))
-                return state->render(renderer, argument(args, 0), argument(args, 1));
+            if (method.strictEquals("render")) {
+                if (renderer.get("_initialized").strictEquals(false))
+                    throw std::logic_error("THREE.Renderer: .render() called before the backend is initialized. Use \"await renderer.init();\" before rendering.");
+                call(renderer, "_renderScene", {argument(args, 0), argument(args, 1)});
+                return {};
+            }
+            if (method.strictEquals("_renderScene"))
+                return state->render(renderer, argument(args, 0), argument(args, 1), argument(args, 2, true).toBoolean());
             if (method.strictEquals("getRenderTarget")) return renderer.get("_renderTarget");
             if (method.strictEquals("getCanvasTarget")) return renderer.get("_canvasTarget");
             if (method.strictEquals("setCanvasTarget")) {
@@ -1522,7 +1630,7 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
             }
             return state->readback(renderer, c[0], args);
         }, {token, name}, name, std::string_view(name) == "readRenderTargetPixelsAsync" ? 5 :
-            std::string_view(name) == "render" ? 2 : name[0] == 'c' ||
+            std::string_view(name) == "render" || std::string_view(name) == "_renderScene" ? 2 : name[0] == 'c' ||
             std::string_view(name) == "getArrayBufferAsync" || std::string_view(name) == "getDrawingBufferSize" ||
             std::string_view(name).starts_with("set") ? 1 : 0));
     }

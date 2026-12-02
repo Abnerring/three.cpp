@@ -1109,6 +1109,14 @@ if(THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)
         COMMAND "${THREECPP_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/unit/utils/parity/compare-lights-node.mjs"
         "${THREEJS_SOURCE_DIR}" "$<TARGET_FILE:ThreeJsLightsNodeParityProbe>")
 endif()
+add_executable(ThreeJsRenderContextsParityProbe unit/utils/parity/RenderContextsParityProbe.cpp)
+target_link_libraries(ThreeJsRenderContextsParityProbe PRIVATE threecpp::threecpp)
+if(THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)
+    add_test(NAME threecpp.threejs-render-contexts-parity
+        COMMAND "${THREECPP_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/unit/utils/parity/compare-render-contexts.mjs"
+            "${THREEJS_SOURCE_DIR}" "$<TARGET_FILE:ThreeJsRenderContextsParityProbe>")
+endif()
+
 add_executable(ThreeJsRendererUtilsParityProbe unit/utils/parity/RendererUtilsParityProbe.cpp)
 target_link_libraries(ThreeJsRendererUtilsParityProbe PRIVATE threecpp::threecpp)
 if(THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)

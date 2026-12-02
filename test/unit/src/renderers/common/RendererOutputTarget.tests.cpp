@@ -7,7 +7,10 @@
 #include "materials/nodes/MeshBasicNodeMaterial.h"
 #include "math/Color.h"
 #include "math/ColorManagement.h"
+#include "math/Plane.h"
+#include "math/Vector3.h"
 #include "nodes/tsl/TSLBase.h"
+#include "objects/ClippingGroup.h"
 #include "objects/Mesh.h"
 #include "renderers/webgpu/WebGPURenderer.h"
 #include "scenes/Scene.h"
@@ -40,6 +43,21 @@ void expectViewport(const JSValue& vector, std::array<int, 4> components, const 
 }
 
 void run() {
+    const auto groupClass = nativeGroupConstructor();
+    const auto clipClass = nativeClippingGroupConstructor();
+    expect(groupClass.getPrototype(), nativeObject3DConstructor(), "Group extends Object3D");
+    expect(clipClass.getPrototype(), groupClass, "ClippingGroup extends Group");
+    auto group = clipClass.construct();
+    expect(group.getPrototype().getPrototype(), groupClass.get("prototype"), "ClippingGroup inherits the Group prototype");
+    expect(group.get("type"), "Group", "ClippingGroup inherits the Group type");
+    expect(group.get("clipShadows"), false, "Shadow clipping defaults off");
+    group.set("enabled", false);
+    call(group.get("clippingPlanes"), "push", {nativePlaneConstructor().construct()});
+    const auto clone = call(group, "clone");
+    expect(clone.getPrototype(), clipClass.get("prototype"), "Cloning preserves the derived constructor");
+    expect(clone.get("enabled"), true, "Inherited clone keeps the constructor clipping defaults");
+    expect(clone.get("clippingPlanes").get("length"), 0, "Clones start with a fresh plane array");
+
     WebGPURenderer renderer(VulkanRendererParameters{32, 20});
     auto runtime = renderer.object();
     runtime.set("_samples", 4);
@@ -263,6 +281,216 @@ void runLayeredOutput(WebGPURenderer& renderer) {
     expect(call(quads, "has", {intermediate}), false, "Disposing the layered destination evicts its output quad");
 }
 
+struct ContextScene {
+    JSValue scene = nativeSceneConstructor().construct();
+    JSValue camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
+    JSValue mesh;
+    JSValue seen = JSValue::object();
+
+    explicit ContextScene(double gray) {
+        call(camera.get("position"), "set", {0, 0, 4});
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        material.set("fragmentNode", nativeTSLBase().get("vec4").call({}, {gray, gray, gray, 1}));
+        material.set("depthTest", false);
+        material.set("depthWrite", false);
+        mesh = nativeMeshConstructor().construct({nativePlaneGeometryConstructor().construct({2, 2}), material});
+        call(scene, "add", {mesh});
+        const auto observe = [&](const char* stage) {
+            return JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+                auto seen = captures[0];
+                const auto context = args[0].get("_currentRenderContext");
+                auto event = JSValue::object();
+                event.set("context", context);
+                event.set("cameraArgument", args[2]);
+                if (args.size() == 4) event.set("targetArgument", args[3]);
+                if (context.isObject()) {
+                    for (const auto* field : {"camera", "renderTarget", "textures", "depthTexture", "width", "height",
+                                              "activeCubeFace", "activeMipmapLevel", "viewport", "scissor"})
+                        event.set(field, context.get(field));
+                    const auto viewport = context.get("viewportValue");
+                    event.set("viewportValue", call(viewport, "clone"));
+                    event.set("scissorValue", call(context.get("scissorValue"), "clone"));
+                    event.set("minDepth", viewport.get("minDepth"));
+                    event.set("maxDepth", viewport.get("maxDepth"));
+                }
+                seen.set(captures[1], event);
+                return {};
+            }, {seen, stage});
+        };
+        scene.set("onBeforeRender", observe("sceneBefore"));
+        mesh.set("onBeforeRender", observe("objectBefore"));
+        mesh.set("onAfterRender", observe("objectAfter"));
+        scene.set("onAfterRender", observe("sceneAfter"));
+    }
+};
+
+void runRenderContexts(WebGPURenderer& renderer) {
+    auto options = JSValue::object();
+    options.set("depthBuffer", false);
+    options.set("generateMipmaps", true);
+    options.set("mipmapsAutoUpdate", false);
+    options.set("minFilter", NearestMipmapNearestFilter);
+    const auto primeTarget = nativeRenderTargetConstructor().construct({16, 12, options});
+    call(primeTarget.get("viewport"), "set", {1.75, 0.5, 13.875, 11.75});
+    auto primeViewport = primeTarget.get("viewport");
+    primeViewport.set("minDepth", 0.25);
+    primeViewport.set("maxDepth", 0.75);
+    ContextScene prime(0.5);
+    renderer.setRenderTarget(primeTarget, 0, 1);
+    renderer.render(prime.scene, prime.camera);
+    const auto primeDraw = prime.seen.get("objectBefore");
+    expect(primeDraw.get("activeMipmapLevel"), 1, "Object sees the selected mip level");
+    expect(primeDraw.get("width"), 8, "Mip width");
+    expect(primeDraw.get("height"), 6, "Mip height");
+    expectViewport(primeDraw.get("viewportValue"), {1, 0, 6, 5}, "Mip viewport floors the origin and shifts only the extent");
+    expect(primeDraw.get("minDepth"), 0.25, "Mip viewport retains minDepth");
+    expect(primeDraw.get("maxDepth"), 0.75, "Mip viewport retains maxDepth");
+
+    auto outerOptions = JSValue::object();
+    outerOptions.set("depthBuffer", false);
+    outerOptions.set("depth", 2);
+    auto outerTarget = nativeRenderTargetConstructor().construct({16, 12, outerOptions});
+    call(outerTarget.get("viewport"), "set", {1, 1, 12, 10});
+    call(outerTarget.get("scissor"), "set", {3, 2, 20, 16});
+    call(renderer.object(), "setScissorTest", {true});
+    outerTarget.set("scissorTest", true);
+    const auto innerTarget = nativeRenderTargetConstructor().construct({10, 8, options});
+    ContextScene outer(0.25), inner(0.75);
+    outer.mesh.set("onBeforeRender", JSValue::function(+[](const JSValue& mesh, const Args& args, const Args& c) -> JSValue {
+        c[0].call(mesh, args);
+        const auto renderer = args[0];
+        const auto context = renderer.get("_currentRenderContext");
+        const auto target = call(renderer, "getRenderTarget");
+        const auto face = call(renderer, "getActiveCubeFace");
+        const auto mip = call(renderer, "getActiveMipmapLevel");
+        call(renderer, "setRenderTarget", {c[1]});
+        call(renderer, "render", {c[2], c[3]});
+        expect(renderer.get("_currentRenderContext"), context, "Nested render returns to the outer object context");
+        call(renderer, "setRenderTarget", {target, face, mip});
+        return {};
+    }, {outer.mesh.get("onBeforeRender"), innerTarget, inner.scene, inner.camera}));
+    renderer.setRenderTarget(outerTarget, 1);
+    renderer.render(outer.scene, outer.camera);
+
+    const auto before = outer.seen.get("sceneBefore");
+    const auto draw = outer.seen.get("objectBefore");
+    const auto innerDraw = inner.seen.get("objectBefore");
+    const auto outerContext = draw.get("context");
+    expect(before.get("context"), primeDraw.get("context"), "Compatible attachments share the top-level context");
+    expect(before.get("context"), outerContext, "Scene and mesh see the same context");
+    expect(before.get("cameraArgument"), outer.camera, "Scene receives this render's camera");
+    expect(before.get("targetArgument"), outerTarget, "Scene receives this render's target");
+    expect(before.get("camera"), prime.camera, "Scene callback precedes assigning the current camera");
+    expect(before.get("renderTarget"), primeTarget, "Scene callback precedes assigning the current target");
+    expect(before.get("activeMipmapLevel"), 1, "Scene callback still sees the preceding mip level");
+    expectViewport(before.get("viewportValue"), {1, 1, 12, 10}, "Scene sees the incoming viewport");
+    expectViewport(before.get("scissorValue"), {3, 2, 20, 16}, "Scene receives the scissor before clipping");
+    expect(draw.get("camera"), outer.camera, "Outer object sees its camera");
+    expect(draw.get("renderTarget"), outerTarget, "Outer object sees its target");
+    expect(draw.get("textures"), outerTarget.get("textures"), "Context exposes the active attachment array");
+    expect(draw.get("depthTexture"), nullptr, "Color-only target has no depth texture");
+    expect(draw.get("activeCubeFace"), 1, "Outer object sees its selected array layer");
+    expect(draw.get("activeMipmapLevel"), 0, "Outer object sees the new mip level");
+    expect(draw.get("viewport"), true, "Non-full viewport is active");
+    expect(draw.get("scissor"), true, "Partial scissor is active when enabled on the canvas");
+    expectViewport(draw.get("scissorValue"), {3, 2, 13, 10}, "Object sees the scissor clipped to target bounds");
+    expect(innerDraw.get("context").strictEquals(outerContext), false, "Reentry isolates otherwise compatible contexts");
+    expect(innerDraw.get("camera"), inner.camera, "Nested object sees its camera");
+    expect(innerDraw.get("renderTarget"), innerTarget, "Nested object sees its target");
+    expect(innerDraw.get("width"), 10, "Nested target width");
+    expect(innerDraw.get("height"), 8, "Nested target height");
+    expect(inner.seen.get("objectAfter").get("context"), innerDraw.get("context"), "Inner object finishes inside the inner context");
+    expect(inner.seen.get("sceneAfter").get("context"), outerContext, "Inner scene finishes after restoring the outer context");
+    expect(outer.seen.get("objectAfter").get("renderTarget"), outerTarget, "Outer object resumes on its array target");
+    expect(outer.seen.get("objectAfter").get("activeCubeFace"), 1, "Outer object resumes on the selected layer");
+    expect(outer.seen.get("sceneAfter").get("context"), nullptr, "Top-level scene finishes after restoring the idle context");
+    expectGray(readPixel(renderer, outerTarget, 7, 6, 1), 64, "Outer draw resumes on its original layer");
+    expectGray(readPixel(renderer, outerTarget, 2, 6, 1), 0, "Canvas scissor excludes pixels inside the outer viewport");
+    expectGray(readPixel(renderer, innerTarget, 5, 4), 191, "Nested draw writes to its own framebuffer");
+
+    call(renderer.object(), "setScissorTest", {false});
+    auto depthTarget = nativeRenderTargetConstructor().construct({10, 8});
+    depthTarget.set("scissorTest", true);
+    call(depthTarget.get("scissor"), "set", {1, 1, 5, 4});
+    renderer.setRenderTarget(depthTarget);
+    renderer.render(prime.scene, prime.camera);
+    const auto depthDraw = prime.seen.get("objectBefore");
+    expect(depthDraw.get("context").strictEquals(outerContext), false, "Depth attachments have a distinct context at the same call depth");
+    expect(depthDraw.get("depthTexture").get("isDepthTexture"), true, "Object sees the generated depth attachment");
+    expect(depthDraw.get("scissor"), false, "Target scissor alone does not enable the context scissor");
+    expectGray(readPixel(renderer, depthTarget, 8, 6), 128, "The whole target is drawn while the canvas scissor is disabled");
+    const auto runtime = renderer.object();
+    expect(call(runtime, "_renderScene", {prime.scene, prime.camera}), depthDraw.get("context"),
+           "Internal render returns its cached context after restoring the outer render");
+    expect(renderer.render(prime.scene, prime.camera).isUndefined(), true, "Public render returns undefined");
+    renderer.clear();
+    const auto clearContext = call(runtime.get("_renderContexts"), "get", {depthTarget, nullptr, -1});
+    expect(clearContext.strictEquals(depthDraw.get("context")), false, "Manual clear uses a separate context");
+    expect(clearContext.get("renderTarget"), depthTarget, "Manual clear records the selected target");
+    expect(clearContext.get("depthTexture"), depthDraw.get("depthTexture"), "Manual clear reuses the target depth texture");
+    renderer.setRenderTarget(nullptr);
+}
+
+void runClippingPixels(WebGPURenderer& renderer) {
+    const auto scene = nativeSceneConstructor().construct();
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
+    call(camera.get("position"), "set", {0, 0, 4});
+    const auto geometry = nativePlaneGeometryConstructor().construct({3, 3});
+    const auto vec4 = nativeTSLBase().get("vec4");
+    const auto mesh = [&](double gray, double z, int order) {
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        material.set("fragmentNode", vec4.call({}, {gray, gray, gray, 1}));
+        auto result = nativeMeshConstructor().construct({geometry, material});
+        result.set("renderOrder", order);
+        result.get("position").set("z", z);
+        return result;
+    };
+    auto group = nativeClippingGroupConstructor().construct();
+    const auto clipPlane = [](int x, int y) {
+        return nativePlaneConstructor().construct({nativeVector3Constructor().construct({x, y, 0}), 0});
+    };
+    auto x = clipPlane(1, 0);
+    call(group.get("clippingPlanes"), "push", {x});
+    const auto subgroup = nativeGroupConstructor().construct();
+    call(subgroup, "add", {mesh(0.75, 0, 0)});
+    call(group, "add", {subgroup});
+    call(scene, "add", {group, mesh(0.25, -0.5, 1)});
+    const auto target = nativeRenderTargetConstructor().construct({16, 16});
+    renderer.setRenderTarget(target);
+    const auto check = [&](unsigned col, unsigned row, int gray, const char* why) {
+        expectGray(readPixel(renderer, target, col, row), gray, why);
+    };
+    renderer.render(scene, camera);
+    check(3, 8, 64, "Outside the group plane the root mesh remains visible");
+    check(10, 8, 191, "The grouped mesh covers the positive half-space");
+
+    x.set("constant", -0.5);
+    renderer.render(scene, camera);
+    check(10, 8, 64, "Editing the plane in place moves the clip boundary");
+    check(13, 8, 191, "Pixels beyond the moved plane remain visible");
+    camera.get("position").set("x", 0.25);
+    renderer.render(scene, camera);
+    check(10, 8, 191, "The clipping plane remains in world space as the camera moves");
+    camera.get("position").set("x", 0);
+    group.set("enabled", false);
+    renderer.render(scene, camera);
+    check(3, 8, 191, "Disabling the group restores the formerly clipped pixels");
+
+    group.set("enabled", true);
+    x.set("constant", 0);
+    call(group.get("clippingPlanes"), "push", {clipPlane(0, 1)});
+    renderer.render(scene, camera);
+    check(3, 3, 64, "Union discards when only the x plane clips");
+    check(12, 12, 64, "Union discards when only the y plane clips");
+    check(12, 3, 191, "Union preserves pixels inside both planes");
+    group.set("clipIntersection", true);
+    renderer.render(scene, camera);
+    check(3, 3, 191, "Intersection retains a pixel clipped by just the x plane");
+    check(12, 12, 191, "Intersection retains a pixel clipped by just the y plane");
+    check(3, 12, 64, "Intersection discards a pixel clipped by both planes");
+    renderer.setRenderTarget(nullptr);
+}
+
 void runPixels(bool validation) {
     constexpr unsigned extent = 16;
     WebGPURenderer renderer(VulkanRendererParameters{extent, extent, validation});
@@ -367,6 +595,8 @@ void runPixels(bool validation) {
     check(nullptr, 225, "Second frame blends into retained linear color and converts .75");
     renderer.object().set("autoClear", true);
     runLayeredOutput(renderer);
+    runRenderContexts(renderer);
+    runClippingPixels(renderer);
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }
 }
