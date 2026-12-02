@@ -568,6 +568,8 @@ if(THREECPP_BUILD_ADDONS)
         unit/addons/tsl/SpotLightDataNode.tests.cpp
         unit/addons/tsl/PointLightDataNode.tests.cpp
         unit/addons/tsl/LightProbeGridNode.tests.cpp
+        unit/addons/tsl/ClusteredLightsNode.tests.cpp
+        unit/addons/tsl/RNoise.tests.cpp
         unit/addons/helpers/OctreeHelper.tests.cpp
         unit/addons/loaders/3MFLoader.tests.cpp
         unit/addons/loaders/3MFMetadata.tests.cpp

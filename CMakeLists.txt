@@ -672,6 +672,7 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/tsl/math/voronoiNoise.cpp
         examples/jsm/tsl/utils/GroundedSkybox.cpp
         examples/jsm/tsl/utils/Raymarching.cpp
+        examples/jsm/tsl/utils/RNoise.cpp
         examples/jsm/tsl/utils/SoftParticles.cpp
         examples/jsm/tsl/lighting/data/AmbientLightDataNode.cpp
         examples/jsm/tsl/lighting/data/DirectionalLightDataNode.cpp
@@ -680,6 +681,7 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/tsl/lighting/data/PointLightDataNode.cpp
         examples/jsm/tsl/lighting/DynamicLightsNode.cpp
         examples/jsm/tsl/lighting/LightProbeGridNode.cpp
+        examples/jsm/tsl/lighting/ClusteredLightsNode.cpp
         examples/jsm/math/SimplexNoise.cpp
         examples/jsm/math/MeshSurfaceSampler.cpp
         examples/jsm/utils/CameraUtils.cpp
