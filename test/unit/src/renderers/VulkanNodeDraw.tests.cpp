@@ -45,6 +45,7 @@
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
 #include "tsl/display/DotScreenNode.h"
 #include "tsl/display/RGBShiftNode.h"
+#include "tsl/display/SharpenNode.h"
 #include "tsl/display/SobelOperatorNode.h"
 #include "tsl/display/MotionBlur.h"
 #include "tsl/display/Shape.h"
@@ -141,6 +142,84 @@ void expectPixel(const std::vector<std::uint8_t>& pixels, std::uint32_t x, std::
 
 void expectPixel(const std::vector<std::uint8_t>& pixels, std::uint32_t x, RGB expected, const char* sample) {
     expectPixel(pixels, x, size / 2, expected, sample);
+}
+
+void runRenderObjectFunction(bool validation) {
+    WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
+    renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
+    await(renderer.init());
+    require(!validation || renderer.vulkanBackend().getInfo().validationEnabled, "Khronos validation is inactive");
+    require(renderer.getRenderObjectFunction().isNull(), "The initial render object function should be null");
+    const auto scene = nativeSceneConstructor().construct();
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+    call(camera.get("position"), "set", {0, 0, 3});
+    const auto geometry = nativePlaneGeometryConstructor().construct({.8, .8});
+    const auto vec4 = nativeTSLBase().get("vec4");
+    const auto left = quad(geometry, vec4.call({}, {1, 0, 0, 1}), -.5, 0, 0);
+    const auto right = quad(geometry, vec4.call({}, {0, 1, 0, 1}), .5, 0, 1);
+    auto replacement = nativeMeshBasicNodeMaterialConstructor().construct();
+    replacement.set("fragmentNode", vec4.call({}, {0, 0, 1, 1}));
+    call(scene, "add", {left, right});
+    const auto nestedTarget = nativeRenderTargetConstructor().construct({size, size});
+    auto trace = JSValue::object();
+    trace.set("count", 0);
+    const auto hook = JSValue::function(+[](const JSValue& receiver, const Args& args, const Args& captures) -> JSValue {
+        auto trace = captures[0];
+        const auto count = trace.get("count").toNumber();
+        trace.set("count", count + 1);
+        require(receiver.strictEquals(captures[1]) && args.size() == 9, "Unexpected render object receiver or arity");
+        require(args[0].strictEquals(captures[count == 0 ? 4 : 5]) && args[1].strictEquals(captures[2]) &&
+                args[2].strictEquals(captures[3]) && args[3].strictEquals(args[0].get("geometry")) &&
+                args[4].strictEquals(args[0].get("material")) && args[5].isNull() &&
+                args[6].isObject() && args[7].isObject() && args[8].isNull(), "Unexpected render item arguments");
+        if (count == 0) {
+            call(receiver, "setRenderObjectFunction", {nullptr});
+            call(receiver, "setRenderTarget", {captures[6]});
+            call(receiver, "render", {args[1], args[2]});
+            call(receiver, "setRenderTarget", {nullptr});
+        } else {
+            Args delegated = args;
+            delegated[4] = captures[7];
+            call(receiver, "renderObject", delegated);
+        }
+        return {};
+    }, {trace, renderer.object(), scene, camera, left, right, nestedTarget, replacement});
+    renderer.setRenderObjectFunction(hook);
+    require(renderer.getRenderObjectFunction().strictEquals(hook), "Setter lost render object function identity");
+    renderer.render(scene, camera);
+    require(trace.get("count").strictEquals(2) && renderer.getRenderObjectFunction().isNull(),
+            "Nested render changed the outer callback or the reset did not persist");
+    const auto pixels = renderer.vulkanBackend().readPixels();
+    expectPixel(pixels, size / 4, black, "Outer callback skipped the left mesh");
+    expectPixel(pixels, size * 3 / 4, blue, "Outer callback delegated with replacement material");
+    for (const auto x : {size / 4, size * 3 / 4}) {
+        const auto sample = await(renderer.readRenderTargetPixelsAsync(nestedTarget, x, size / 2, 1, 1));
+        const auto expected = x == size / 4 ? red : green;
+        for (unsigned i = 0; i < 3; ++i)
+            require(sample.get(JSValue(i)).strictEquals(int(expected[i])), "Nested default drawing lost an original material");
+    }
+
+    call(scene, "remove", {left});
+    auto material = right.get("material");
+    material.set("transmission", 1);
+    material.set("side", DoubleSide);
+    material.set("forceSinglePass", false);
+    trace.set("count", 0);
+    renderer.setRenderObjectFunction(JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+        auto trace = captures[0];
+        const auto count = trace.get("count").toNumber();
+        require(count == 0 ? args[8].strictEquals("backSide") && args[4].get("side").strictEquals(BackSide) :
+                             args[8].isNull() && args[4].get("side").strictEquals(FrontSide),
+                "Wrong transparent pass ID or material side");
+        trace.set("count", count + 1);
+        return {};
+    }, {trace}));
+    renderer.render(scene, camera);
+    require(trace.get("count").strictEquals(2) && material.get("side").strictEquals(DoubleSide),
+            "A transmissive mesh requires two callback passes and restoration of its original side");
+    renderer.setRenderObjectFunction(nullptr);
+    call(nestedTarget, "dispose");
+    for (const auto& message : renderer.vulkanBackend().getValidationMessages()) throw std::runtime_error(message);
 }
 
 void runCustomSort(WebGPURenderer& renderer, const JSValue& camera) {
@@ -436,6 +515,48 @@ void runDisplayAddons(bool validation) {
     expectPixel(nextEdges, 18, 20, {119, 119, 255}, "Sobel updates both gradient axes", 1);
     expectPixel(nextEdges, 6, 33, blue, "Sobel uses the next frame's texel height");
     expectPixel(nextEdges, 44, 42, blue, "Sobel keeps the new flat corner black");
+
+    std::vector<RGB> sharpenColors;
+    std::vector<std::uint8_t> sharpenAlpha;
+    for (int y = 0; y < 5; ++y) {
+        for (int x = 0; x < 5; ++x) {
+            sharpenColors.push_back({static_cast<std::uint8_t>(50 + 13*x + 4*y),
+                                     static_cast<std::uint8_t>(70 + 8*y), static_cast<std::uint8_t>(145 - 7*x)});
+            sharpenAlpha.push_back(static_cast<std::uint8_t>(12 + 7*(5*y + x)));
+        }
+    }
+    sharpenColors[12] = {138, 120, 155};
+    sharpenAlpha[12] = 91;
+    const auto sharpenInput = texture(5, 5, sharpenColors, sharpenAlpha);
+    const auto sharpenTarget = nativeRenderTargetConstructor().construct({size, size});
+    const auto sharpen = nativeSharpenNodeBinding("sharpen");
+    renderer.setRenderTarget(sharpenTarget);
+    // Match sharpen-pixels.html, including the separate half-float pass and the restored outer target.
+    const auto checkSharpen = [&](const Args& args, const char* channels, RGB center, RGB neighbor) {
+        auto effect = sharpen.call({}, args);
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        material.set("fragmentNode", vec4.call({}, {effect.get(channels), 1}));
+        renderer.render(textureScene(material), camera);
+        require(renderer.getRenderTarget().strictEquals(sharpenTarget), "Sharpen lost the outer render target");
+        for (const auto& [x, expected] : {std::pair{24, center}, std::pair{14, neighbor}}) {
+            const auto bytes = await(renderer.readRenderTargetPixelsAsync(sharpenTarget, x, 24, 1, 1));
+            for (std::size_t channel = 0; channel < expected.size(); ++channel) {
+                const auto actual = bytes.get(JSValue(channel)).toNumber();
+                if (std::abs(actual - expected[channel]) > 1) {
+                    throw std::runtime_error("Sharpen at x=" + std::to_string(x) + " channel " + std::to_string(channel) +
+                        " expected " + std::to_string(expected[channel]) + ", got " + std::to_string(actual));
+                }
+            }
+        }
+        call(effect, "dispose");
+    };
+    checkSharpen({sharpenInput}, "rgb", {205, 162, 185}, {63, 81, 134});
+    checkSharpen({sharpenInput, 2, false}, "rgb", {148, 126, 159}, {69, 85, 137});
+    checkSharpen({sharpenInput, 0, true}, "rgb", {168, 139, 168}, {63, 81, 134});
+    checkSharpen({sharpenInput, 0, false}, "rgb", {232, 179, 197}, {61, 80, 134});
+    checkSharpen({sharpenInput}, "aaa", {91, 91, 91}, {89, 89, 89});
+    renderer.setRenderTarget(nullptr);
+    call(sharpenTarget, "dispose");
 
     const auto band = texture(4, 1, {{90, 0, 0}, {0, 60, 0}, {0, 0, 30}, black});
     const auto velocity = nativeTSLBaseBinding("vec2").call({}, {0.5, 0});
@@ -3295,6 +3416,7 @@ int main(int argc, char** argv) {
     try {
         bool validation = false;
         bool reversedDepth = false;
+        bool renderObjectFunction = false;
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
         bool displayAddons = false;
 #endif
@@ -3302,6 +3424,7 @@ int main(int argc, char** argv) {
             const auto option = std::string_view(argv[i]);
             if (option == "--validation") validation = true;
             else if (option == "--reversed-depth") reversedDepth = true;
+            else if (option == "--render-object-function") renderObjectFunction = true;
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
             else if (option == "--display-addons") displayAddons = true;
 #endif
@@ -3314,11 +3437,17 @@ int main(int argc, char** argv) {
             return 0;
         }
 #endif
+        if (renderObjectFunction) {
+            runRenderObjectFunction(validation);
+            std::cout << "Native renderObject callback and nested Vulkan draws passed\n";
+            return 0;
+        }
         if (reversedDepth) {
             for (const bool stencil : {false, true}) runReversedDefaultDepth(validation, stencil);
             std::cout << "Native TSL Vulkan reversed depth scenarios passed\n";
             return 0;
         }
+        runRenderObjectFunction(validation);
         run(validation);
         std::cout << "Native TSL Vulkan draw scenarios passed\n";
         return 0;

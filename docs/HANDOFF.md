@@ -1,3 +1,7 @@
+# 2026-12-03 SharpenNode 与嵌套渲染回调
+
+已提交 RCAS 锐化节点实现。现代 Renderer 支持获取、设置逐对象绘制回调和委托默认绘制。节点图、固定版 WebGPU 与 Windows Vulkan 的像素及嵌套绘制回调均已核对。官方自有扩展还缺 264 个对应文件。
+
 # 2026-12-03 无切线法线贴图与 WGSL 导数
 
 WGSLNodeBuilder 已按固定版将 dFdy 生成为 -dpdy。在 Windows Vulkan 上验证了 MaterialX 缺切线时的表现、普通 TSL 法线贴图和有符号 UV 导数。测试覆盖镜像、单轴缩放及重合 UV。

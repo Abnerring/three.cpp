@@ -16,6 +16,10 @@ class Renderer {
     JSValue getAnimationLoop() const;
     void setOpaqueSort(JSValue method);
     void setTransparentSort(JSValue method);
+    void setRenderObjectFunction(JSValue method);
+    JSValue getRenderObjectFunction() const;
+    void renderObject(JSValue object, JSValue scene, JSValue camera, JSValue geometry, JSValue material,
+                      JSValue group, JSValue lights, JSValue clippingContext = nullptr, JSValue passId = nullptr);
     JSValue render(JSValue scene, JSValue camera);
     JSValue compute(JSValue computeNodes, JSValue dispatchSize = nullptr);
     JSValue computeAsync(JSValue computeNodes, JSValue dispatchSize = nullptr);

@@ -25,6 +25,8 @@ const shifts = await load('examples/jsm/tsl/display/RGBShiftNode.js');
 assert.deepEqual(Object.keys(shifts), ['default', 'rgbShift']);
 const sobelModule = await load('examples/jsm/tsl/display/SobelOperatorNode.js');
 assert.deepEqual(Object.keys(sobelModule), ['default', 'sobel']);
+const sharpenModule = await load('examples/jsm/tsl/display/SharpenNode.js');
+assert.deepEqual(Object.keys(sharpenModule), ['default', 'sharpen']);
 const displays = {};
 for (const [file, name] of [['Shape', 'circle'], ['MotionBlur', 'motionBlur'], ['lensDirt', 'lensDirt'], ['hashBlur', 'hashBlur'], ['boxBlur', 'boxBlur']]) {
     const module = await load('examples/jsm/tsl/display/' + file + '.js');
@@ -44,8 +46,9 @@ const accessors = new Map([
     [tsl.modelWorldMatrixInverse, '@modelWorldMatrixInverse']
 ]);
 
-function graph(root, display = false) {
+function graph(root, display = false, sampleMode = false) {
     const nodeFields = display ? [...fields, 'attributeName', 'textureNode', 'referenceNode', '_value', 'readOnly', 'indexNode'] : fields;
+    if (sampleMode) nodeFields.push('sampler');
     const seen = new Map();
     const objects = [];
     function encode(value) {
@@ -166,6 +169,61 @@ function rgbShiftEffect(mode) {
         assert.equal(calls[1], coord);
     }
     return graph(out, true);
+}
+
+function sharpenEffect(mode) {
+    const { default: SharpenNode, sharpen } = sharpenModule;
+    const original = texture('original', tsl.vec2(.125, .875));
+    const amount = tsl.float(.75), denoise = tsl.bool(true);
+    const source = mode === 'converted' ? tsl.vec4(.15, .35, .7, .6) : original;
+    const effect = mode === 'nodes' ? new SharpenNode(source, amount, denoise) :
+        mode === 'zero' ? sharpen(source, 0, true) : sharpen(source);
+    const selected = effect.textureNode;
+    const target = effect._renderTarget, output = effect.getTextureNode();
+    const out = {
+        classInfo: [SharpenNode.type, SharpenNode.length, sharpen.length, effect instanceof SharpenNode,
+            effect instanceof Node, effect.nodeType, effect.isSharpenNode, effect.updateBeforeType],
+        target: [target.width, target.height, target.depthBuffer, target.texture.type, target.texture.name,
+            output.isPassTextureNode, output.passNode === effect, output.value === target.texture, effect._material === null],
+        identity: [selected === source, selected.isRTTNode, new SharpenNode(source).textureNode === source,
+            effect.sharpness === amount, effect.denoise === denoise],
+        sharpness: effect.sharpness, denoise: effect.denoise
+    };
+    const events = [];
+    const listen = (object, label) => object.addEventListener('dispose', () => events.push(label));
+    listen(effect, 'node');
+    listen(target, 'target');
+    if (mode === 'default') effect.dispose();
+    effect.setSize(7, 3);
+    effect.setSize(7, 3);
+    out.size = [target.width, target.height, effect.getTextureNode() === output];
+
+    const properties = {}, builder = {
+        context: {},
+        getSharedContext() { return this.context; },
+        getNodeProperties(node) { assert.equal(node, effect); return properties; }
+    };
+    const firstOutput = effect.setup(builder);
+    const material = effect._material, first = material.fragmentNode;
+    listen(material, 'material');
+    out.first = [firstOutput === output, properties.textureNode === selected, material.name, material.version,
+        material.isNodeMaterial, material.contextNode.value === builder.context];
+    if (mode === 'changed') {
+        effect.textureNode = texture('replacement');
+        original.value = texture('mutated').value;
+        effect.sharpness = amount;
+        effect.denoise = denoise;
+        builder.context = {};
+        const again = effect.setup(builder);
+        const next = material.fragmentNode;
+        out.second = [again === output, effect._material === material, next === first,
+            properties.textureNode === effect.textureNode, material.version, material.contextNode.value === builder.context];
+        out.secondGraph = stacked(() => next.node.shaderNode.jsFunc());
+    }
+    out.firstGraph = stacked(() => first.node.shaderNode.jsFunc());
+    effect.dispose();
+    out.events = events;
+    return graph(out, true, true);
 }
 
 function sobelEffect(mode) {
@@ -306,6 +364,7 @@ function evaluate({ kind, mode }) {
     case 'dotScreen': return dotScreenEffect(mode);
     case 'rgbShift': return rgbShiftEffect(mode);
     case 'sobel': return sobelEffect(mode);
+    case 'sharpen': return sharpenEffect(mode);
     case 'circle': case 'motionBlur': case 'lensDirt': case 'hashBlur': case 'boxBlur': return displayEffect(kind, mode);
     default: throw new Error('Unknown TSL addon scenario');
     }
@@ -321,6 +380,7 @@ const cases = [
     ...['default', 'nodes', 'partial', 'changed'].map(mode => ({kind: 'dotScreen', mode})),
     ...['default', 'nodes', 'zero', 'pass', 'sample', 'converted', 'changed'].map(mode => ({kind: 'rgbShift', mode})),
     ...['default', 'explicit', 'pass', 'sample', 'converted', 'changed'].map(mode => ({kind: 'sobel', mode})),
+    ...['default', 'nodes', 'zero', 'converted', 'changed'].map(mode => ({kind: 'sharpen', mode})),
     ...['hashBlur', 'boxBlur'].flatMap(kind =>
         ['default', 'explicit', 'premultiplied', 'zero', 'converted'].map(mode => ({ kind, mode })))
 ];

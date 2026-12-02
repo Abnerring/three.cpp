@@ -639,6 +639,7 @@ struct Renderer::State {
     struct ActivePass {
         const RenderTargetSelection& target;
         ViewState& views;
+        VulkanNodeRender::PassState& commands;
         bool drawing = false;
     };
     ActivePass* currentPass = nullptr;
@@ -1003,16 +1004,42 @@ struct Renderer::State {
         frame.compute = computeNode;
     }
 
-    void drawObject(const JSValue& renderer, const JSValue& scene, const JSValue& camera,
-                    const JSValue& item, const JSValue& lights, const RenderTargetSelection& target,
-                    VulkanNodeRender::PassState& pass, ViewState& views) {
-#ifdef THREECPP_HAS_NATIVE_TINT
-        const auto object = item.get("object");
-        const auto geometry = item.get("geometry");
-        const auto material = item.get("material");
-        const auto group = item.get("group");
+    void renderObject(const JSValue& renderer, const Args& args) {
+        if (!currentPass || !currentPass->drawing)
+            throw std::logic_error("Renderer.renderObject() requires an active render pass");
+        const auto object = argument(args, 0), scene = argument(args, 1), camera = argument(args, 2);
+        const auto geometry = argument(args, 3), group = argument(args, 5);
+        auto material = argument(args, 4);
         const Args callback{renderer, scene, camera, geometry, material, group};
         call(object, "onBeforeRender", callback);
+        const auto draw = [&] {
+            drawObject(renderer, scene, camera, object, material, group, argument(args, 6), argument(args, 7, nullptr),
+                       currentPass->target, currentPass->commands, currentPass->views);
+        };
+        if (material.get("transparent").strictEquals(true) && material.get("side").strictEquals(DoubleSide) &&
+            material.get("forceSinglePass").strictEquals(false)) {
+            material.set("side", BackSide);
+            try {
+                draw();
+                material.set("side", FrontSide);
+                draw();
+            } catch (...) {
+                material.set("side", DoubleSide);
+                throw;
+            }
+            material.set("side", DoubleSide);
+        } else {
+            draw();
+        }
+        call(object, "onAfterRender", callback);
+    }
+
+    void drawObject(const JSValue& renderer, const JSValue& scene, const JSValue& camera, const JSValue& object,
+                    const JSValue& material, const JSValue& group, const JSValue& lights,
+                    const JSValue& clippingContext, const RenderTargetSelection& target,
+                    VulkanNodeRender::PassState& pass, ViewState& views) {
+#ifdef THREECPP_HAS_NATIVE_TINT
+        const auto geometry = object.get("geometry");
         const auto range = geometry.get("drawRange");
         const auto index = geometry.get("index");
         const auto position = geometry.get("attributes").get("position");
@@ -1028,8 +1055,7 @@ struct Renderer::State {
         end = std::min(end, count);
 
         if (end >= start) {
-            const auto program = buildWGSLGraphicsProgram(object, renderer, scene, camera, lights, material,
-                                                          item.get("clippingContext"));
+            const auto program = buildWGSLGraphicsProgram(object, renderer, scene, camera, lights, material, clippingContext);
             auto vertex = VulkanWgslCompiler::compile(program.vertexSource, "main", "TSL vertex");
             if (!vertex.compiled) throw std::runtime_error(vertex.diagnostics);
             auto fragment = VulkanWgslCompiler::compile(program.fragmentSource, "main", "TSL fragment");
@@ -1094,6 +1120,11 @@ struct Renderer::State {
             command.scissor = views.scissor;
             command.geometry = geometry;
             command.material = material;
+            if (views.layered) {
+                // Submission happens after both sides have been recorded and the material has been restored.
+                command.material = JSValue::object(material);
+                command.material.set("side", material.get("side"));
+            }
             command.start = static_cast<std::uint32_t>(byteIndex(start));
             command.count = static_cast<std::uint32_t>(byteIndex(end - start));
             command.frontFaceCW = call(object.get("matrixWorld"), "determinant").toNumber() < 0;
@@ -1141,12 +1172,14 @@ struct Renderer::State {
             }
             update(program.updateAfterNodes, &NodeFrame::updateAfterNode);
         }
-        call(object, "onAfterRender", callback);
 #else
         (void)renderer;
         (void)scene;
         (void)camera;
-        (void)item;
+        (void)object;
+        (void)material;
+        (void)group;
+        (void)clippingContext;
         (void)lights;
         (void)target;
         (void)pass;
@@ -1218,7 +1251,7 @@ struct Renderer::State {
             State& state;
             ActivePass* pass;
             JSValue renderId, renderer, material, camera, object, scene, compute;
-            JSValue receiver, previousContext;
+            JSValue receiver, previousContext, previousRenderObjectFunction;
             bool active = true;
             void finish() {
                 if (!active) return;
@@ -1227,6 +1260,7 @@ struct Renderer::State {
                 receiver.set("_callDepth", static_cast<double>(state.renderDepth) - 1);
                 state.currentPass = pass;
                 receiver.set("_currentRenderContext", previousContext);
+                receiver.set("_currentRenderObjectFunction", previousRenderObjectFunction);
                 state.frame.renderId = renderId;
                 state.frame.renderer = renderer;
                 state.frame.material = material;
@@ -1237,7 +1271,7 @@ struct Renderer::State {
             }
             ~Restore() { finish(); }
         } restore{*this, currentPass, frame.renderId, frame.renderer, frame.material, frame.camera, frame.objectReference,
-                  frame.scene, frame.compute, renderer, renderer.get("_currentRenderContext")};
+                  frame.scene, frame.compute, renderer, renderer.get("_currentRenderContext"), renderer.get("_currentRenderObjectFunction")};
         const auto depth = renderDepth++;
         renderer.set("_callDepth", depth);
         const auto explicitTarget = renderer.get("_renderTarget");
@@ -1270,6 +1304,8 @@ struct Renderer::State {
         }
         auto managedContext = call(renderer.get("_renderContexts"), "get", {target.target, target.mrt, depth});
         renderer.set("_currentRenderContext", managedContext);
+        const auto customRender = renderer.get("_renderObjectFunction");
+        renderer.set("_currentRenderObjectFunction", customRender.toBoolean() ? customRender : renderer.get("renderObject"));
         if (depth > nestedRenderLists.size()) nestedRenderLists.push_back(nativeRenderListsConstructor().construct());
         const auto lists = depth == 0 ? renderer.get("_renderLists") : nestedRenderLists[depth - 1];
         auto info = renderer.get("info");
@@ -1282,7 +1318,8 @@ struct Renderer::State {
         const auto timestamp = "r:" + stats.get("frameCalls").toString() + ":f" + info.get("frame").toString();
         const auto inspector = renderer.get("inspector");
         ViewState views;
-        ActivePass context{target, views};
+        VulkanNodeRender::PassState pass;
+        ActivePass context{target, views, pass};
         currentPass = &context;
         call(inspector, "beginRender", {timestamp, scene, camera, target.target});
         if (scene.get("matrixWorldAutoUpdate").strictEquals(true)) call(scene, "updateMatrixWorld");
@@ -1376,15 +1413,35 @@ struct Renderer::State {
             VulkanNodeRender::begin(*backend, pass, clearColorBuffer, clearDepthBuffer, clearStencilBuffer,
                                     target.mrt, clearColor, clearDepth, clearStencil);
         };
-        VulkanNodeRender::PassState pass;
         const auto lights = list.get("lightsNode");
+        const auto drawItems = [&](const JSValue& items, const JSValue& passId = nullptr) {
+            forEach(items, [&](const JSValue& item) {
+                call(renderer, "_currentRenderObjectFunction", {item.get("object"), sceneRef, camera,
+                    item.get("geometry"), item.get("material"), item.get("group"), lights, item.get("clippingContext"), passId});
+            });
+        };
         const auto drawList = [&] {
             context.drawing = true;
-            for (const auto* bucket : {"opaque", "transparent"}) {
-                if (!renderer.get(bucket).strictEquals(true)) continue;
-                forEach(list.get(bucket), [&](const JSValue& item) {
-                    drawObject(renderer, sceneRef, camera, item, lights, target, pass, views);
-                });
+            if (renderer.get("opaque").strictEquals(true)) drawItems(list.get("opaque"));
+            if (renderer.get("transparent").strictEquals(true)) {
+                const auto doublePass = list.get("transparentDoublePass");
+                const auto setSide = [&](int side) {
+                    forEach(doublePass, [&](const JSValue& item) { item.get("material").set("side", side); });
+                };
+                if (doublePass.length()) {
+                    try {
+                        setSide(BackSide);
+                        drawItems(doublePass, "backSide");
+                        setSide(FrontSide);
+                        drawItems(list.get("transparent"));
+                    } catch (...) {
+                        setSide(DoubleSide);
+                        throw;
+                    }
+                    setSide(DoubleSide);
+                } else {
+                    drawItems(list.get("transparent"));
+                }
             }
             context.drawing = false;
         };
@@ -1729,8 +1786,11 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     object_.set("_updateCamera", JSValue::function(updateCamera, {}, "_updateCamera", 2));
     object_.set("_opaqueSort", nullptr);
     object_.set("_transparentSort", nullptr);
+    object_.set("_renderObjectFunction", nullptr);
+    object_.set("_currentRenderObjectFunction", nullptr);
     for (const auto& [method, field] : {std::pair{"setOpaqueSort", "_opaqueSort"},
-                                       std::pair{"setTransparentSort", "_transparentSort"}}) {
+                                       std::pair{"setTransparentSort", "_transparentSort"},
+                                       std::pair{"setRenderObjectFunction", "_renderObjectFunction"}}) {
         object_.set(method, JSValue::function(+[](const JSValue& receiver, const Args& args, const Args& captures) -> JSValue {
             auto target = receiver;
             target.set(captures[0], argument(args, 0));
@@ -1916,7 +1976,7 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
             return {};
         }, {token, name}, name, arity));
     }
-    for (const auto* name : {"init", "dispose", "setAnimationLoop", "getAnimationLoop", "render", "_renderScene", "compute", "computeAsync", "getArrayBufferAsync",
+    for (const auto* name : {"init", "dispose", "setAnimationLoop", "getAnimationLoop", "render", "_renderScene", "renderObject", "getRenderObjectFunction", "compute", "computeAsync", "getArrayBufferAsync",
                              "setRenderTarget", "getRenderTarget", "getActiveCubeFace", "getActiveMipmapLevel", "hasCompatibility",
                              "setMRT", "getMRT", "getContext", "getCanvasTarget", "setCanvasTarget",
                              "setOutputRenderTarget", "getOutputRenderTarget", "getOutputBufferType",
@@ -1927,10 +1987,15 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
             if (method.strictEquals("dispose")) return State::dispose(renderer);
             if (method.strictEquals("setAnimationLoop")) return State::setAnimationLoop(renderer, argument(args, 0));
             if (method.strictEquals("getAnimationLoop")) return call(renderer.get("_animation"), "getAnimationLoop");
+            if (method.strictEquals("getRenderObjectFunction")) return renderer.get("_renderObjectFunction");
             if (method.strictEquals("getContext")) return call(renderer.get("backend"), "getContext");
             if (method.strictEquals("computeAsync"))
                 return State::computeAsync(renderer, argument(args, 0), argument(args, 1, nullptr));
             const auto state = State::lock(c[0]);
+            if (method.strictEquals("renderObject")) {
+                state->renderObject(renderer, args);
+                return {};
+            }
             State::Operation scope(*state);
             if (method.strictEquals("compute"))
                 return state->compute(renderer, argument(args, 0), argument(args, 1, nullptr));
@@ -2001,7 +2066,7 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
                 }
             }
             return state->readback(renderer, c[0], args);
-        }, {token, name}, name, std::string_view(name) == "readRenderTargetPixelsAsync" ? 5 :
+        }, {token, name}, name, std::string_view(name) == "renderObject" ? 7 : std::string_view(name) == "readRenderTargetPixelsAsync" ? 5 :
             std::string_view(name) == "render" || std::string_view(name) == "_renderScene" ? 2 : name[0] == 'c' ||
             std::string_view(name) == "initRenderTarget" || std::string_view(name) == "getArrayBufferAsync" ||
             std::string_view(name) == "getDrawingBufferSize" ||
@@ -2046,6 +2111,12 @@ JSValue Renderer::getAnimationLoop() const { return call(object_, "getAnimationL
 
 void Renderer::setOpaqueSort(JSValue method) { call(object_, "setOpaqueSort", {method}); }
 void Renderer::setTransparentSort(JSValue method) { call(object_, "setTransparentSort", {method}); }
+void Renderer::setRenderObjectFunction(JSValue method) { call(object_, "setRenderObjectFunction", {method}); }
+JSValue Renderer::getRenderObjectFunction() const { return call(object_, "getRenderObjectFunction"); }
+void Renderer::renderObject(JSValue object, JSValue scene, JSValue camera, JSValue geometry, JSValue material,
+                            JSValue group, JSValue lights, JSValue clippingContext, JSValue passId) {
+    call(object_, "renderObject", {object, scene, camera, geometry, material, group, lights, clippingContext, passId});
+}
 
 JSValue Renderer::render(JSValue scene, JSValue camera) { return call(object_, "render", {scene, camera}); }
 

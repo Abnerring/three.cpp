@@ -14,6 +14,7 @@
 #include "tsl/display/MotionBlur.h"
 #include "tsl/display/DotScreenNode.h"
 #include "tsl/display/RGBShiftNode.h"
+#include "tsl/display/SharpenNode.h"
 #include "tsl/display/SobelOperatorNode.h"
 #include "tsl/display/Shape.h"
 #include "tsl/display/boxBlur.h"
@@ -100,8 +101,9 @@ class Graph {
     }
 
   public:
-    explicit Graph(bool display = false) : display(display) {
+    explicit Graph(bool display = false, bool sampleMode = false) : display(display) {
         if (display) nodeFields.insert(nodeFields.end(), {"attributeName", "textureNode", "referenceNode", "_value", "readOnly", "indexNode"});
+        if (sampleMode) nodeFields.push_back("sampler");
     }
     JSValue operator()(const JSValue& root) {
         auto out = JSValue::object();
@@ -354,6 +356,75 @@ JSValue rgbShiftEffect(const JSValue& mode) {
     return Graph(true)(out);
 }
 
+JSValue sharpenEffect(const JSValue& mode) {
+    const auto module = nativeSharpenNodeModule();
+    if (module.ownPropertyNames() != std::vector<std::string>{"default", "sharpen"})
+        throw std::runtime_error("Unexpected SharpenNode exports");
+    const auto ctor = module.get("default"), factory = module.get("sharpen");
+    auto original = texture("original", node("vec2", {.125, .875}));
+    const auto amount = node("float", {.75}), denoise = node("bool", {true});
+    const auto source = mode.strictEquals("converted") ? node("vec4", {.15, .35, .7, .6}) : original;
+    auto effect = mode.strictEquals("nodes") ? ctor.construct({source, amount, denoise}) :
+        mode.strictEquals("zero") ? factory.call({}, {source, 0, true}) : factory.call({}, {source});
+    const auto selected = effect.get("textureNode");
+    const auto target = effect.get("_renderTarget"), output = invoke(effect, "getTextureNode")();
+    auto out = JSValue::object(), events = JSValue::array();
+    own(out, "classInfo", array({ctor.get("type"), ctor.get("length"), factory.get("length"), effect.instanceOf(ctor),
+        effect.instanceOf(nativeNodeConstructor()), effect.get("nodeType"), effect.get("isSharpenNode"), effect.get("updateBeforeType")}));
+    own(out, "target", array({target.get("width"), target.get("height"), target.get("depthBuffer"), target.get("texture").get("type"),
+        target.get("texture").get("name"), output.get("isPassTextureNode"), output.get("passNode").sameValue(effect),
+        output.get("value").sameValue(target.get("texture")), effect.get("_material").isNull()}));
+    own(out, "identity", array({selected.sameValue(source), selected.get("isRTTNode"), ctor.construct({source}).get("textureNode").sameValue(source),
+        effect.get("sharpness").sameValue(amount), effect.get("denoise").sameValue(denoise)}));
+    own(out, "sharpness", effect.get("sharpness"));
+    own(out, "denoise", effect.get("denoise"));
+    const auto listen = [&](const JSValue& object, const char* label) {
+        invoke(object, "addEventListener")({"dispose", JSValue::function([](const JSValue&, const Args&, const Args& captures) {
+            push(captures[0], captures[1]);
+            return JSValue{};
+        }, {events, label}, "", 0)});
+    };
+    listen(effect, "node");
+    listen(target, "target");
+    if (mode.strictEquals("default")) invoke(effect, "dispose")();
+    invoke(effect, "setSize")({7, 3});
+    invoke(effect, "setSize")({7, 3});
+    own(out, "size", array({target.get("width"), target.get("height"), invoke(effect, "getTextureNode")().sameValue(output)}));
+
+    auto properties = JSValue::object(), builder = JSValue::object();
+    auto context = JSValue::object();
+    own(builder, "getSharedContext", JSValue::function([](const JSValue& self, const Args&, const Args&) {
+        return self.get("context");
+    }, {}, "", 0));
+    own(builder, "getNodeProperties", JSValue::function([](const JSValue&, const Args& args, const Args& captures) {
+        if (!arg(args, 0).sameValue(captures[1])) throw std::runtime_error("Unexpected node properties key");
+        return captures[0];
+    }, {properties, effect}, "", 1));
+    own(builder, "context", context);
+    const auto firstOutput = invoke(effect, "setup")({builder});
+    const auto material = effect.get("_material"), first = material.get("fragmentNode");
+    listen(material, "material");
+    own(out, "first", array({firstOutput.sameValue(output), properties.get("textureNode").sameValue(selected), material.get("name"),
+        material.get("version"), material.get("isNodeMaterial"), material.get("contextNode").get("value").sameValue(context)}));
+    if (mode.strictEquals("changed")) {
+        effect.set("textureNode", texture("replacement"));
+        original.set("value", texture("mutated").get("value"));
+        effect.set("sharpness", amount);
+        effect.set("denoise", denoise);
+        builder.set("context", JSValue::object());
+        const auto again = invoke(effect, "setup")({builder});
+        const auto next = material.get("fragmentNode");
+        own(out, "second", array({again.sameValue(output), effect.get("_material").sameValue(material), next.sameValue(first),
+            properties.get("textureNode").sameValue(effect.get("textureNode")), material.get("version"),
+            material.get("contextNode").get("value").sameValue(builder.get("context"))}));
+        own(out, "secondGraph", stacked([&] { return invoke(next.get("node").get("shaderNode"), "jsFunc")(); }));
+    }
+    own(out, "firstGraph", stacked([&] { return invoke(first.get("node").get("shaderNode"), "jsFunc")(); }));
+    invoke(effect, "dispose")();
+    own(out, "events", events);
+    return Graph(true, true)(out);
+}
+
 JSValue sobelEffect(const JSValue& mode) {
     const auto module = nativeSobelOperatorNodeModule();
     if (module.ownPropertyNames() != std::vector<std::string>{"default", "sobel"})
@@ -516,6 +587,7 @@ JSValue evaluate(const JSValue& request) {
     if (kind.strictEquals("dotScreen")) return dotScreenEffect(mode);
     if (kind.strictEquals("rgbShift")) return rgbShiftEffect(mode);
     if (kind.strictEquals("sobel")) return sobelEffect(mode);
+    if (kind.strictEquals("sharpen")) return sharpenEffect(mode);
     if (kind.strictEquals("circle") || kind.strictEquals("motionBlur") || kind.strictEquals("lensDirt") ||
         kind.strictEquals("hashBlur") || kind.strictEquals("boxBlur"))
         return displayEffect(kind.toString(), mode);

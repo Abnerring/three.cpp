@@ -1,0 +1,63 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>three.js SharpenNode pixel reference</title>
+<!-- Serve the pinned three.js checkout at the HTTP root. -->
+<script type="importmap">
+{"imports":{"three":"/build/three.webgpu.js","three/webgpu":"/build/three.webgpu.js","three/tsl":"/build/three.tsl.js"}}
+</script>
+<pre id="result"></pre>
+<script type="module">
+import { DataTexture, LinearSRGBColorSpace, Mesh, MeshBasicNodeMaterial, NearestFilter, OrthographicCamera,
+    PlaneGeometry, RenderTarget, Scene, WebGPURenderer } from 'three/webgpu';
+import { texture, vec4 } from 'three/tsl';
+import { sharpen } from '/examples/jsm/tsl/display/SharpenNode.js';
+
+try {
+    const renderer = new WebGPURenderer();
+    await renderer.init();
+    if (!renderer.backend.isWebGPUBackend) throw new Error('WebGPU backend required');
+    renderer.setSize(48, 48);
+    renderer.outputColorSpace = LinearSRGBColorSpace;
+    const target = new RenderTarget(48, 48);
+    renderer.setRenderTarget(target);
+    const camera = new OrthographicCamera(-1, 1, 1, -1, .1, 10);
+    camera.position.set(.1, 0, 3);
+    const scene = new Scene();
+    const material = new MeshBasicNodeMaterial();
+    const mesh = new Mesh(new PlaneGeometry(2, 2), material);
+    mesh.position.x = .1;
+    scene.add(mesh);
+    const data = new Uint8Array(5 * 5 * 4);
+    for (let y = 0; y < 5; ++y) {
+        for (let x = 0; x < 5; ++x) {
+            const i = 5 * y + x;
+            data.set([50 + 13 * x + 4 * y, 70 + 8 * y, 145 - 7 * x, 12 + 7 * i], i * 4);
+        }
+    }
+    data.set([138, 120, 155, 91], 12 * 4);
+    const map = new DataTexture(data, 5, 5);
+    map.minFilter = map.magFilter = NearestFilter;
+    map.needsUpdate = true;
+    const samples = [];
+    for (const [params, channels] of [[[], 'rgb'], [[2, false], 'rgb'], [[0, true], 'rgb'], [[0, false], 'rgb'], [[], 'aaa']]) {
+        const effect = sharpen(texture(map), ...params);
+        material.fragmentNode = vec4(effect[channels], 1);
+        material.needsUpdate = true;
+        renderer.render(scene, camera);
+        if (renderer.getRenderTarget() !== target) throw new Error('Outer render target lost');
+        for (const [x, y] of [[24, 24], [14, 24]]) {
+            const bytes = await renderer.readRenderTargetPixelsAsync(target, x, y, 1, 1);
+            samples.push(Array.from(bytes.slice(0, 3)));
+        }
+        effect.dispose();
+    }
+    map.dispose();
+    material.dispose();
+    mesh.geometry.dispose();
+    target.dispose();
+    await renderer.dispose();
+    document.querySelector('#result').textContent = JSON.stringify(samples);
+} catch (error) {
+    document.querySelector('#result').textContent = error.stack || String(error);
+}
+</script>
