@@ -256,9 +256,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 688,
+    "partial-unverified": 690,
     "vulkan-port-pending": 290,
-    "missing": 253,
+    "missing": 251,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -272,8 +272,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 253,
-        "partial-unverified": 223,
+        "missing": 251,
+        "partial-unverified": 225,
         "dependency-unverified": 20
       }
     }
@@ -647,7 +647,7 @@
       "path": "examples/jsm/tsl/lighting",
       "upstreamFiles": 3,
       "moduleCount": 3,
-      "modulesWithCppFiles": 2,
+      "modulesWithCppFiles": 3,
       "verifiedComplete": 0
     },
     {
@@ -675,7 +675,7 @@
       "path": "examples/jsm/tsl/utils",
       "upstreamFiles": 6,
       "moduleCount": 6,
-      "modulesWithCppFiles": 3,
+      "modulesWithCppFiles": 4,
       "verifiedComplete": 0
     },
     {
@@ -34751,11 +34751,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "f4d5939c1d9650e25813a64029ce9ea77c3e1ae7a12ebd849a264e50f6392ad3",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/tsl/lighting/ClusteredLightsNode.h",
+      "implementation": "examples/jsm/tsl/lighting/ClusteredLightsNode.cpp",
       "expectedHeader": "examples/jsm/tsl/lighting/ClusteredLightsNode.h",
       "expectedImplementation": "examples/jsm/tsl/lighting/ClusteredLightsNode.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "partial-static",
       "verification": {
@@ -35129,11 +35129,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "1b6eff31383d7ea9bb826307fabd9c1711ac13cb15072842be9484bbf47bfa98",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/tsl/utils/RNoise.h",
+      "implementation": "examples/jsm/tsl/utils/RNoise.cpp",
       "expectedHeader": "examples/jsm/tsl/utils/RNoise.h",
       "expectedImplementation": "examples/jsm/tsl/utils/RNoise.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {

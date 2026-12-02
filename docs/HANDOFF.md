@@ -1,3 +1,9 @@
+# 2026-12-03 ClusteredLightsNode 与 RNoise
+
+已补入 `examples/jsm/tsl/lighting/ClusteredLightsNode` 和 `examples/jsm/tsl/utils/RNoise` 的 C++20 实现，并在 `threecpp::addons` 注册源码与单测。`ClusteredLightsNode` 保留固定版的默认簇参数、点光源分类、灯光排序、深度切片范围、光源数据纹理更新、计算节点创建、缓存键和 `updateBefore` 调度。`RNoise` 保留 `bindAnalyticNoise` 的默认 seed、显式 seed、分辨率、节点函数源和四通道解析噪声公式。
+
+定向单测通过：`ClusteredLightsNode` 14 条断言，`RNoise` 8 条断言。完整 addons 回归通过：1,465 个用例、40,187 条断言。固定版审计同步更新为 1,251 个模块，其中 `partial-unverified` 690 个、`vulkan-port-pending` 290 个、`missing` 251 个、`dependency-unverified` 20 个。缺失扩展源码共 125,543 行，中位数 322 行，按近期新增文件速度估算仅补齐缺失文件约需 95–194 天。对应源码差分和 Vulkan 像素验收仍待后续验证批次。
+
 # 2026-12-03 Modern Vulkan render object lifecycle
 
 `Renderer.cpp` now wires the modern Vulkan path to the real `RenderObjects.get()` lifecycle. The node manager facade includes render cache keys and custom material cache keys, shadow node cache setup, override and shadow material application, material restoration, callback re-entry, and manager release hooks. `VulkanNodeDrawTests` passes `--override-material`, `--render-object-function`, and `--display-addons` on Windows Vulkan. Validation-layer mode remains unavailable on this machine because `VK_LAYER_KHRONOS_validation` is not installed. Commit: `6a6d4766`.
