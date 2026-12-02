@@ -230,9 +230,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 662,
+    "partial-unverified": 664,
     "vulkan-port-pending": 290,
-    "missing": 279,
+    "missing": 277,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -246,8 +246,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 279,
-        "partial-unverified": 197,
+        "missing": 277,
+        "partial-unverified": 199,
         "dependency-unverified": 20
       }
     }
@@ -495,7 +495,7 @@
       "path": "examples/jsm/loaders/materialx",
       "upstreamFiles": 10,
       "moduleCount": 10,
-      "modulesWithCppFiles": 1,
+      "modulesWithCppFiles": 3,
       "verifiedComplete": 0
     },
     {
@@ -28955,11 +28955,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "89f946c74e61060d080de89ab93299338e9b6cc96979efee3b8e4b7edd7f9c58",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/loaders/materialx/MaterialXNodeDefs.h",
+      "implementation": "examples/jsm/loaders/materialx/MaterialXNodeDefs.cpp",
       "expectedHeader": "examples/jsm/loaders/materialx/MaterialXNodeDefs.h",
       "expectedImplementation": "examples/jsm/loaders/materialx/MaterialXNodeDefs.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -28982,11 +28982,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "2e2fe336ed9e67fab96404be5a526da69f440508ebfea0fc2054a5bec32140e7",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/loaders/materialx/MaterialXNodeInterfaceRegistry.h",
+      "implementation": "examples/jsm/loaders/materialx/MaterialXNodeInterfaceRegistry.cpp",
       "expectedHeader": "examples/jsm/loaders/materialx/MaterialXNodeInterfaceRegistry.h",
       "expectedImplementation": "examples/jsm/loaders/materialx/MaterialXNodeInterfaceRegistry.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {

@@ -1440,6 +1440,13 @@ if(THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)
         "${THREEJS_SOURCE_DIR}" "$<TARGET_FILE:ThreeJsDebugEnvironmentParityProbe>")
 endif()
 add_executable(ThreeJsMaterialXLogParityProbe unit/utils/parity/MaterialXLogParityProbe.cpp)
+add_executable(ThreeJsMaterialXNodeDefsParityProbe unit/utils/parity/MaterialXNodeDefsParityProbe.cpp)
+target_link_libraries(ThreeJsMaterialXNodeDefsParityProbe PRIVATE threecpp::addons)
+if(THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)
+    add_test(NAME threecpp.threejs-materialx-nodedefs-parity
+        COMMAND "${THREECPP_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/unit/utils/parity/compare-materialx-nodedefs.mjs"
+        "${THREEJS_SOURCE_DIR}" "$<TARGET_FILE:ThreeJsMaterialXNodeDefsParityProbe>")
+endif()
 target_link_libraries(ThreeJsMaterialXLogParityProbe PRIVATE threecpp::addons)
 if(THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)
     add_test(NAME threecpp.threejs-materialx-log-parity

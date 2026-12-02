@@ -8,15 +8,15 @@
 | 范围 | missing | partial-unverified | 其他 |
 |---|---|---|---|
 | `src` | **0** | 465 | vulkan-port-pending 290 |
-| `examples/jsm` | **279** | 197 | dependency-unverified 20 |
+| `examples/jsm` | **277** | 199 | dependency-unverified 20 |
 
 上游固定为 `11738a9d55e502fb484cefffcea3a66dc44e9fe9`（`upstream.json`）；审计脚本**拒绝其他 commit**。
 
 290 个 Vulkan 模块中，209 项有同路径 C++ 头文件或实现文件，81 项未找到。共享 Vulkan 后端也承载了部分上游模块的功能。四类合计 1,251 个模块；`partial-unverified` 表示已有对应代码，`vulkan-port-pending` 也可能已有部分实现。二者均不代表全功能通过，文件覆盖率不能换算成完成率。普通 src 的对应文件缺失数已为 0；Vulkan 分类内的渲染器主执行链及已有模块的完整行为验收仍待完成。
 
-从 11 月 6 日的 `a25f6376` 到 12 月 1 日的 `87ef49dd`，按同一上游版本统计，缺少对应文件的自有扩展由 322 个降至 284 个。12 月 3 日完成 `circle`、`motionBlur` 和 `lensDirt` 的原生 C++ 移植后，缺少对应文件的自有扩展降至 281 个，随后移植 hashBlur 和 boxBlur 后为 279 个。剩余最多的目录是 `examples/jsm/tsl`（57 个）、`inspector`（41 个）和 `loaders`（19 个）。自有扩展共 476 个，另有 20 个第三方依赖。Vulkan 的进度要结合 `docs/VALIDATION.md` 中的绘制、计算和像素验证记录来判断。
+从 11 月 6 日的 `a25f6376` 到 12 月 1 日的 `87ef49dd`，按同一上游版本统计，缺少对应文件的自有扩展由 322 个降至 284 个。12 月 3 日完成 `circle`、`motionBlur` 和 `lensDirt` 的原生 C++ 移植后，缺少对应文件的自有扩展降至 281 个，随后移植 hashBlur、boxBlur 和两个 MaterialX 节点定义模块后降至 277 个。剩余最多的目录是 `examples/jsm/tsl`（57 个）、`inspector`（41 个）和 `loaders`（17 个）。自有扩展共 476 个，另有 20 个第三方依赖。Vulkan 的进度要结合 `docs/VALIDATION.md` 中的绘制、计算和像素验证记录来判断。
 
-按 2026-11-06 至 2026-12-03 两份 Git 审计，27 天内补上了 43 个扩展文件。按此速度计算，剩余 279 个约需 175 天。这个估算只覆盖补文件。已补 43 个模块的上游源码行数中位数为 146，剩余模块为 300，其中 30 个超过 1,000 行（含注释）。完整行为和三平台验收的剩余工期尚无可靠估计。
+按 2026-11-06 至 2026-12-03 两份 Git 审计，27 天内补上了 45 个扩展文件。按此速度计算，剩余 277 个约需 166 天。这个估算只覆盖补文件。已补 45 个模块的上游源码行数中位数为 146，剩余模块约为 300，其中 30 个超过 1,000 行（含注释）。完整行为和三平台验收的剩余工期尚无可靠估计。
 
 ## 2. 一轮标准工作流
 
@@ -50,7 +50,7 @@
 1. **传统 Vulkan 渲染路径** — managed 场景已连接源码遍历/排序/材质/纹理和实际 Vulkan draw；canonical RenderTarget/WebGLRenderTarget、源码目标切换、RGBA8/R8/RG8、深度 renderbuffer、非零 mip 和回调重入已有实际 GPU 证据。深度比较采样、PCF/VSM、全景背景、传统 PMREM 和环境照明已通过定向验证。物理材质单面与双面透射、四倍颜色解析及单采样复制到默认帧缓冲已通过像素读回。普通四倍 MSAA 目标的深度纹理采样和打包深度模板 renderbuffer 解析已通过 GPU 验证。打包深度模板纹理的解析、采样、分区上传与部分写掩码的模板清除已有像素验证。MRT 的单采样绘制、四倍 MSAA 逐附件解析、颜色 blit 和同步按索引读回已有 GPU 像素验证。默认帧缓冲和渲染纹理的复制、D16 子区及整数同步读回已有 GPU 验证。PBO 异步读回接入 Vulkan fence，并保留越界区域原值。3D 纹理非零 mip 的逐切片复制和同 mip 跨切片已有像素验证。帧缓冲到纹理的分量、位宽和颜色编码校验已接入。3D 切片与非零数组层之间的格式转换、缩放和翻转已有 GPU 像素验证。WebGL3DRenderTarget 已公开，向非零 mip 和切片直接绘制、同 mip 多输出以及读回已通过 GPU 验证。固定版 30 个传统后处理模块已接入 Vulkan。GTAO、Outline、SAO、SSAO 和 SSR 已通过 Windows Vulkan 像素检查。Win32 原生窗口呈现已通过验证层测试。继续补齐剩余公开 API 和其他平台的窗口适配。
 2. **现代 Vulkan 执行链** — Renderer.compute() 已运行原生 TSL 存储缓冲计算。WGSL/Tint 编译、运行时 count、Vulkan 管线复用和部分读回通过 Windows 验证。现代绘制已验证 MeshBasicNodeMaterial 的 fragmentNode、positionNode 和深度遮挡。已验证二维 RGBA8 DataTexture 的节点纹理采样和上传生命周期。二维线性 RGBA8 StorageTexture 已验证从计算写入到绘制采样、只读计算、自动 mipmap 及改尺寸重建。异步 ReadbackBuffer 已验证 Vulkan fence 读回、缓存复用、资源释放、旧视图分离及失败重试。二维线性 RGBA8 存储纹理已验证非零 mip 的计算读写及绘制采样。二维浮点和有符号归一化存储格式已通过 Windows 计算读回，rgba32float 已通过片元采样。二维 R、RG、RGBA 的 32 位有符号和无符号存储格式已验证计算写入、存储读取和普通采样。三维和数组存储纹理已通过计算读写、按切片与层的片元采样及非零 mip 验证。顶点与片元只读存储绑定已验证非零 mip 和计算写入后的图形读取。二维基础 mip 的具名 MRT 已验证单采样、四倍 MSAA、逐附件清除及异步读回。现代 MRT 已验证主附件继承材质混合、辅助附件默认关闭混合，以及修改混合模式后使用新管线。混合常量可在同一渲染通道内跨绘制使用，并在下一次 render 时重置。单采样二维目标已支持选择非零 mip、逐级深度缓冲、TSL 采样和渲染结束时自动生成 mip。已接入二维输出目标和颜色转换通道，Windows 像素核对覆盖默认 sRGB、自定义输出、方向和线性空间中的跨帧混合。三层 ArrayCamera 的输出及嵌套绘制的视口、目标和裁剪已通过像素验证。initRenderTarget() 已接入基础 mip 的附件初始化。copyFramebufferToTexture() 已按回调时序选择源附件，并在新上下文的首次场景回调中从屏幕复制。Renderer.dispose() 已实现两次异步等待、输出缓存清理和共享设备上的按渲染器释放。现代 Renderer 已接入公开动画循环 API，默认使用原生帧调度器。现代 XRManager 已接入相机、控制器射线、握把和手部空间，以及活动帧的姿态更新和 XR 渲染目标。在注入 XR 帧后，Windows Vulkan 已验证左右眼视口和单眼位移。setSession() 已接入原生动画循环。会话结束时恢复普通帧源、回调、画布尺寸和相机。平面和圆柱合成层已通过上游差分。Windows Vulkan 已能向宿主提供的 VkImage 绘制，覆盖逐眼图层、四倍 MSAA、换图、颜色转换和按用途传输。下一步接入原生 OpenXR 会话和交换链，在支持的运行时验证获取、等待、释放及头显提交。
 3. **普通 src 的行为验收与宿主缺口** — ObjectLoader、NodeObjectLoader、BufferGeometryLoader 已有原生动态管线；canonical curves/extras 已采用源码算法。继续 URL 图像/异步、typed facade、未覆盖的 managed 资源与宿主路径验收。所有模块仍须按完整行为验收，不能以存在文件或选中测试通过宣告完成。
-4. **examples 与宿主适配** — 尚缺 279 个自有扩展模块；补齐原生平台依赖并逐项差分，最后验收 Windows/Linux/macOS。AST、Linker、TranspilerUtils 已有实现，勿重复创建。
+4. **examples 与宿主适配** — 尚缺 277 个自有扩展模块；补齐原生平台依赖并逐项差分，最后验收 Windows/Linux/macOS。AST、Linker、TranspilerUtils 已有实现，勿重复创建。
 5. **验证与性能** — 完整 core 最近一次通过 1784 用例 / 219361 断言，上一轮完整 addons 1441 / 39577 通过；目标差分 7931 项、目标 GPU 18 组 / 285 断言 / 82 次渲染、7 组编译/命令测试和 14 组既有 GPU 回归通过。Windows 的 3D 渲染目标和 EffectComposer 已通过定向 Vulkan 验证层检查，其他平台仍待验收。旧 full-core GC 慢路径尚未优化。
 
 ## 6. 近期已完成（避免重复劳动）
