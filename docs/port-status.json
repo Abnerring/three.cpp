@@ -256,9 +256,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 681,
+    "partial-unverified": 684,
     "vulkan-port-pending": 290,
-    "missing": 260,
+    "missing": 257,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -272,8 +272,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 260,
-        "partial-unverified": 216,
+        "missing": 257,
+        "partial-unverified": 219,
         "dependency-unverified": 20
       }
     }
@@ -374,7 +374,7 @@
       "path": "examples/jsm/helpers",
       "upstreamFiles": 14,
       "moduleCount": 14,
-      "modulesWithCppFiles": 3,
+      "modulesWithCppFiles": 4,
       "verifiedComplete": 0
     },
     {
@@ -654,7 +654,7 @@
       "path": "examples/jsm/tsl/lighting/data",
       "upstreamFiles": 5,
       "moduleCount": 5,
-      "modulesWithCppFiles": 1,
+      "modulesWithCppFiles": 3,
       "verifiedComplete": 0
     },
     {
@@ -24460,11 +24460,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "97b1af02a102607bd0df66a13e144d7d2e06f46cb8c30858f7edfbad4b7d73e5",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/helpers/OctreeHelper.h",
+      "implementation": "examples/jsm/helpers/OctreeHelper.cpp",
       "expectedHeader": "examples/jsm/helpers/OctreeHelper.h",
       "expectedImplementation": "examples/jsm/helpers/OctreeHelper.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -24473,7 +24473,9 @@
           "pointer": "/modules/827"
         },
         "upstreamUnitTests": [],
-        "cppUnitTests": [],
+        "cppUnitTests": [
+          "test/unit/addons/helpers/OctreeHelper.tests.cpp"
+        ],
         "reviewedImplementation": [],
         "differentialResults": [],
         "renderingResults": [],
@@ -34857,11 +34859,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "0458b0f20df3afdc0f3c39ff1d4d1cd7675902d776f71f89a26090f3a84be84e",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/tsl/lighting/data/DirectionalLightDataNode.h",
+      "implementation": "examples/jsm/tsl/lighting/data/DirectionalLightDataNode.cpp",
       "expectedHeader": "examples/jsm/tsl/lighting/data/DirectionalLightDataNode.h",
       "expectedImplementation": "examples/jsm/tsl/lighting/data/DirectionalLightDataNode.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -34884,11 +34886,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "33e0a743c5aef03f8da69ba0be6015e310731a55f3dd1672e37fdd212a77a4fe",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/tsl/lighting/data/HemisphereLightDataNode.h",
+      "implementation": "examples/jsm/tsl/lighting/data/HemisphereLightDataNode.cpp",
       "expectedHeader": "examples/jsm/tsl/lighting/data/HemisphereLightDataNode.h",
       "expectedImplementation": "examples/jsm/tsl/lighting/data/HemisphereLightDataNode.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {

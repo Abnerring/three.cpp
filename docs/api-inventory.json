@@ -242,7 +242,7 @@
   },
   "parser": {
     "name": "acorn",
-    "version": "8.8.2",
+    "version": "8.19.0",
     "ecmaVersion": "latest",
     "sourceType": "module-with-script-fallback"
   },
