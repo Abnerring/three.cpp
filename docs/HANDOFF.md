@@ -1,3 +1,8 @@
+# 2026-12-03 OpenXR 设备、会话资源与双眼投影提交
+
+- VulkanRendererParameters::openXR 将设备创建交给 XR_KHR_vulkan_enable2。OpenXRSessionResources 创建参考空间和双眼交换链。宿主用 OpenXRRendererSession::start() 接入公开动画回调，在运行中的会话上调用 renderFrame()。
+- Windows 真实 Vulkan 图像和注入的 OpenXR 调度通过双眼绘制及错误恢复测试。宿主仍负责系统选择、READY/STOPPING 事件与底层会话状态；原生控制器输入、真实头显和 Linux/macOS 验收待做。见 docs/VALIDATION.md。
+
 # 2026-12-03 MaterialX 节点定义
 
 - 已移植标准接口注册表、分类索引和节点定义选择。固定上游差分 1,716 项通过。MaterialX 文档解析和加载器集成仍待实现。扩展缺文件数从 279 减至 277。

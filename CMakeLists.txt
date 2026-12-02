@@ -852,6 +852,10 @@ if(THREECPP_BUILD_VULKAN)
         src/renderers/vulkan/VulkanProgramCommands.cpp
         src/renderers/vulkan/VulkanTextureCommands.cpp
         src/renderers/vulkan/VulkanXRImage.cpp
+        src/renderers/vulkan/OpenXRVulkanGraphics.cpp
+        src/renderers/vulkan/OpenXRProjection.cpp
+        src/renderers/vulkan/OpenXRRendererSession.cpp
+        src/renderers/vulkan/OpenXRSessionResources.cpp
         src/renderers/vulkan/VulkanShaderCompiler.cpp
         src/renderers/vulkan/VulkanShaderInterface.cpp src/renderers/vulkan/VulkanPipelineLayout.cpp
         src/renderers/vulkan/VulkanShaderModules.cpp src/renderers/vulkan/VulkanUniformBuffer.cpp
@@ -862,7 +866,8 @@ if(THREECPP_BUILD_VULKAN)
     if(WIN32)
         target_link_libraries(threecpp_vulkan PRIVATE user32)
     endif()
-    target_include_directories(threecpp_vulkan PUBLIC "${THREECPP_VULKAN_INCLUDE_DIR}")
+    target_include_directories(threecpp_vulkan PUBLIC "${THREECPP_VULKAN_INCLUDE_DIR}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/openxr/include")
     target_compile_definitions(threecpp_vulkan PRIVATE THREECPP_SHADER_DIRECTORY="${CMAKE_CURRENT_BINARY_DIR}/shaders")
     target_compile_definitions(threecpp_vulkan PUBLIC THREECPP_HAS_VULKAN=1)
     add_dependencies(threecpp_vulkan threecpp_shaders)

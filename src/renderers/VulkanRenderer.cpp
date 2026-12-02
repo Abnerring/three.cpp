@@ -33,6 +33,7 @@
 #include "renderers/vulkan/VulkanProgramCommands.h"
 #include "renderers/vulkan/VulkanNodeRender.h"
 #include "renderers/vulkan/VulkanXRImage.h"
+#include "renderers/vulkan/OpenXRVulkanGraphics.h"
 #include "renderers/vulkan/VulkanTextureCommands.h"
 #include "core/NativeArray.h"
 #include "core/JSGlobal.h"
@@ -1209,6 +1210,7 @@ struct VulkanRenderer::Impl {
         if (loaderVersion < VK_API_VERSION_1_1)
             throw std::runtime_error("Vulkan 1.1 loader is required");
         application.apiVersion = std::min(loaderVersion, VK_API_VERSION_1_2);
+        if (parameters.openXR) application.apiVersion = parameters.openXR->apiVersion(application.apiVersion);
         std::vector<const char*> layers, extensions;
 #ifdef _WIN32
         configureWindow(parameters.win32Window, extensions);
@@ -1248,7 +1250,10 @@ struct VulkanRenderer::Impl {
         create.ppEnabledExtensionNames = extensions.data();
         if (parameters.validation)
             create.pNext = &debug;
-        check(api.vkCreateInstance(&create, nullptr, &instance), "vkCreateInstance");
+        if (parameters.openXR)
+            instance = parameters.openXR->createInstance(api.vkGetInstanceProcAddr, create);
+        else
+            check(api.vkCreateInstance(&create, nullptr, &instance), "vkCreateInstance");
         api.loadInstance(instance);
         if (parameters.validation) {
             if (!api.vkCreateDebugUtilsMessengerEXT)
@@ -1268,9 +1273,12 @@ struct VulkanRenderer::Impl {
               "vkEnumeratePhysicalDevices");
         int bestScore = -1;
         std::uint32_t physicalDeviceVersion = 0;
+        const auto xrDevice = parameters.openXR ? parameters.openXR->graphicsDevice(instance) : VK_NULL_HANDLE;
         for (auto candidate : devices) {
+            if (xrDevice && candidate != xrDevice) continue;
             VkPhysicalDeviceProperties properties{};
             api.vkGetPhysicalDeviceProperties(candidate, &properties);
+            if (xrDevice) parameters.openXR->apiVersion(properties.apiVersion);
             if (properties.apiVersion < VK_API_VERSION_1_1)
                 continue;
             std::uint32_t familyCount = 0;
@@ -1382,8 +1390,10 @@ struct VulkanRenderer::Impl {
         deviceCreate.pQueueCreateInfos = queues.data();
         deviceCreate.enabledExtensionCount = std::uint32_t(deviceExtensions.size());
         deviceCreate.ppEnabledExtensionNames = deviceExtensions.data();
-        check(api.vkCreateDevice(physicalDevice, &deviceCreate, nullptr, &device),
-              "vkCreateDevice");
+        if (parameters.openXR)
+            device = parameters.openXR->createDevice(api.vkGetInstanceProcAddr, physicalDevice, deviceCreate);
+        else
+            check(api.vkCreateDevice(physicalDevice, &deviceCreate, nullptr, &device), "vkCreateDevice");
         api.loadDevice(device);
         if (coreDepthResolve || extensionDepthResolve) {
             vkCreateRenderPass2 = reinterpret_cast<PFN_vkCreateRenderPass2KHR>(api.vkGetDeviceProcAddr(

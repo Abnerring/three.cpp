@@ -19,6 +19,7 @@ struct VkInstance_T;
 struct VkPhysicalDevice_T;
 struct VkDevice_T;
 struct VkQueue_T;
+class OpenXRVulkanGraphics;
 
 // Borrowed handles on the render thread, for native providers that use the
 // renderer's device (for example, a Vulkan XR graphics binding).
@@ -46,6 +47,7 @@ struct VulkanRendererParameters {
     bool reversedDepthBuffer = false;
     // Requests multiview for XR sessions on the modern renderer.
     bool multiview = false;
+    std::shared_ptr<const OpenXRVulkanGraphics> openXR;
 };
 
 struct VulkanRendererInfo {

@@ -404,9 +404,16 @@ JSValue getBinding(const JSValue& receiver, const Args&, const Args&) {
 
 JSValue getWebGPUBinding(const JSValue& receiver, const Args&, const Args&) {
     auto self = receiver;
-    if (self.get("_webgpuBinding").isNull() && self.get("_supportsWebGPUBinding").toBoolean()) {
-        const auto constructor = nativeGlobalObject().get("XRGPUBinding");
-        self.set("_webgpuBinding", constructor.construct({self.get("_session"), self.get("_renderer").get("backend").get("device")}));
+    if (self.get("_webgpuBinding").isNull()) {
+        const auto field = self.isProxy() ? std::nullopt : self.getOwnPropertyDescriptor("_session");
+        const auto session = field && field->value ? *field->value : JSValue{};
+        const auto factory = session.isObject() ? session.getInternalSlot(xrSessionWebGPUBindingSlot) : JSValue{};
+        if (factory.isCallable()) {
+            self.set("_webgpuBinding", factory.call(session, {self.get("_renderer").get("backend").get("device")}));
+        } else if (self.get("_supportsWebGPUBinding").toBoolean()) {
+            const auto constructor = nativeGlobalObject().get("XRGPUBinding");
+            self.set("_webgpuBinding", constructor.construct({self.get("_session"), self.get("_renderer").get("backend").get("device")}));
+        }
     }
     return self.get("_webgpuBinding");
 }
