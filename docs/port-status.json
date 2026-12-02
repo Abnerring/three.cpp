@@ -256,9 +256,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 684,
+    "partial-unverified": 686,
     "vulkan-port-pending": 290,
-    "missing": 257,
+    "missing": 255,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -272,8 +272,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 257,
-        "partial-unverified": 219,
+        "missing": 255,
+        "partial-unverified": 221,
         "dependency-unverified": 20
       }
     }
@@ -654,7 +654,7 @@
       "path": "examples/jsm/tsl/lighting/data",
       "upstreamFiles": 5,
       "moduleCount": 5,
-      "modulesWithCppFiles": 3,
+      "modulesWithCppFiles": 5,
       "verifiedComplete": 0
     },
     {
@@ -34913,11 +34913,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "ab544a34a203e6d967753b6c4d336e6ff5ebe91972dcfe6f176483f7a1852cae",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/tsl/lighting/data/PointLightDataNode.h",
+      "implementation": "examples/jsm/tsl/lighting/data/PointLightDataNode.cpp",
       "expectedHeader": "examples/jsm/tsl/lighting/data/PointLightDataNode.h",
       "expectedImplementation": "examples/jsm/tsl/lighting/data/PointLightDataNode.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -34940,11 +34940,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "1ed9c36b2b8c4fbed4355bbc45cb4fead5ccaef4dd5448f66cd8734c7dec1fba",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/tsl/lighting/data/SpotLightDataNode.h",
+      "implementation": "examples/jsm/tsl/lighting/data/SpotLightDataNode.cpp",
       "expectedHeader": "examples/jsm/tsl/lighting/data/SpotLightDataNode.h",
       "expectedImplementation": "examples/jsm/tsl/lighting/data/SpotLightDataNode.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
