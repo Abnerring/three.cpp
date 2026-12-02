@@ -1,3 +1,8 @@
+# 2026-12-03 现代 XRManager 相机与无会话配置
+
+- 现代 WebGPURenderer 在初始化之前即可通过 xr 取得各自的管理器、双眼相机和 ArrayCamera。两个眼睛各有自己的视口，而 ArrayCamera 在没有 XR 会话时没有子相机。已接入参考空间、缩放、注视点渲染、事件派发和多视图配置。
+- 对应文件覆盖了 290 个 Vulkan 映射中的 207 项。下一步实现控制器空间、会话进入与退出、姿态和视图更新。真实头显的图像提交依赖原生 XR 宿主。验证范围见 docs/VALIDATION.md。
+
 # 2026-12-03 现代 Renderer 动画循环与原生帧调度
 
 - setAnimationLoop 在首次使用时等待 init，之后立即替换回调并返回 Promise。无窗口应用在创建渲染器的线程调用 drainHostTasks 推进帧循环。清除用户回调后节点时间与帧统计继续更新。

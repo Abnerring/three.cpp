@@ -29,6 +29,8 @@ struct VulkanRendererParameters {
     void* win32Window = nullptr;
     bool stencil = false;
     bool reversedDepthBuffer = false;
+    // Requests multiview for XR sessions on the modern renderer.
+    bool multiview = false;
 };
 
 struct VulkanRendererInfo {

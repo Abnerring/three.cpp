@@ -61,6 +61,7 @@ class Renderer {
     VulkanRenderer& vulkanBackend();
     JSValue object() const { return object_; }
     JSValue info;
+    JSValue xr;
 
   protected:
     explicit Renderer(const VulkanRendererParameters& parameters, bool webgpu);

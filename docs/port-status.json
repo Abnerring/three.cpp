@@ -971,7 +971,7 @@
       "path": "src/renderers/common",
       "upstreamFiles": 58,
       "moduleCount": 58,
-      "modulesWithCppFiles": 33,
+      "modulesWithCppFiles": 34,
       "verifiedComplete": 0
     },
     {
@@ -15608,8 +15608,8 @@
       "scope": "src",
       "kind": "core",
       "upstreamSha256": "0951e24e5834163cd938872efc0da1a8c8ca7b20384a6db75c0c0c1fedb9d7c7",
-      "header": null,
-      "implementation": null,
+      "header": "src/renderers/common/XRManager.h",
+      "implementation": "src/renderers/common/XRManager.cpp",
       "expectedHeader": "src/renderers/common/XRManager.h",
       "expectedImplementation": "src/renderers/common/XRManager.cpp",
       "status": "vulkan-port-pending",
@@ -15621,7 +15621,9 @@
           "pointer": "/modules/505"
         },
         "upstreamUnitTests": [],
-        "cppUnitTests": [],
+        "cppUnitTests": [
+          "test/unit/src/renderers/common/XRManager.tests.cpp"
+        ],
         "reviewedImplementation": [],
         "differentialResults": [],
         "renderingResults": [],

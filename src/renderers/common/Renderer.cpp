@@ -36,6 +36,7 @@
 #include "renderers/common/QuadMesh.h"
 #include "renderers/common/RenderLists.h"
 #include "renderers/common/RendererComputeProgram.h"
+#include "renderers/common/XRManager.h"
 #include "renderers/vulkan/VulkanCompute.h"
 #include "renderers/vulkan/VulkanNodeRender.h"
 #include "renderers/webgpu/nodes/WGSLNodeBuilder.h"
@@ -1582,9 +1583,7 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     object_.set("outputColorSpace", SRGBColorSpace);
     object_.set("toneMapping", NoToneMapping);
     object_.set("toneMappingExposure", 1);
-    auto xr = JSValue::object();
-    xr.set("enabled", false);
-    xr.set("isPresenting", false);
+    xr = nativeXRManagerConstructor().construct({object_, parameters.multiview});
     object_.set("xr", xr);
     auto library = JSValue::object();
     library.set("getToneMappingFunction", JSValue::function(+[](const JSValue&, const Args& args, const Args&) -> JSValue {

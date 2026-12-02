@@ -1699,6 +1699,13 @@ if(THREECPP_BUILD_VULKAN)
         add_test(NAME threecpp.vulkan-compute COMMAND VulkanComputeTests)
         set_tests_properties(threecpp.vulkan-compute PROPERTIES LABELS "GPU;Vulkan" TIMEOUT 60)
     endif()
+    if(THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)
+        add_executable(XRManagerTests unit/src/renderers/common/XRManager.tests.cpp)
+        target_link_libraries(XRManagerTests PRIVATE threecpp::vulkan)
+        add_test(NAME threecpp.threejs-xr-manager-parity
+            COMMAND "${THREECPP_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/unit/utils/parity/compare-xr-manager.mjs"
+                "${THREEJS_SOURCE_DIR}" "$<TARGET_FILE:XRManagerTests>")
+    endif()
     if(THREECPP_NATIVE_TINT)
         add_executable(RendererAnimationLoopTests unit/src/renderers/common/RendererAnimationLoop.tests.cpp)
         target_link_libraries(RendererAnimationLoopTests PRIVATE threecpp::vulkan)
