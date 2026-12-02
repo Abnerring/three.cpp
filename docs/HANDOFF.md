@@ -1,3 +1,7 @@
+# 2026-12-03 Modern Vulkan render object lifecycle
+
+`Renderer.cpp` now wires the modern Vulkan path to the real `RenderObjects.get()` lifecycle. The node manager facade includes render cache keys and custom material cache keys, shadow node cache setup, override and shadow material application, material restoration, callback re-entry, and manager release hooks. `VulkanNodeDrawTests` passes `--override-material`, `--render-object-function`, and `--display-addons` on Windows Vulkan. Validation-layer mode remains unavailable on this machine because `VK_LAYER_KHRONOS_validation` is not installed. Commit: `6a6d4766`.
+
 # 2026-12-03 SharpenNode 与嵌套渲染回调
 
 已提交 RCAS 锐化节点实现。现代 Renderer 支持获取、设置逐对象绘制回调和委托默认绘制。节点图、固定版 WebGPU 与 Windows Vulkan 的像素及嵌套绘制回调均已核对。官方自有扩展还缺 264 个对应文件。

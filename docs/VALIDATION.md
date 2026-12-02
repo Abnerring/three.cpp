@@ -2,7 +2,7 @@
 
 - 47 个固定上游 TSL 扩展场景通过。Sharpen 的 5 组场景覆盖默认和显式参数、输入转换及重复 setup。真实渲染在独立的半浮点目标中执行后处理，再回到外层目标。参考页为 test/unit/utils/parity/sharpen-pixels.html。
 - Windows Vulkan 的 10 个像素与固定版 Edge WebGPU 相符。中心像素在默认设置下为 (205,162,185)，sharpness 为 2 时为 (148,126,159)。sharpness 为 0 时，关闭降噪得到 (232,179,197)，开启得到 (168,139,168)。中心和邻近像素分别保留透明度 91 和 89。
-- VulkanNodeDrawTests 的 --display-addons 与 --render-object-function 两组均通过 Khronos 同步验证。独立的回调测试覆盖跳过对象、替换材质、委托默认绘制、嵌套时切换回调和恢复外层绘制，以及透明双面透射对象的绘制顺序。场景 overrideMaterial 与阴影材质替换等完整 renderObject 行为仍待验收。
+- VulkanNodeDrawTests 的 --display-addons、--render-object-function 与 --override-material 三组均通过 Windows Vulkan。独立的回调测试覆盖跳过对象、替换材质、委托默认绘制、嵌套时切换回调和恢复外层绘制，以及透明双面透射对象的绘制顺序。场景 overrideMaterial、阴影材质替换、缓存键和资源释放路径已接入并完成本轮验证。带 `--validation` 的运行仍受本机未安装 `VK_LAYER_KHRONOS_validation` 限制。
 
 # 2026-12-03 无切线法线贴图与纵向导数
 
