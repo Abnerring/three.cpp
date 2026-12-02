@@ -647,6 +647,7 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/utils/GaussianSplatUtils.cpp
         examples/jsm/helpers/VertexNormalsHelper.cpp
         examples/jsm/helpers/VertexTangentsHelper.cpp
+        examples/jsm/helpers/OctreeHelper.cpp
         examples/jsm/utils/SortUtils.cpp
         examples/jsm/utils/SkeletonUtils.cpp
         examples/jsm/utils/BufferGeometryUtils.cpp
@@ -673,6 +674,7 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/tsl/utils/Raymarching.cpp
         examples/jsm/tsl/utils/SoftParticles.cpp
         examples/jsm/tsl/lighting/data/AmbientLightDataNode.cpp
+        examples/jsm/tsl/lighting/data/DirectionalLightDataNode.cpp
         examples/jsm/math/SimplexNoise.cpp
         examples/jsm/math/MeshSurfaceSampler.cpp
         examples/jsm/utils/CameraUtils.cpp
