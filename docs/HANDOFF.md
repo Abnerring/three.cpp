@@ -1,3 +1,9 @@
+# 2026-12-03 现代 Vulkan 帧缓冲复制与渲染目标初始化
+
+- 现代 Renderer 复制帧缓冲时读取当前 RenderContext 中的附件。场景回调取得上次使用时的附件，物体回调取得本次绘制的附件，渲染结束后复制选中的目标。对首次使用的附件配置，场景回调从屏幕复制。Vulkan 复制保留原深度纹理的身份，即使用户在两帧间替换目标的 depthTexture。
+- C++ 和托管 Renderer 均公开 initRenderTarget()，按基础 mip 初始化指定目标并填充缓存上下文。固定版 three.js 探针核对了初始化和 8 次后端复制指令。像素回归与运行结果见 docs/VALIDATION.md 顶部。
+- 下一阶段实现 Renderer.dispose()。上游等待已启动的 init()，依次释放管理器、按 Map 键顺序释放输出目标，最后等待后端释放成功再重置当前目标、face 和 mip。验收初始化或后端拒绝的路径，以及释放一个现代渲染器后另一渲染器继续使用借入 Vulkan 后端的情形。
+
 # 2026-12-03 现代 Vulkan 渲染上下文、分组裁剪与隐式深度纹理
 
 - 现代 Renderer 依照附件配置、MRT 和调用深度复用 RenderContext。场景 onBeforeRender 已更新视口，此时上下文中的目标和相机仍来自上次使用。物体回调看到本次绘制的目标和相机。嵌套绘制结束时恢复外层上下文。公开 render() 返回 undefined，内部 _renderScene() 返回实际上下文。

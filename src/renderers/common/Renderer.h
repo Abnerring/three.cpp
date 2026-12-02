@@ -50,6 +50,7 @@ class Renderer {
     std::uint32_t getActiveMipmapLevel() const;
     Renderer& setMRT(JSValue mrt);
     JSValue getMRT() const;
+    void initRenderTarget(JSValue target);
     void copyFramebufferToTexture(JSValue framebufferTexture, JSValue rectangle = nullptr);
     JSValue readRenderTargetPixelsAsync(JSValue target, std::uint32_t x, std::uint32_t y,
                                         std::uint32_t width, std::uint32_t height,

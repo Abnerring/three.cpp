@@ -9,11 +9,14 @@
 #include "math/ColorManagement.h"
 #include "math/Plane.h"
 #include "math/Vector3.h"
+#include "nodes/accessors/TextureNode.h"
 #include "nodes/tsl/TSLBase.h"
 #include "objects/ClippingGroup.h"
 #include "objects/Mesh.h"
 #include "renderers/webgpu/WebGPURenderer.h"
 #include "scenes/Scene.h"
+#include "textures/DepthTexture.h"
+#include "textures/FramebufferTexture.h"
 
 #include <array>
 #include <chrono>
@@ -60,6 +63,12 @@ void run() {
 
     WebGPURenderer renderer(VulkanRendererParameters{32, 20});
     auto runtime = renderer.object();
+    expect(runtime.get("initRenderTarget").get("length"), 1, "initRenderTarget arity");
+    std::string initError;
+    try { renderer.initRenderTarget(nativeRenderTargetConstructor().construct()); }
+    catch (const std::exception& error) { initError = error.what(); }
+    expect(initError, "THREE.Renderer: .initRenderTarget() called before the backend is initialized. Use \"await renderer.init();\" before using this method.",
+           "Initializing a render target before the renderer throws the upstream error");
     runtime.set("_samples", 4);
     const auto frameBuffer = [&] { return call(runtime, "_getFrameBufferTarget"); };
     expect(renderer.getOutputRenderTarget(), nullptr, "Initial output target");
@@ -431,6 +440,228 @@ void runRenderContexts(WebGPURenderer& renderer) {
     renderer.setRenderTarget(nullptr);
 }
 
+void runFramebufferCopyContexts(WebGPURenderer& renderer, const JSValue& camera) {
+    constexpr unsigned extent = 8;
+    const auto targetClass = nativeRenderTargetConstructor();
+    const auto previous = targetClass.construct({extent, extent});
+    const auto current = targetClass.construct({extent, extent});
+    const auto readback = targetClass.construct({extent, extent});
+    auto options = JSValue::object();
+    options.set("type", HalfFloatType);
+    const auto halfFloatTarget = targetClass.construct({extent, extent, options});
+    const auto copyClass = nativeFramebufferTextureConstructor();
+    const auto sceneCopy = copyClass.construct({extent, extent});
+    const auto objectCopy = copyClass.construct({extent, extent});
+    const auto idleCopy = copyClass.construct({extent, extent});
+
+    auto red = nativeSceneConstructor().construct();
+    red.set("background", nativeColorConstructor().construct({1, 0, 0}));
+    renderer.setRenderTarget(current);
+    renderer.setClearColor(Color(0, 0, 1), 1);
+    renderer.clear();
+    renderer.setRenderTarget(previous);
+    renderer.render(red, camera);
+
+    const auto plane = nativePlaneGeometryConstructor().construct({2, 2});
+    auto green = nativeMeshBasicNodeMaterialConstructor().construct();
+    green.set("fragmentNode", nativeTSLBase().get("vec4").call({}, {0, 1, 0, 1}));
+    auto mesh = nativeMeshConstructor().construct({plane, green});
+    auto scene = nativeSceneConstructor().construct();
+    call(scene, "add", {mesh});
+    scene.set("onBeforeRender", JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+        const auto renderer = args.at(0);
+        const auto selected = call(renderer, "getRenderTarget");
+        call(renderer, "setRenderTarget", {captures.at(1)});
+        call(renderer, "copyFramebufferToTexture", {captures.at(0)});
+        return call(renderer, "setRenderTarget", {selected});
+    }, {sceneCopy, halfFloatTarget}));
+    mesh.set("onBeforeRender", JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+        return call(args.at(0), "copyFramebufferToTexture", {captures.at(0)});
+    }, {objectCopy}));
+    renderer.setRenderTarget(current);
+    renderer.render(scene, camera);
+    renderer.copyFramebufferToTexture(idleCopy);
+
+    const auto uv = nativeTSLBase().get("vec2").call({}, {.5, .5});
+    const auto sample = nativeTextureNodeBinding("texture");
+    const auto check = [&](const JSValue& copy, std::array<int, 4> expected, const char* message) {
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        material.set("fragmentNode", sample.call({}, {copy, uv}));
+        const auto preview = nativeSceneConstructor().construct();
+        call(preview, "add", {nativeMeshConstructor().construct({plane, material})});
+        renderer.setRenderTarget(readback);
+        renderer.render(preview, camera);
+        const auto actual = readPixel(renderer, readback, extent / 2, extent / 2);
+        for (unsigned i = 0; i < actual.size(); ++i) expect(actual[i], expected[i], message);
+    };
+    check(sceneCopy, {255, 0, 0, 255}, "Scene callback copies the previous red target before the attachment changes");
+    expect(sceneCopy.get("type"), HalfFloatType, "FramebufferTexture takes its public type from the temporarily selected target");
+    check(objectCopy, {0, 0, 255, 255}, "Object callback copies the current blue target before the green draw");
+    expect(objectCopy.get("type"), UnsignedByteType, "Object callback initializes the texture from the restored selection");
+    check(idleCopy, {0, 255, 0, 255}, "Copy after render reads the selected target after the green draw");
+
+    auto runtime = renderer.object();
+    const auto colorSpace = runtime.get("outputColorSpace");
+    runtime.set("outputColorSpace", LinearSRGBColorSpace);
+    renderer.setRenderTarget(nullptr);
+    renderer.setClearColor(Color(1, 1, 0), 1);
+    renderer.clear();
+    auto twoAttachments = JSValue::object();
+    twoAttachments.set("count", 2);
+    twoAttachments.set("depthBuffer", false);
+    const auto firstUse = targetClass.construct({extent, extent, twoAttachments});
+    const auto screenCopy = copyClass.construct({extent, extent});
+    renderer.setRenderTarget(firstUse);
+    renderer.setClearColor(Color(1, 0, 1), 1);
+    renderer.clear();
+    auto empty = nativeSceneConstructor().construct();
+    empty.set("onBeforeRender", JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+        return call(args.at(0), "copyFramebufferToTexture", {captures.at(0)});
+    }, {screenCopy}));
+    renderer.render(empty, camera);
+    check(screenCopy, {255, 255, 0, 255}, "First scene callback with two color attachments copies the yellow screen");
+    runtime.set("outputColorSpace", colorSpace);
+    renderer.setClearColor(Color(0, 0, 0), 1);
+    renderer.setRenderTarget(nullptr);
+}
+
+void runFramebufferDepthCopyContext(WebGPURenderer& renderer, const JSValue& camera) {
+    constexpr unsigned baseSize = 8, mipSize = baseSize / 2;
+    const auto targets = nativeRenderTargetConstructor();
+    auto options = JSValue::object();
+    options.set("generateMipmaps", true);
+    options.set("mipmapsAutoUpdate", false);
+    options.set("minFilter", NearestMipmapNearestFilter);
+    auto previous = targets.construct({baseSize, baseSize, options});
+    const auto current = targets.construct({mipSize, mipSize});
+    const auto depth = nativeDepthTextureConstructor();
+    const auto replacement = depth.construct({mipSize, mipSize, UnsignedIntType});
+    auto replacementOptions = JSValue::object();
+    replacementOptions.set("depthTexture", replacement);
+    const auto owner = targets.construct({mipSize, mipSize, replacementOptions});
+    const auto empty = nativeSceneConstructor().construct();
+    const auto savedDepth = renderer.getClearDepth();
+
+    renderer.setRenderTarget(owner);
+    renderer.setClearDepth(.875);
+    renderer.clear();
+    renderer.setRenderTarget(current);
+    renderer.setClearDepth(.125);
+    renderer.clear();
+    renderer.setRenderTarget(previous);
+    renderer.setClearDepth(.25);
+    renderer.render(empty, camera);
+    const auto baseCopy = depth.construct({baseSize, baseSize, UnsignedIntType});
+    renderer.copyFramebufferToTexture(baseCopy);
+    renderer.setRenderTarget(previous, 0, 1);
+    renderer.setClearDepth(.625);
+    renderer.render(empty, camera);
+
+    // The previous pass still references its implicit mip attachment after this edit.
+    previous.set("depthTexture", replacement);
+    const auto mipCopy = depth.construct({mipSize, mipSize, UnsignedIntType});
+    auto scene = nativeSceneConstructor().construct();
+    scene.set("onBeforeRender", JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+        return call(args.at(0), "copyFramebufferToTexture", {captures.at(0)});
+    }, {mipCopy}));
+    renderer.setRenderTarget(current);
+    renderer.render(scene, camera);
+    renderer.setClearDepth(savedDepth);
+
+    const auto texel = nativeTSLBaseBinding("ivec2").call({}, {1, 1});
+    const auto load = nativeTextureNodeBinding("textureLoad");
+    auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+    material.set("fragmentNode", nativeTSLBaseBinding("vec4").call({}, {
+        load.call({}, {baseCopy, texel}), load.call({}, {mipCopy, texel}), load.call({}, {replacement, texel}), 1}));
+    const auto preview = nativeSceneConstructor().construct();
+    call(preview, "add", {nativeMeshConstructor().construct({nativePlaneGeometryConstructor().construct({2, 2}), material})});
+    renderer.render(preview, camera);
+    const auto pixel = readPixel(renderer, current, mipSize / 2, mipSize / 2);
+    expect(pixel[0], 64, "Copy outside render reads the base mip depth");
+    expect(pixel[1], 159, "Scene callback copies the preceding implicit depth attachment at mip one");
+    expect(pixel[2], 223, "The replacement depth attachment retains its distinct value");
+    renderer.setRenderTarget(nullptr);
+}
+
+void runInitRenderTarget(WebGPURenderer& renderer) {
+    const auto createTarget = nativeRenderTargetConstructor();
+    const auto runtime = renderer.object();
+    const auto memory = renderer.info.get("memory");
+    const auto targetCount = memory.get("renderTargets").toNumber();
+    auto options = JSValue::object();
+    options.set("count", 2);
+    const auto initialized = createTarget.construct({3, 2, options});
+    const auto first = initialized.get("texture");
+    auto image = JSValue::object();
+    image.set("width", 9);
+    image.set("height", 5);
+    auto wrapper = JSValue::object();
+    wrapper.set("image", image);
+    first.get("source").set("data", wrapper);
+    initialized.get("textures").get(JSValue(1)).get("source").set("data", image);
+    const auto originalVersion = first.get("version").toNumber();
+    auto layerOptions = JSValue::object();
+    layerOptions.set("depth", 2);
+    layerOptions.set("depthBuffer", false);
+    const auto selected = createTarget.construct({12, 8, layerOptions});
+    renderer.setRenderTarget(selected, 1);
+    auto backend = runtime.get("backend");
+    auto observed = JSValue::object();
+    const auto hook = backend.get("initRenderTarget");
+    backend.set("initRenderTarget", JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+        auto result = captures[0];
+        result.set("context", args.at(0));
+        result.set("width", args.at(0).get("width"));
+        result.set("height", args.at(0).get("height"));
+        return {};
+    }, {observed}));
+    expect(call(runtime, "initRenderTarget", {initialized}).isUndefined(), true, "initRenderTarget return value");
+    backend.set("initRenderTarget", hook);
+    const auto context = call(runtime.get("_renderContexts"), "get", {initialized});
+    expect(observed.get("context"), context, "Backend receives the cached default-MRT context");
+    expect(observed.get("width"), 9, "Backend sees the initialized width");
+    expect(observed.get("height"), 5, "Backend sees the initialized height");
+    expect(context.get("renderTarget"), initialized, "Initialized context target");
+    expect(context.get("textures"), initialized.get("textures"), "All MRT color attachments are exposed");
+    expect(context.get("depth"), true, "Initialized context uses depth");
+    expect(context.get("stencil"), false, "Initialized context stencil default");
+    const auto depth = context.get("depthTexture");
+    expect(depth.get("renderTarget"), initialized, "Implicit depth texture belongs to the initialized target");
+    expect(memory.get("renderTargets"), targetCount + 1, "Initializing allocates one render target");
+    expect(first.get("version"), originalVersion + 1, "First initialization increments the attachment version");
+    renderer.initRenderTarget(initialized);
+    expect(first.get("version"), originalVersion + 1, "Repeating initialization preserves the attachment version");
+    expect(context.get("depthTexture"), depth, "Repeating initialization retains the implicit depth attachment");
+    expect(memory.get("renderTargets"), targetCount + 1, "Repeated initialization reuses the GPU allocation");
+    expect(awaitResult(renderer.readRenderTargetPixelsAsync(initialized, 8, 4, 1, 1, 1)).get("length"), 4,
+           "GPU attachment dimensions follow the nested texture image even before the first draw");
+    expect(renderer.getRenderTarget(), selected, "Initializing a different target preserves the selected target");
+    expect(renderer.getActiveCubeFace(), 1, "Initializing a different target preserves the selected layer");
+    auto depthOptions = JSValue::object();
+    depthOptions.set("count", 0);
+    const auto explicitDepth = nativeDepthTextureConstructor().construct({7, 3});
+    depthOptions.set("depthTexture", explicitDepth);
+    const auto depthOnly = createTarget.construct({3, 2, depthOptions});
+    ContextScene draw(.75);
+    draw.mesh.set("onBeforeRender", JSValue::function(+[](const JSValue&, const Args& args, const Args& c) -> JSValue {
+        call(args[0], "initRenderTarget", {c[0]});
+        expect(call(args[0], "getActiveCubeFace"), 1, "Initialization in a draw keeps the current layer");
+        return {};
+    }, {depthOnly}));
+    renderer.render(draw.scene, draw.camera);
+    const auto depthContext = call(runtime.get("_renderContexts"), "get", {depthOnly});
+    expect(depthContext.get("textures").get("length"), 0, "Depth-only initialization keeps an empty color list");
+    expect(depthContext.get("depthTexture"), explicitDepth, "Depth-only target retains its explicit depth texture");
+    expect(depthContext.get("width"), 7, "Depth-only width comes from the depth image");
+    expect(depthContext.get("height"), 3, "Depth-only height comes from the depth image");
+    expectGray(readPixel(renderer, selected, 6, 4, 1), 191, "Draw resumes on its original target and layer");
+    call(initialized, "dispose");
+    call(selected, "dispose");
+    call(depthOnly, "dispose");
+    expect(memory.get("renderTargets"), targetCount, "Disposal releases all three initialized targets");
+    renderer.setRenderTarget(nullptr);
+}
+
 void runClippingPixels(WebGPURenderer& renderer) {
     const auto scene = nativeSceneConstructor().construct();
     const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
@@ -596,7 +827,10 @@ void runPixels(bool validation) {
     renderer.object().set("autoClear", true);
     runLayeredOutput(renderer);
     runRenderContexts(renderer);
+    runInitRenderTarget(renderer);
     runClippingPixels(renderer);
+    runFramebufferCopyContexts(renderer, camera);
+    runFramebufferDepthCopyContext(renderer, camera);
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }
 }

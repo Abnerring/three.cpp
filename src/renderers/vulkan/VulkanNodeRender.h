@@ -33,7 +33,7 @@ struct VulkanNodeRender {
     };
     struct FramebufferCopy {
         std::array<std::uint32_t, 4> rectangle;
-        std::shared_ptr<void> destination;
+        std::shared_ptr<void> source, destination;
         bool generateMipmaps = false;
     };
     struct Viewport {
@@ -61,6 +61,9 @@ struct VulkanNodeRender {
 
     static void setRenderTarget(VulkanRenderer& renderer, const JSValue& target,
                                 std::uint32_t face, std::uint32_t mip, bool reversedDepth);
+    static void initRenderTarget(VulkanRenderer& renderer, const JSValue& target, bool reversedDepth);
+    struct TextureSize { JSValue width, height, depth; };
+    static TextureSize getTextureSize(const JSValue& texture);
     static JSValue getTargetDepthTexture(VulkanRenderer& renderer, const JSValue& target, std::uint32_t mip);
     static void updateScreenDepth(VulkanRenderer& renderer, bool stencil, bool reversedDepth,
                                   std::uint32_t samples, bool copyingDepth);
@@ -74,11 +77,11 @@ struct VulkanNodeRender {
     static void finish(VulkanRenderer& renderer, const JSValue& target, const PassState& pass,
                        bool generateMipmaps = true);
     static FramebufferCopy prepareFramebufferCopy(VulkanRenderer& renderer, const JSValue& texture,
-                                                   const JSValue& renderTarget, std::array<std::uint32_t, 4> rectangle,
+                                                   const JSValue& renderTarget, const JSValue& attachment,
+                                                   const JSValue& commonRenderer, std::array<std::uint32_t, 4> rectangle,
                                                    std::uint32_t currentSamples);
     static std::optional<std::uint32_t> textureSampleCount(VulkanRenderer& renderer, const JSValue& texture);
-    static void copyFramebufferToTexture(VulkanRenderer& renderer, const JSValue& renderTarget,
-                                         const FramebufferCopy& copy, std::uint32_t layer,
+    static void copyFramebufferToTexture(VulkanRenderer& renderer, const FramebufferCopy& copy, std::uint32_t layer,
                                          bool resolveColor);
     static JSValue readRenderTargetPixelsAsync(VulkanRenderer& renderer, const JSValue& target,
                                               std::uint32_t x, std::uint32_t y, std::uint32_t width,

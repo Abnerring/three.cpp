@@ -398,10 +398,12 @@ JSValue nodeTargetDepthTexture(const JSValue& target, std::uint32_t mip) const {
     return nullptr;
 }
 
-void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_t mip, bool reversedDepth = false) {
+void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_t mip, bool reversedDepth = false,
+                         bool bindForDrawing = true) {
     if (rendering || recording || computing || disposing)
         throw std::logic_error("Cannot switch a Vulkan node target during a pass");
     const bool defaultTarget = target.isNull() || target.isUndefined();
+    if (defaultTarget && !bindForDrawing) throw JSTypeError("Expected a RenderTarget");
     if (defaultTarget && nodeRenderFramebuffer.isNull()) return;
     initializeManagedTextureCommands();
     const auto gl = managedTextureCommands->object();
@@ -436,13 +438,15 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
                           depthTexture.get("isCubeTexture").toBoolean()))
         throw std::invalid_argument("Vulkan node explicit depth attachments require a DepthTexture");
     const auto resolveColor = target.get("resolveColorBuffer").strictEquals(true);
-    const auto targetWidth = nodeInputInteger(target.get("width"), "render target width");
-    const auto targetHeight = nodeInputInteger(target.get("height"), "render target height");
     const auto attachments = target.get("textures");
     const auto count = nodeInputInteger(attachments.get("length"), "render target attachment count");
+    const auto size = VulkanNodeRender::getTextureSize(count ? attachments.get(JSValue(0)) : depthTexture);
+    const auto targetWidth = nodeInputInteger(size.width, "render target width");
+    const auto targetHeight = nodeInputInteger(size.height, "render target height");
     const auto maxColors = nodeFramebufferCall(gl, "getParameter", {0x8cdf}).toNumber();
     const auto maxOutputs = nodeFramebufferCall(gl, "getParameter", {0x8824}).toNumber();
-    if (!targetWidth || !targetHeight || count > maxColors || count > maxOutputs || !count)
+    if (!targetWidth || !targetHeight || count > maxColors || count > maxOutputs ||
+        (!count && !depthTexture.isObject()))
         throw std::invalid_argument("Invalid Vulkan node render target dimensions or attachment count");
     if (mip && samples > 1)
         throw std::invalid_argument("Multisampled Vulkan node render targets require mip level zero");
@@ -470,7 +474,7 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
         if (volume != volumeTarget || (volume && cube))
             throw std::invalid_argument("Vulkan node 3D color attachments require a RenderTarget3D");
         const auto layers = cube ? 6u : (array || volume) ?
-            nodeInputInteger(texture.get("image").get("depth"), "render target depth") : 1u;
+            nodeInputInteger(i ? VulkanNodeRender::getTextureSize(texture).depth : size.depth, "render target depth") : 1u;
         if (!layers || (!volume && face >= layers))
             throw std::out_of_range("Vulkan node render target face or layer is out of range");
         if (cube && targetWidth != targetHeight)
@@ -497,7 +501,7 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
     };
     const auto targetViewport = targetRect("viewport"), targetScissor = targetRect("scissor");
     const auto targetScissorTest = target.get("scissorTest").toBoolean();
-    const auto colorLayers = colorShapes.front().second;
+    const auto colorLayers = nodeInputInteger(size.depth, "render target layers");
     auto current = std::ranges::find_if(nodeRenderTargets, [&](const auto& entry) {
         const auto owner = entry.owner.lock();
         return owner && owner->strictEquals(target);
@@ -582,6 +586,10 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
         splitDepth == !depthData->multisampleDepthImage.isUndefined();
     const auto oldDraw = managedTextureCommands->boundFramebuffer(0x8ca9);
     const auto oldRead = managedTextureCommands->boundFramebuffer(0x8ca8);
+    const bool sizeOrSamplesChanged = current == nodeRenderTargets.end() || current->width != targetWidth ||
+        current->height != targetHeight || current->requestedSamples != requestedSamples;
+    if (sizeOrSamplesChanged && !target.get("isXRRenderTarget").strictEquals(true))
+        for (auto& texture : textures) texture.set("needsUpdate", true);
     const bool matchingColors = current != nodeRenderTargets.end() && current->width == targetWidth &&
         current->height == targetHeight &&
         current->samples == samples && current->formats == formats && current->mipLevels == mipLevels &&
@@ -759,7 +767,12 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
             }
         }
         nodeFramebufferCall(gl, "bindFramebuffer", {framebuffer, selected});
-        if (!selectManagedFramebuffer()) throw std::invalid_argument("Incomplete Vulkan node render target");
+        if (bindForDrawing) {
+            if (!selectManagedFramebuffer()) throw std::invalid_argument("Incomplete Vulkan node render target");
+        } else {
+            nodeFramebufferCall(gl, "bindFramebuffer", {0x8ca9, oldDraw});
+            nodeFramebufferCall(gl, "bindFramebuffer", {0x8ca8, oldRead});
+        }
     } catch (...) {
         nodeFramebufferCall(gl, "bindFramebuffer", {0x8ca9, oldDraw});
         nodeFramebufferCall(gl, "bindFramebuffer", {0x8ca8, oldRead});
@@ -822,6 +835,7 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
     }
     current->requestedSamples = requestedSamples;
     current->resolveColor = resolveColor;
+    if (!bindForDrawing) return;
     if (nodeRenderFramebuffer.isNull()) {
         nodeRenderSavedViewport = previousView;
         nodeRenderSavedScissor = previousScissor;
@@ -832,7 +846,7 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
 }
 
 void resolveNodeRenderColor(const NodeRenderTarget& target) {
-    if (!target.resolveColor) return;
+    if (!target.resolveColor || target.images.empty()) return;
     VulkanTextureCommands::Blit resolve;
     resolve.read = managedTextureCommands->framebufferStorage(nodeRenderFramebuffer);
     const auto destinationFramebuffer = target.colorResolveFramebuffer(nodeRenderFramebuffer);
@@ -901,7 +915,7 @@ void beginNodeRenderPass(VulkanNodeRender::PassState& pass, bool color, bool dep
                         target->get("storeMultisampledStencilBuffer").strictEquals(false);
                 }
             }
-            color |= pass.discardColor;
+            color = (color || pass.discardColor) && !current->textures.empty();
             depth = current->depthAttached && (depth || pass.discardDepth);
             stencil = current->stencilAttached && (stencil || pass.discardStencil);
             if (color) {
@@ -943,6 +957,7 @@ void clearNodeRenderTarget(const JSValue& target, bool color, bool depth, bool s
         });
         if (current == nodeRenderTargets.end())
             throw std::logic_error("Vulkan node clear target is not bound");
+        color &= !current->images.empty();
         depth &= current->depthAttached;
         stencil &= current->stencilAttached;
         if (color) {
@@ -1212,25 +1227,43 @@ void generateNodeStorageMipmaps(TextureResource& texture) {
 }
 
 VulkanNodeRender::FramebufferCopy prepareNodeFramebufferCopy(
-    JSValue texture, const JSValue& target, std::array<std::uint32_t, 4> rectangle, std::uint32_t currentSamples) {
+    JSValue texture, const JSValue& target, const JSValue& attachment, const JSValue& renderer,
+    std::array<std::uint32_t, 4> rectangle, std::uint32_t currentSamples) {
     const bool framebuffer = texture.isObject() && texture.get("isFramebufferTexture").strictEquals(true);
     const bool depth = texture.isObject() && texture.get("isDepthTexture").strictEquals(true);
     if (!framebuffer && !depth)
         throw std::invalid_argument("copyFramebufferToTexture requires a FramebufferTexture or DepthTexture");
-    ensureBoundTarget();
+    TextureRef source;
+    if (target.isObject()) {
+        const auto found = findNodeDataTexture(attachment);
+        if (found == nodeDataTextures.end() || !(*found)->image)
+            throw std::invalid_argument("The framebuffer copy source attachment has no GPU texture");
+        source = (*found)->image;
+    } else {
+        ensureBoundTarget();
+    }
     auto entry = nodeDataTexture(texture);
     const auto version = texture.get("version").toNumber();
     const bool generate = texture.get("generateMipmaps").strictEquals(true);
     if (!entry->image || entry->version != version) {
         const auto owner = depth ? texture.get("renderTarget") : JSValue{};
         if (framebuffer) {
-            const auto type = target.isObject() ? target.get("texture").get("type") : JSValue(UnsignedByteType);
+            const auto selected = renderer.get("getRenderTarget").call(renderer);
+            const auto type = selected.isObject() ? selected.get("texture").get("type") : JSValue(UnsignedByteType);
             texture.set("type", type);
         }
         const auto image = texture.get("image");
         auto config = depth ? nodeDepthTextureConfig(nodeDepthAttachmentFormat(texture)) : TextureConfig{};
         if (framebuffer) {
-            config.format = target.isObject() ? active->managedColors.front().format : active->colorFormat;
+            if (target.isObject()) {
+                const auto firstColor = target.get("textures").get(JSValue(0));
+                const auto color = findNodeDataTexture(firstColor);
+                if (color == nodeDataTextures.end() || !(*color)->image)
+                    throw std::invalid_argument("The render target has no allocated color texture");
+                config.format = (*color)->image->config.format;
+            } else {
+                config.format = active->colorFormat;
+            }
             config.type = texture.get("type").toNumber();
         }
         config.width = nodeTextureDimension(image.get("width"), maxTextureSize);
@@ -1269,21 +1302,21 @@ VulkanNodeRender::FramebufferCopy prepareNodeFramebufferCopy(
     const auto image = entry->image;
     if (depth && image->config.viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY && image->samples > VK_SAMPLE_COUNT_1_BIT)
         throw std::invalid_argument("Framebuffer copies into multisampled depth arrays are unsupported");
-    return {rectangle, image, generate && image->config.levels > 1 &&
+    return {rectangle, source, image, generate && image->config.levels > 1 &&
         texture.get("mipmapsAutoUpdate").strictEquals(true)};
 }
 
-void copyNodeFramebufferToTexture(const JSValue& target, const VulkanNodeRender::FramebufferCopy& copy,
-                                  std::uint32_t layer, bool resolveColor) {
+void copyNodeFramebufferToTexture(const VulkanNodeRender::FramebufferCopy& copy, std::uint32_t layer, bool resolveColor) {
     if (recording || rendering || computing || disposing)
         throw std::logic_error("Cannot interrupt a Vulkan command recording to copy a framebuffer");
     const auto destination = std::static_pointer_cast<TextureResource>(copy.destination);
     const auto aspect = managedTextureAspect(destination->config.format);
     const bool depth = aspect & VK_IMAGE_ASPECT_DEPTH_BIT;
     const auto [x, y, copyWidth, copyHeight] = copy.rectangle;
-    ensureBoundTarget();
+    const bool isScreen = !copy.source;
+    if (isScreen || resolveColor) ensureBoundTarget();
     auto sourceSurface = active;
-    TextureRef sourceTexture;
+    const auto sourceTexture = std::static_pointer_cast<TextureResource>(copy.source);
     VkImage sourceImage = VK_NULL_HANDLE;
     VkFormat sourceFormat = VK_FORMAT_UNDEFINED;
     auto sourceSamples = VK_SAMPLE_COUNT_1_BIT;
@@ -1292,38 +1325,25 @@ void copyNodeFramebufferToTexture(const JSValue& target, const VulkanNodeRender:
     int sourceZ = 0;
     bool sourceVolume = false;
 
-    if (target.isObject()) {
-        const auto entry = std::ranges::find_if(nodeRenderTargets, [&](const auto& candidate) {
-            return candidate.ownsDrawFramebuffer(nodeRenderFramebuffer);
-        });
-        if (entry == nodeRenderTargets.end())
-            throw std::logic_error("Missing Vulkan node framebuffer for texture copy");
-        if (depth) {
-            if (entry->depthImage.isUndefined()) throw std::invalid_argument("The node render target has no depth texture");
-            sourceDepthType = managedTextureFormat(entry->depthFormat).type;
-            const auto storage = std::dynamic_pointer_cast<ManagedTextureStorage>(
-                managedTextureCommands->storage(entry->depthImage));
-            sourceTexture = storage->resource;
-            sourceLayer = entry->useArrayDepth ? layer : 0;
-            if (sourceLayer >= sourceTexture->config.arrayLayers)
-                throw std::out_of_range("Framebuffer copy depth layer exceeds the primary depth texture");
-        } else {
-            if (resolveColor && entry->samples > 1) resolveNodeRenderColor(*entry);
-            const auto storage = std::dynamic_pointer_cast<ManagedTextureStorage>(
-                managedTextureCommands->storage(entry->images.front()));
-            const auto color = managedTransferTextureColor(*storage, 0, layer);
-            sourceTexture = color.texture;
-            sourceLayer = color.layer;
-            sourceZ = color.z;
-            sourceVolume = color.volume;
+    if (sourceTexture) {
+        if (resolveColor && !depth) {
+            const auto entry = std::ranges::find_if(nodeRenderTargets, [&](const auto& candidate) {
+                return candidate.ownsDrawFramebuffer(nodeRenderFramebuffer);
+            });
+            if (entry != nodeRenderTargets.end() && entry->samples > 1) resolveNodeRenderColor(*entry);
         }
-        if (sourceTexture) {
-            sourceFormat = sourceTexture->config.format;
-            sourceImage = sourceTexture->image.image;
-            sourceWidth = sourceTexture->config.width;
-            sourceHeight = sourceTexture->config.height;
-            sourceSamples = sourceTexture->samples;
-        }
+        const auto& config = sourceTexture->config;
+        sourceVolume = config.viewType == VK_IMAGE_VIEW_TYPE_3D;
+        if (layer >= (sourceVolume ? config.imageDepth : config.arrayLayers))
+            throw std::out_of_range("Framebuffer copy layer exceeds the source texture");
+        sourceLayer = sourceVolume ? 0 : layer;
+        sourceZ = sourceVolume ? int(layer) : 0;
+        sourceDepthType = config.type;
+        sourceFormat = config.format;
+        sourceImage = sourceTexture->image.image;
+        sourceWidth = config.width;
+        sourceHeight = config.height;
+        sourceSamples = sourceTexture->samples;
     } else {
         sourceFormat = depth ? sourceSurface->depthAttachmentFormat : sourceSurface->colorFormat;
         if (depth && sourceSurface->nodeScreenDepthFormat)
@@ -1350,7 +1370,6 @@ void copyNodeFramebufferToTexture(const JSValue& target, const VulkanNodeRender:
         throw std::invalid_argument("Framebuffer depth and multisampled copies require the full source and destination");
     if (!copyWidth || !copyHeight) return;
 
-    const bool isScreen = !target.isObject();
     const bool initialized = !isScreen || (sourceSurface->initializedLayers & 1) ||
         (depth ? sourceSurface->screenDepthInitialized : sourceSurface->screenColorInitialized);
 

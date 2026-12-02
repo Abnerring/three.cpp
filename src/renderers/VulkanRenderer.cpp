@@ -3753,6 +3753,29 @@ JSValue VulkanNodeRender::getTargetDepthTexture(VulkanRenderer& renderer, const 
     return renderer.impl->nodeTargetDepthTexture(target, mip);
 }
 
+void VulkanNodeRender::initRenderTarget(VulkanRenderer& renderer, const JSValue& target, bool reversedDepth) {
+    renderer.impl->setNodeRenderTarget(target, 0, 0, reversedDepth, false);
+}
+
+VulkanNodeRender::TextureSize VulkanNodeRender::getTextureSize(const JSValue& texture) {
+    const auto images = texture.get("images");
+    auto image = images.toBoolean() ? images.get(JSValue(0)) : texture.get("image");
+    if (!image.toBoolean()) return {1, 1, 1};
+    const auto nested = image.get("image");
+    if (!nested.isUndefined()) image = nested;
+    const auto dimension = [&](const char* key) {
+        const auto value = image.get(key);
+        return value.toBoolean() ? value : JSValue(1);
+    };
+    if (texture.get("isHTMLTexture").toBoolean()) return {dimension("offsetWidth"), dimension("offsetHeight"), 1};
+    const auto globals = nativeGlobalObject();
+    const auto video = globals.get("HTMLVideoElement");
+    if (!video.isUndefined() && image.instanceOf(video)) return {dimension("videoWidth"), dimension("videoHeight"), 1};
+    const auto frame = globals.get("VideoFrame");
+    if (!frame.isUndefined() && image.instanceOf(frame)) return {dimension("displayWidth"), dimension("displayHeight"), 1};
+    return {dimension("width"), dimension("height"), texture.get("isCubeTexture").toBoolean() ? JSValue(6) : dimension("depth")};
+}
+
 void VulkanNodeRender::updateScreenDepth(VulkanRenderer& renderer, bool stencil, bool reversedDepth,
                                          std::uint32_t samples, bool copyingDepth) {
     renderer.impl->updateNodeScreenDepth(stencil, reversedDepth, samples, copyingDepth);
@@ -3783,9 +3806,9 @@ bool VulkanNodeRender::defaultReversedDepth(const VulkanRenderer& renderer) {
 }
 
 VulkanNodeRender::FramebufferCopy VulkanNodeRender::prepareFramebufferCopy(
-    VulkanRenderer& renderer, const JSValue& texture, const JSValue& target, std::array<std::uint32_t, 4> rectangle,
-    std::uint32_t currentSamples) {
-    return renderer.impl->prepareNodeFramebufferCopy(texture, target, rectangle, currentSamples);
+    VulkanRenderer& renderer, const JSValue& texture, const JSValue& target, const JSValue& attachment,
+    const JSValue& commonRenderer, std::array<std::uint32_t, 4> rectangle, std::uint32_t currentSamples) {
+    return renderer.impl->prepareNodeFramebufferCopy(texture, target, attachment, commonRenderer, rectangle, currentSamples);
 }
 
 std::optional<std::uint32_t> VulkanNodeRender::textureSampleCount(VulkanRenderer& renderer, const JSValue& texture) {
@@ -3795,9 +3818,9 @@ std::optional<std::uint32_t> VulkanNodeRender::textureSampleCount(VulkanRenderer
     return std::uint32_t((*entry)->image->samples);
 }
 
-void VulkanNodeRender::copyFramebufferToTexture(VulkanRenderer& renderer, const JSValue& target,
-                                                 const FramebufferCopy& copy, std::uint32_t layer, bool resolveColor) {
-    renderer.impl->copyNodeFramebufferToTexture(target, copy, layer, resolveColor);
+void VulkanNodeRender::copyFramebufferToTexture(VulkanRenderer& renderer, const FramebufferCopy& copy,
+                                               std::uint32_t layer, bool resolveColor) {
+    renderer.impl->copyNodeFramebufferToTexture(copy, layer, resolveColor);
 }
 
 JSValue VulkanNodeRender::readRenderTargetPixelsAsync(VulkanRenderer& renderer, const JSValue& target,

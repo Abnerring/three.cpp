@@ -227,7 +227,7 @@ JSValue makeInfo() {
     initializeCounters(info, {"frame", "calls"});
     initializeCounters(render, {"calls", "frameCalls", "drawCalls", "triangles", "points", "lines", "timestamp"});
     initializeCounters(compute, {"calls", "frameCalls", "timestamp"});
-    initializeCounters(memory, {"readbackBuffers", "readbackBuffersSize", "total"});
+    initializeCounters(memory, {"readbackBuffers", "readbackBuffersSize", "renderTargets", "total"});
     info.set("autoReset", true);
     info.set("render", render);
     info.set("compute", compute);
@@ -370,7 +370,7 @@ struct Renderer::State {
         return data;
     }
 
-    // The active attachments have already been allocated by bindTarget.
+    // Attachment images have already been allocated for this target and mip.
     void updateContextAttachments(JSValue context, const JSValue& renderer, const JSValue& target, unsigned mip) {
         if (target.isNull()) {
             const auto size = call(renderer, "getDrawingBufferSize", {nativeVector2Constructor().construct()});
@@ -384,13 +384,9 @@ struct Renderer::State {
         }
         const auto textures = target.get("textures");
         const auto texture = textures.length() ? textures.get(JSValue(0)) : target.get("depthTexture");
-        const auto images = texture.get("images");
-        auto image = images.toBoolean() ? images.get(JSValue(0)) : texture.get("image");
-        if (image.toBoolean() && !image.get("image").isUndefined()) image = image.get("image");
-        for (const auto* dimension : {"width", "height"}) {
-            const auto value = image.toBoolean() ? image.get(dimension) : JSValue{};
-            context.set(dimension, value.toBoolean() ? value : JSValue(1));
-        }
+        const auto size = VulkanNodeRender::getTextureSize(texture);
+        context.set("width", size.width);
+        context.set("height", size.height);
         context.set("textures", textures);
         context.set("depthTexture", VulkanNodeRender::getTargetDepthTexture(*backend, target, mip));
         context.set("renderTarget", target);
@@ -419,6 +415,10 @@ struct Renderer::State {
             return;
         }
 
+        trackRenderTarget(renderer, target);
+    }
+
+    void trackRenderTarget(const JSValue& renderer, const JSValue& target) {
         auto data = getRenderTargetData(target);
         if (data.get("onDispose").isCallable()) return;
         const auto map = std::make_shared<JSWeakValue>(renderTargetData.object());
@@ -426,10 +426,23 @@ struct Renderer::State {
             call(target, "removeEventListener", {"dispose", captures[0].get("onDispose")});
             const auto map = std::static_pointer_cast<JSWeakValue>(captures[1].hostPayload("Renderer.RenderTargetData"));
             if (const auto value = map->lock()) JSWeakMap(*value).remove(target);
+            auto memory = captures[2];
+            memory.set("renderTargets", memory.get("renderTargets").toNumber() - 1);
             return {};
-        }, {data, JSValue::hostObject(map, map.get(), "Renderer.RenderTargetData")});
+        }, {data, JSValue::hostObject(map, map.get(), "Renderer.RenderTargetData"), renderer.get("info").get("memory")});
         call(target, "addEventListener", {"dispose", listener});
         data.set("onDispose", listener);
+        increment(renderer.get("info").get("memory"), "renderTargets");
+    }
+
+    void initRenderTarget(const JSValue& renderer, const JSValue& target) {
+        if (renderer.get("_initialized").strictEquals(false))
+            throw std::logic_error("THREE.Renderer: .initRenderTarget() called before the backend is initialized. Use \"await renderer.init();\" before using this method.");
+        VulkanNodeRender::initRenderTarget(*backend, target, renderer.get("reversedDepthBuffer").strictEquals(true));
+        trackRenderTarget(renderer, target);
+        const auto context = call(renderer.get("_renderContexts"), "get", {target});
+        updateContextAttachments(context, renderer, target, 0);
+        call(renderer.get("backend"), "initRenderTarget", {context});
     }
 
     // A draw can be submitted immediately or kept alive until its array layer is rendered.
@@ -539,15 +552,15 @@ struct Renderer::State {
     }
 
     void copyFramebufferToTexture(const JSValue& renderer, const JSValue& texture, const JSValue& rectangle) {
-        if (!backend || !renderer.get("_initialized").strictEquals(true))
-            throw std::logic_error("Renderer has not been initialized");
-        const auto area2 = rectangle.isObject() && rectangle.get("isVector2").strictEquals(true);
-        const auto area4 = rectangle.isObject() && rectangle.get("isVector4").strictEquals(true);
+        const auto area2 = rectangle.isObject() && rectangle.get("isVector2").toBoolean();
+        const auto area4 = !area2 && rectangle.isObject() && rectangle.get("isVector4").toBoolean();
         const auto whole = rectangle.isNull() || rectangle.isUndefined();
         if (!whole && !area2 && !area4) {
             ThreeUtils::error({"Renderer.copyFramebufferToTexture: Invalid rectangle."});
             return;
         }
+        if (!backend || !renderer.get("_initialized").strictEquals(true))
+            throw std::logic_error("Renderer has not been initialized");
         const auto image = texture.get("image");
         const auto dimension = [&](double value) {
             return framebufferIndex(whole ? value : std::floor(value));
@@ -556,21 +569,39 @@ struct Renderer::State {
             whole ? 0u : dimension(rectangle.get("y").toNumber()),
             dimension(area4 ? rectangle.get("z").toNumber() : image.get("width").toNumber()),
             dimension(area4 ? rectangle.get("w").toNumber() : image.get("height").toNumber())};
-        const auto current = currentPass;
-        const auto target = [&]() -> RenderTargetSelection {
-            if (current) return current->target;
+        const auto context = renderer.get("_currentRenderContext");
+        const bool depth = texture.get("isDepthTexture").toBoolean();
+        JSValue target, attachment;
+        if (context.isObject()) {
+            // A scene callback can still see the attachments from the last render
+            // that used this context, before the incoming target is installed.
+            target = context.get("renderTarget");
+            if (target.isObject())
+                attachment = depth ? context.get("depthTexture") : context.get("textures").get(JSValue(0));
+        } else {
             const auto selected = renderer.get("_renderTarget");
-            return {selected.toBoolean() ? selected : call(renderer, "_getFrameBufferTarget"), call(renderer, "getMRT"), 0, 0};
-        }();
-        bindTarget(renderer, target, texture.get("isDepthTexture").strictEquals(true));
+            target = selected.toBoolean() ? selected : call(renderer, "_getFrameBufferTarget");
+            if (target.isObject()) {
+                bindTarget(renderer, {target, nullptr, 0, 0});
+                attachment = depth ? VulkanNodeRender::getTargetDepthTexture(*backend, target, 0)
+                                   : target.get("textures").get(JSValue(0));
+            }
+        }
+        if (!target.isObject()) bindTarget(renderer, {nullptr, nullptr, 0, 0}, depth);
+        const auto current = currentPass;
         const auto samples = renderer.get("currentSamples").toNumber() >= 4 ? 4u : 1u;
-        auto copy = VulkanNodeRender::prepareFramebufferCopy(*backend, texture, target.target, area, samples);
-        if (current && current->drawing && current->views.layered) {
+        auto copy = VulkanNodeRender::prepareFramebufferCopy(*backend, texture, target, attachment, renderer, area, samples);
+        const auto contextDepth = context.isObject() ? context.get("depthTexture") : JSValue{};
+        if (current && current->drawing && current->views.layered && contextDepth.isObject() &&
+            contextDepth.get("isArrayTexture").strictEquals(true)) {
             auto& layered = *current->views.layered;
             layered.copies.push_back({layered.draws.size(), std::move(copy)});
         } else {
-            VulkanNodeRender::copyFramebufferToTexture(*backend, target.target, copy, 0,
-                current && current->drawing && target.face == 0 && target.mip == 0);
+            const bool resolve = !depth && target.isObject() && current && current->drawing &&
+                current->target.target.strictEquals(target) && current->target.face == 0 && current->target.mip == 0 &&
+                target.get("samples").toNumber() > 1;
+            if (resolve) bindTarget(renderer, current->target);
+            VulkanNodeRender::copyFramebufferToTexture(*backend, copy, 0, resolve);
         }
         call(renderer.get("inspector"), "copyFramebufferToTexture", {texture});
     }
@@ -1100,8 +1131,7 @@ struct Renderer::State {
                     };
                     for (const auto& stage : copies) {
                         drawUpTo(stage.drawCount);
-                        VulkanNodeRender::copyFramebufferToTexture(*backend, target.target, stage.copy, layer,
-                            target.mip == 0);
+                        VulkanNodeRender::copyFramebufferToTexture(*backend, stage.copy, layer, target.mip == 0);
                     }
                     drawUpTo(draws.size());
                     VulkanNodeRender::finish(*backend, target.target, layerPass, layer + 1 == layerCount);
@@ -1482,6 +1512,10 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     }
     auto backendObject = JSValue::object();
     backendObject.set("isVulkanBackend", true);
+    // As in WebGPUBackend, allocating the textures is sufficient for initialization.
+    backendObject.set("initRenderTarget", JSValue::function(+[](const JSValue&, const Args&, const Args&) -> JSValue {
+        return {};
+    }, {}, "initRenderTarget", 0));
     backendObject.setInternalSlot("VulkanBackend.textureSampleCount", JSValue::function(
         +[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
             const auto state = State::lock(captures[0]);
@@ -1557,7 +1591,7 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
                              "setRenderTarget", "getRenderTarget", "getActiveCubeFace", "getActiveMipmapLevel", "hasCompatibility",
                              "setMRT", "getMRT", "getCanvasTarget", "setCanvasTarget",
                              "setOutputRenderTarget", "getOutputRenderTarget", "getOutputBufferType",
-                             "copyFramebufferToTexture", "readRenderTargetPixelsAsync"}) {
+                             "initRenderTarget", "copyFramebufferToTexture", "readRenderTargetPixelsAsync"}) {
         object_.set(name, JSValue::function(+[](const JSValue& renderer, const Args& args, const Args& c) -> JSValue {
             const auto method = c[1];
             if (method.strictEquals("init")) return State::init(renderer, c[0]);
@@ -1575,6 +1609,10 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
             if (method.strictEquals("_renderScene"))
                 return state->render(renderer, argument(args, 0), argument(args, 1), argument(args, 2, true).toBoolean());
             if (method.strictEquals("getRenderTarget")) return renderer.get("_renderTarget");
+            if (method.strictEquals("initRenderTarget")) {
+                state->initRenderTarget(renderer, argument(args, 0));
+                return {};
+            }
             if (method.strictEquals("getCanvasTarget")) return renderer.get("_canvasTarget");
             if (method.strictEquals("setCanvasTarget")) {
                 const auto listener = renderer.get("_onCanvasTargetResize");
@@ -1631,7 +1669,8 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
             return state->readback(renderer, c[0], args);
         }, {token, name}, name, std::string_view(name) == "readRenderTargetPixelsAsync" ? 5 :
             std::string_view(name) == "render" || std::string_view(name) == "_renderScene" ? 2 : name[0] == 'c' ||
-            std::string_view(name) == "getArrayBufferAsync" || std::string_view(name) == "getDrawingBufferSize" ||
+            std::string_view(name) == "initRenderTarget" || std::string_view(name) == "getArrayBufferAsync" ||
+            std::string_view(name) == "getDrawingBufferSize" ||
             std::string_view(name).starts_with("set") ? 1 : 0));
     }
     for (const auto* name : {"currentColorSpace", "currentToneMapping", "currentSamples", "samples", "isOutputTarget",
@@ -1730,6 +1769,8 @@ Renderer& Renderer::setMRT(JSValue mrt) {
 }
 
 JSValue Renderer::getMRT() const { return call(object_, "getMRT"); }
+
+void Renderer::initRenderTarget(JSValue target) { call(object_, "initRenderTarget", {target}); }
 
 void Renderer::copyFramebufferToTexture(JSValue texture, JSValue rectangle) {
     call(object_, "copyFramebufferToTexture", {texture, rectangle});
