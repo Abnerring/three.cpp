@@ -1,5 +1,7 @@
 ﻿#include "loaders/HDRLoader.h"
 
+#include "core/NativeArray.h"
+#include "extras/DataUtils.h"
 #include <cmath>
 #include <cstdlib>
 #include <regex>
@@ -20,6 +22,43 @@ bool fgets(const std::vector<std::uint8_t>& buffer, std::size_t& pos, std::strin
     throw std::runtime_error(std::string("THREE.HDRLoader: ") + message);
 }
 }  // namespace
+
+HDRLoader::HDRLoader(JSValue manager) : DataTextureLoader(manager) {
+    object_.set("type", kHalfFloatType);
+    object_.set("parse", JSValue::function(
+        [](const JSValue& self, const std::vector<JSValue>& args, const std::vector<JSValue>&) {
+            return HDRLoader(self, Existing{}).parse(args.at(0));
+        }, {}, "parse", 1));
+}
+
+JSValue HDRLoader::parse(JSValue buffer) {
+    const auto bytes = Uint8Array(arrayBuffer(buffer));
+    const auto parsed = parse(std::vector<std::uint8_t>(bytes.begin(), bytes.end()));
+    auto data = JSValue::object();
+    if (dataType() == kFloatType) {
+        data.set("data", NativeArray_detail::wrap(Float32Array(parsed.data)));
+    } else if (dataType() == kHalfFloatType) {
+        std::vector<std::uint16_t> samples;
+        samples.reserve(parsed.data.size());
+        for (const auto value : parsed.data)
+            samples.push_back(toHalfFloat(std::min(value, 65504.0f)));
+        data.set("data", NativeArray_detail::wrap(Uint16Array(samples)));
+    } else {
+        throw JSTypeError("THREE.HDRLoader: Unsupported type: " + object_.get("type").toString());
+    }
+    data.set("width", parsed.header.width);
+    data.set("height", parsed.header.height);
+    data.set("header", parsed.header.string);
+    data.set("gamma", parsed.header.gamma);
+    data.set("exposure", parsed.header.exposure);
+    data.set("type", dataType());
+    data.set("colorSpace", LinearSRGBColorSpace);
+    data.set("minFilter", LinearFilter);
+    data.set("magFilter", LinearFilter);
+    data.set("generateMipmaps", false);
+    data.set("flipY", true);
+    return data;
+}
 
 void HDRLoader::rgbeToFloat(const std::uint8_t* source, std::size_t offset, float* dest,
                             std::size_t destOffset) {
@@ -48,8 +87,10 @@ HDRLoader::Result HDRLoader::parse(const std::vector<std::uint8_t>& buffer) cons
         fail("bad initial token");
     header.hasProgramType = true;
     header.programtype = match[1].str();
+    header.string = line + "\n";
 
     while (fgets(buffer, pos, line)) {
+        header.string += line + "\n";
         if (!line.empty() && line[0] == '#') {
             header.comments += line + "\n";
             continue;
@@ -107,13 +148,14 @@ HDRLoader::Result HDRLoader::parse(const std::vector<std::uint8_t>& buffer) cons
             std::size_t count = buffer[pos++];
             const bool isEncodedRun = count > 128;
             if (isEncodedRun) count -= 128;
-            if (count == 0) continue;
+            if (count == 0 || count > ptrEnd - ptr) fail("bad scanline data");
             if (isEncodedRun) {
                 if (pos >= buffer.size()) fail("unexpected end of pixel data");
                 const std::uint8_t value = buffer[pos++];
                 for (std::size_t i = 0; i < count && ptr < ptrEnd; ++i) rgbe[ptr++] = value;
             } else {
-                for (std::size_t i = 0; i < count && ptr < ptrEnd; ++i) rgbe[ptr++] = buffer[pos++];
+                if (count > buffer.size() - pos) fail("unexpected end of pixel data");
+                for (std::size_t i = 0; i < count; ++i) rgbe[ptr++] = buffer[pos++];
             }
         }
 

@@ -6,6 +6,7 @@
 #include "core/NativeObject.h"
 #include "loaders/DataTextureLoader.h"
 #include "loaders/FileLoader.h"
+#include "loaders/NativeBlobURL.h"
 #include <cstdint>
 #include <vector>
 #include <memory>
@@ -60,6 +61,71 @@ TEST_CASE("DataTextureLoader applies every field it is given", "[datatextureload
     REQUIRE(texture->type == 1016.0);
     REQUIRE(texture->colorSpace == "srgb");
     REQUIRE(texture->generateMipmaps);
+}
+
+TEST_CASE("DataTextureLoader preserves pixel identity and marks the source for upload", "[datatextureloader]") {
+    const auto texture = std::make_shared<DataTexture>();
+    DataTextureLoader loader;
+    auto descriptor = JSValue::object(), plain = JSValue::array(), image = JSValue::object();
+    plain.set("0", 17);
+    descriptor.set("width", 1);
+    descriptor.set("height", 1);
+    descriptor.set("data", plain);
+    loader.applyTexData(texture, descriptor);
+    REQUIRE(std::get<JSValue>(texture->image.get()->data).strictEquals(plain));
+    REQUIRE(texture->version == 1);
+    REQUIRE(texture->source->version == 1);
+
+    auto record = JSValue::object();
+    image.set("data", record);
+    descriptor.set("image", image);
+    loader.applyTexData(texture, descriptor);
+    REQUIRE(std::get<JSValue>(texture->image.get()->data).strictEquals(record));
+    REQUIRE(texture->version == 2);
+    REQUIRE(texture->source->version == 2);
+
+    Uint8Array bytes(std::vector<std::uint8_t>{1, 2, 3, 4});
+    const auto view = NativeArray_detail::wrap(bytes);
+    image.set("data", view);
+    loader.applyTexData(texture, descriptor);
+    REQUIRE(NativeArray_detail::wrap(std::get<Uint8Array>(texture->image.get()->data)).strictEquals(view));
+    REQUIRE(texture->version == 3);
+    REQUIRE(texture->source->version == 3);
+}
+
+TEST_CASE("DataTextureLoader completion keeps the receiver captured before reassignment", "[datatextureloader]") {
+    using Args = std::vector<JSValue>;
+    auto loader = std::make_shared<DataTextureLoader>();
+    const auto original = loader->object();
+    DataTextureLoader replacement;
+    const auto attachParser = [](JSValue object, unsigned width) {
+        object.set("parse", JSValue::function([](const JSValue&, const Args&, const Args& c) -> JSValue {
+            auto result = JSValue::object();
+            result.set("width", c[0]);
+            result.set("height", 1);
+            result.set("data", nullptr);
+            return result;
+        }, {width}));
+    };
+    attachParser(original, 1);
+    attachParser(replacement.object(), 2);
+    const auto owner = JSValue::hostObject(loader, loader.get(), "test.DataTextureLoader");
+    const auto reassign = JSValue::function([](const JSValue&, const Args&, const Args& c) -> JSValue {
+        auto owner = std::static_pointer_cast<DataTextureLoader>(c[0].hostPayload("test.DataTextureLoader"));
+        *owner = DataTextureLoader::fromObject(c[1]);
+        return {};
+    }, {owner, replacement.object()});
+    auto result = JSValue::object();
+    const auto capture = JSValue::function([](const JSValue&, const Args& args, const Args& c) -> JSValue {
+        auto result = c[0];
+        result.set("data", args.at(1));
+        return {};
+    }, {result});
+    const auto url = NativeBlobURL::create(Uint8Array(std::vector<std::uint8_t>{1}));
+    loader->load(url, capture, reassign);
+    NativeBlobURL::revoke(url);
+    REQUIRE(loader->object().strictEquals(replacement.object()));
+    REQUIRE(result.get("data").get("width").strictEquals(1));
 }
 
 TEST_CASE("DataTextureLoader forces the plain min filter for a single mip", "[datatextureloader]") {

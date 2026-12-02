@@ -1,7 +1,13 @@
 #include "cameras/OrthographicCamera.h"
 #include "core/JSPromise.h"
+#include "core/JSRegExp.h"
+#include "loaders/HDRLoader.h"
+#include "loaders/NativeBlobURL.h"
+#include "core/NativeArray.h"
+#include "core/RenderTarget.h"
 #include "geometries/PlaneGeometry.h"
 #include "loaders/MaterialXLoader.h"
+#include "lights/AmbientLight.h"
 #include "materials/nodes/MeshBasicNodeMaterial.h"
 #include "materials/nodes/MeshPhysicalNodeMaterial.h"
 #include "nodes/tsl/TSLBase.h"
@@ -17,6 +23,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <numbers>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -41,24 +48,28 @@ const char graphXML[] = R"XML(
   </nodegraph>
 </materialx>)XML";
 
-void initialize(WebGPURenderer& renderer) {
+JSValue awaitResult(const JSValue& promise) {
     auto state = JSValue::object();
     const auto settle = [&](const char* key) {
         return JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
             auto result = captures[0];
-            result.set(captures[1], args.at(0));
+            result.set(captures[1], args.empty() ? JSValue{} : args.front());
             return {};
         }, {state, key});
     };
-    awaitNativePromise(renderer.init(), settle("renderer"), settle("error"));
+    awaitNativePromise(promise, settle("value"), settle("error"));
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-    while (!state.has("renderer") && !state.has("error")) {
-        if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("Timed out initializing the renderer");
+    while (!state.hasOwn("value") && !state.hasOwn("error")) {
+        if (std::chrono::steady_clock::now() >= deadline) throw std::runtime_error("Timed out awaiting result");
         if (drainMicrotasks() || drainHostTasks()) continue;
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    if (state.has("error")) throw std::runtime_error("Renderer initialization failed: " + state.get("error").toString());
-    if (!state.get("renderer").strictEquals(renderer.object())) throw std::runtime_error("Unexpected renderer");
+    if (state.hasOwn("error")) throw std::runtime_error(state.get("error").toString());
+    return state.get("value");
+}
+
+void initialize(WebGPURenderer& renderer) {
+    if (!awaitResult(renderer.init()).strictEquals(renderer.object())) throw std::runtime_error("Unexpected renderer");
 }
 
 JSValue call(const JSValue& object, const char* method, const Args& args = {}) {
@@ -101,6 +112,48 @@ void check(const Image& actual, unsigned x, unsigned y, RGB expected, int tolera
     }
 }
 
+Image readTarget(WebGPURenderer& renderer, const JSValue& target) {
+    const auto data = awaitResult(renderer.readRenderTargetPixelsAsync(target, 0, 0, extent, extent));
+    const auto array = NativeArray_detail::unwrap(data);
+    const auto& bytes = std::get<Uint8Array>(array.storage());
+    if (bytes.size() != extent * extent * 4) throw std::runtime_error("Unexpected target readback size");
+    return Image(bytes.begin(), bytes.end());
+}
+
+void checkArchivedTexture(WebGPURenderer& renderer, const JSValue& scene, const JSValue& camera, JSValue mesh) {
+    const auto fixture = std::filesystem::path(__FILE__).parent_path() / "fixtures/quadrants.mtlx.zip";
+    std::ifstream file(fixture, std::ios::binary);
+    if (!file) throw std::runtime_error("Could not open the MaterialX texture archive: " + fixture.string());
+    const Image archive{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+    const auto url = NativeBlobURL::create(Uint8Array(archive));
+    LoadingManager manager;
+    HDRLoader hdr(manager);
+    manager.addHandler(createNativeRegExp("^blob:"), hdr.object());
+    MaterialXLoader loader(manager);
+    const auto result = awaitResult(loader.loadAsync(url));
+    NativeBlobURL::revoke(url);
+    if (result.get("log").length() != 0)
+        throw std::runtime_error("MaterialX HDR load reported: " + result.get("log").toJSON().value().dump());
+    const auto material = result.get("materials").get("Quadrants");
+    if (!material.instanceOf(nativeMeshBasicNodeMaterialConstructor()))
+        throw std::runtime_error("Missing Quadrants material in loaded archive");
+    loader.dispose();
+    mesh.set("material", material);
+    const auto target = nativeRenderTargetConstructor().construct({extent, extent});
+    renderer.setRenderTarget(target);
+    renderer.render(scene, camera);
+    const auto pixels = readTarget(renderer, target);
+    // Measured with the pinned WebGPURenderer in materialx-archive-pixels.html.
+    check(pixels, 9, 9, {0, 0, 255}, 1, "archived HDR upper left");
+    check(pixels, 22, 9, {255, 255, 0}, 1, "archived HDR upper right");
+    check(pixels, 16, 16, {113, 170, 28}, 1, "archived HDR bilinear center");
+    check(pixels, 9, 22, {255, 0, 0}, 1, "archived HDR lower left");
+    check(pixels, 22, 22, {0, 255, 0}, 1, "archived HDR lower right");
+    check(pixels, 1, 1, {0, 0, 0}, 0, "archived HDR exterior");
+    renderer.setRenderTarget(nullptr);
+    call(target, "dispose");
+}
+
 void run(const std::filesystem::path& checkout, bool validation) {
     const auto fixture = checkout / "examples/materialx/standard_surface_opacity_only_test.mtlx";
     std::ifstream file(fixture, std::ios::binary);
@@ -126,6 +179,7 @@ void run(const std::filesystem::path& checkout, bool validation) {
     const auto basicPixels = draw(renderer, scene, camera);
     for (const auto& [x, y] : samples) check(basicPixels, x, y, {64, 128, 191}, 2, "nodegraph channel sum");
     check(basicPixels, 1, 1, pixel(background, 1, 1), 0, "nodegraph exterior");
+    checkArchivedTexture(renderer, scene, camera, mesh);
 
     // Without lighting the surface contributes black, so the two clear colors each
     // expose the 50% background contribution specified by the fixture.
@@ -148,8 +202,32 @@ void run(const std::filesystem::path& checkout, bool validation) {
         }
         check(loadedPixels, 1, 1, exterior, 0, "physical material exterior");
     }
+    // Captured from the pinned WebGPURenderer using materialx-ambient-pixels.html.
+    // Changing the same light between frames also checks its uniform updates.
+    const auto target = nativeRenderTargetConstructor().construct({extent, extent});
+    renderer.setRenderTarget(target);
+    renderer.setClearColor(JSValue(0), 1);
+    mesh.set("material", physical);
+    auto ambient = nativeAmbientLightConstructor().construct();
+    call(scene, "add", {ambient});
+    struct AmbientCase { double intensity; bool greenOnly; RGB expected; };
+    constexpr AmbientCase ambientCases[] = {
+        {0, false, {0, 0, 0}}, {std::numbers::pi, false, {25, 98, 25}},
+        {std::numbers::pi / 2, false, {12, 49, 12}}, {std::numbers::pi, true, {0, 98, 0}}
+    };
+    for (const auto& light : ambientCases) {
+        ambient.set("intensity", light.intensity);
+        const int rb = light.greenOnly ? 0 : 1;
+        call(ambient.get("color"), "setRGB", {rb, 1, rb});
+        renderer.render(scene, camera);
+        const auto pixels = readTarget(renderer, target);
+        for (const auto& [x, y] : samples) check(pixels, x, y, light.expected, 1, "MaterialX ambient light");
+        check(pixels, 1, 1, {0, 0, 0}, 0, "MaterialX ambient exterior");
+    }
+    renderer.setRenderTarget(nullptr);
+    call(target, "dispose");
     for (const auto& message : renderer.vulkanBackend().getValidationMessages()) throw std::runtime_error(message);
-    std::cout << "MaterialXLoader Vulkan pixels match the nodegraph sum and the pinned opacity material.\n";
+    std::cout << "MaterialXLoader Vulkan pixels match node colors, archived HDR samples, opacity and ambient lighting.\n";
 }
 }
 

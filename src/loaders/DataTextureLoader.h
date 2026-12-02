@@ -19,6 +19,11 @@
 class DataTextureLoader : public Loader {
   public:
     explicit DataTextureLoader(JSValue manager={});
+    DataTextureLoader(const DataTextureLoader& other) : Loader(other) {}
+    DataTextureLoader& operator=(const DataTextureLoader& other) {
+        Loader::operator=(other);
+        return *this;
+    }
     static DataTextureLoader fromObject(JSValue value){return DataTextureLoader(std::move(value),Existing{});}
     static JSValue prototype();
     JSValue load(JSValue url={},JSValue onLoad={},JSValue onProgress={},JSValue onError={});
@@ -28,4 +33,7 @@ class DataTextureLoader : public Loader {
     void applyTexData(const std::shared_ptr<DataTexture>& texture, JSValue texData);
   protected:
     DataTextureLoader(JSValue value,Existing):Loader(std::move(value),Existing{}) {}
+  private:
+    // A queued FileLoader callback may outlive a stack-allocated loader facade.
+    std::shared_ptr<int> lifetime_ = std::make_shared<int>();
 };

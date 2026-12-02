@@ -1,3 +1,10 @@
+# 2026-12-03 MaterialX 归档纹理、环境光和 HDR 像素
+
+- 452 字节的 quadrants.mtlx.zip 经过公开的 loadAsync、LoadingManager 和 HDRLoader 后，在释放归档 URL 后仍能绘制。在固定版 three.js WebGPU 和 Windows Vulkan 的 32 × 32 目标中，取样的左上为蓝、右上为黄、左下为红、右下为绿，中心双线性插值为 RGB (113, 170, 28)，背景为黑。
+- 固定版 standard_surface_opacity_only_test.mtlx 在黑底上的白色环境光强度为 0、π、π/2 时，RGB 读回依次为 (0, 0, 0)、(25, 98, 25)、(12, 49, 12)。改成强度 π 的绿光得到 (0, 98, 0)。同一光源跨帧更新，五个内部像素和一个外部像素分别对照。归档及环境光用例均通过 Windows Khronos 同步验证。
+- 重新构建后的 HDR、HDRCube、RGBE 和 MaterialXLoader 通过 33 个用例、582 条断言。覆盖同 URL 请求合并、不同 URL 重入、浮点与半浮点六面解码及加载器副本。DataTextureLoader、灯光和节点库相关核心测试通过 23 个用例、169 条断言，包括回调前替换加载器、像素引用身份与 source.version。固定版 DataTextureLoader 和 LightsNode 差分通过。
+- 本轮验收集中在 HDR 数据纹理、上述 MaterialX 归档和环境光组合。手工提供的 mipmaps 仍需接入 DataTextureLoader，其他光源、材质和平台的验收见 NEXT-STEPS.md。
+
 # 2026-12-03 MaterialX 从公开加载器到 Vulkan 绘制
 
 - 对固定版 three.js 运行公开加载器和文档的 21 个解析场景，比较了 305 个图节点，覆盖真实的 displacement 与 OpenPBR honey 样本、纹理缓存、UV 方向、材质筛选和错误顺序。上游测试通过 Python minidom 提供 XML 宿主，原生实现使用 Expat。

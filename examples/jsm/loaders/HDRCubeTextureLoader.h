@@ -4,13 +4,13 @@
 
 #include <memory>
 
-// Port of examples/jsm/loaders/HDRCubeTextureLoader.js at the pinned revision. What is ported
-// is the texture configuration and the data type forwarding; fetching six faces and filling
-// images[i] is host work, so a caller parses six buffers with HDRLoader and hands the results
-// in through setFace.
+// Native HDR cube assembly for the pinned examples/jsm/loaders/HDRCubeTextureLoader.js.
+// Callers supply the six decoded faces through setFace in cube map order (+X, -X, +Y, -Y, +Z, -Z).
 class HDRCubeTextureLoader {
   public:
     HDRCubeTextureLoader() = default;
+    HDRCubeTextureLoader(const HDRCubeTextureLoader& other);
+    HDRCubeTextureLoader& operator=(const HDRCubeTextureLoader& other);
 
     // Upstream defaults to half floats, which is what the cube variant wants.
     double type() const { return _type; }
@@ -30,8 +30,8 @@ class HDRCubeTextureLoader {
     // identical cases and no default.
     std::shared_ptr<CubeTexture> createTexture() const;
 
-    // Fills one face from an already parsed HDR image. Upstream stores a DataTexture per face
-    // that copies the cube texture's settings.
+    // Stores the decoded pixels in a DataTexture using the parser's numeric type and copies
+    // the cube's texture settings onto that face. Once all six faces exist the cube needs upload.
     bool setFace(CubeTexture& texture, int index, const HDRLoader::Result& result) const;
 
   private:

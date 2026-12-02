@@ -1,5 +1,7 @@
 #include "loaders/DataTextureLoader.h"
 #include "core/NativeObject.h"
+#include "core/JSPromise.h"
+#include "utils.h"
 #include "loaders/FileLoader.h"
 #include "constants.h"
 #include <memory>
@@ -9,19 +11,22 @@
 namespace {
 using Args = std::vector<JSValue>;
 JSValue arg(const Args& args,std::size_t index){return index<args.size()?args[index]:JSValue{};}
-// The file callback carries no state of its own, so the texture being filled and the caller's callbacks
-// are parked in thread locals. FileLoader answers synchronously in this port, so nothing is in flight.
-// The instance whose parse must run: upstream closes over the loader, so the native equivalent is the
-// instance itself.
-DataTextureLoader*& selfLoader(){static thread_local DataTextureLoader* value=nullptr;return value;}
-std::shared_ptr<DataTexture>& pendingTexture(){static thread_local std::shared_ptr<DataTexture> value;return value;}
-JSValue& pendingTextureObject(){static thread_local JSValue value;return value;}
-JSValue& pendingOnLoad(){static thread_local JSValue value;return value;}
-JSValue& pendingOnError(){static thread_local JSValue value;return value;}
+TextureImage::Data pixels(const JSValue& data) {
+    if (data.isNull()) return nullptr;
+    const auto array = NativeArray_detail::unwrap(data);
+    return std::visit([](const auto& view) -> TextureImage::Data { return view; }, array.storage());
+}
+struct ParserOwner {
+    DataTextureLoader* loader;
+    std::weak_ptr<int> lifetime;
+};
+constexpr auto parserTag = "three.DataTextureLoader.ParserOwner";
 }
 DataTextureLoader::DataTextureLoader(JSValue manager):Loader(JSValue::object(prototype()),Existing{}){initialize(object_,manager);}
 JSValue DataTextureLoader::parse(JSValue buffer) {
-    static_cast<void>(buffer);
+    const auto hook = object_.get("parse");
+    if (hook.isCallable() && !hook.strictEquals(Loader::prototype().get("parse")))
+        return hook.call(object_, {buffer});
     throw JSTypeError("DataTextureLoader: parse is abstract; a subclass provides it");
 }
 void DataTextureLoader::applyTexData(const std::shared_ptr<DataTexture>& texture,JSValue texData) {
@@ -34,11 +39,11 @@ void DataTextureLoader::applyTexData(const std::shared_ptr<DataTexture>& texture
         image->width=source.get("width").toNumber();
         image->height=source.get("height").toNumber();
         const auto data=source.get("data");
-        if(!data.isUndefined())image->data=data;
+        if(!data.isUndefined())image->data=pixels(data);
     } else if(defined("data")) {
         image->width=texData.get("width").toNumber();
         image->height=texData.get("height").toNumber();
-        image->data=texData.get("data");
+        image->data=pixels(texData.get("data"));
     }
     texture->wrapS=defined("wrapS")?texData.get("wrapS").toNumber():ClampToEdgeWrapping;
     texture->wrapT=defined("wrapT")?texData.get("wrapT").toNumber():ClampToEdgeWrapping;
@@ -53,7 +58,7 @@ void DataTextureLoader::applyTexData(const std::shared_ptr<DataTexture>& texture
         throw JSTypeError("DataTextureLoader: assigning mipmaps is not implemented natively");
     if(texData.get("mipmapCount").toNumber()==1)texture->minFilter=LinearFilter;
     if(defined("generateMipmaps"))texture->generateMipmaps=texData.get("generateMipmaps").toBoolean();
-    texture->version+=1;
+    texture->needsUpdate = true;
 }
 JSValue DataTextureLoader::createDataTexture(JSValue buffer) {
     auto texture=std::make_shared<DataTexture>();
@@ -61,41 +66,37 @@ JSValue DataTextureLoader::createDataTexture(JSValue buffer) {
     return nativeTexture(texture);
 }
 JSValue DataTextureLoader::load(JSValue url,JSValue onLoad,JSValue onProgress,JSValue onError){
-    auto texture=std::make_shared<DataTexture>();
-    pendingTexture()=texture;
-    pendingTextureObject()=nativeTexture(texture);
-    pendingOnLoad()=onLoad;
-    pendingOnError()=onError;
-    selfLoader()=this;
-    FileLoader fileLoader(object_.get("manager"));
-    const auto call=[&](const char* name,const JSValue& value){const auto method=fileLoader.object().get(name);if(!method.isUndefined())method.call(fileLoader.object(),{value});};
-    call("setResponseType",JSValue("arraybuffer"));
-    call("setRequestHeader",object_.get("requestHeader"));
-    call("setPath",object_.get("path"));
-    call("setWithCredentials",object_.get("withCredentials"));
-    const auto callback=JSValue::function([](const JSValue&,const Args& args,const Args&)->JSValue{
-        JSValue texData{};
+    const auto texture = nativeTexture(std::make_shared<DataTexture>());
+    const auto owner = std::make_shared<ParserOwner>(ParserOwner{this, lifetime_});
+    const auto parser = JSValue::hostObject(owner, owner.get(), parserTag);
+    FileLoader file(object_.get("manager"));
+    file.setResponseType("arraybuffer");
+    file.setRequestHeader(object_.get("requestHeader"));
+    file.setPath(object_.get("path"));
+    file.setWithCredentials(object_.get("withCredentials"));
+    auto received = JSValue::function([](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+        const auto owner = std::static_pointer_cast<ParserOwner>(captures[1].hostPayload(parserTag));
+        auto facade = DataTextureLoader::fromObject(captures[0]);
+        JSValue data;
         try {
-            // Dispatched through the object, so a subclass that overrides parse takes part exactly as it
-            // does upstream, where the callback closes over the loader instance.
-            texData=selfLoader()->parse(args.empty()?JSValue{}:args[0]);
-        } catch(const std::exception& error) {
-            // Upstream logs to the console when no onError was supplied; there is no console here, so
-            // that branch is recorded rather than reproduced. Either way the texture is left unapplied.
-            if(!pendingOnError().isUndefined())pendingOnError().call(JSValue{}, {JSValue(error.what())});
+            // Native subclasses override the virtual hook. A short-lived facade from a JS
+            // method may already be gone when a duplicate request completes.
+            auto lease = owner->lifetime.lock();
+            const bool sameReceiver = lease && owner->loader->object().strictEquals(captures[0]);
+            data = (sameReceiver ? *owner->loader : facade).parse(arg(args, 0));
+        } catch (...) {
+            const auto error = nativeExceptionValue(std::current_exception());
+            if (!captures[4].isUndefined()) captures[4].call({}, {error});
+            else ThreeUtils::error({error});
             return {};
         }
-        DataTextureLoader loader;
-        loader.applyTexData(pendingTexture(), texData);
-        if(!pendingOnLoad().isUndefined())pendingOnLoad().call(JSValue{}, {pendingTextureObject(), texData});
+        auto target = std::static_pointer_cast<DataTexture>(captures[2].hostPayload("three.Texture"));
+        facade.applyTexData(target, data);
+        if (captures[3].toBoolean()) captures[3].call({}, {captures[2], data});
         return {};
-    },{},"onLoad",1);
-    const auto result=fileLoader.load(url,callback,onProgress,onError);
-    static_cast<void>(result);
-    pendingTexture().reset();
-    pendingOnLoad()=JSValue{};
-    pendingOnError()=JSValue{};
-    return pendingTextureObject();
+    }, {object_, parser, texture, onLoad, onError}, "onLoad", 1);
+    file.load(url, received, onProgress, onError);
+    return texture;
 }
 JSValue DataTextureLoader::prototype() {
     static thread_local auto value=[] {

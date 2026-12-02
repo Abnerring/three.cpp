@@ -1,6 +1,7 @@
 ﻿#include "loaders/HDRLoader.h"
 
 #include "catch.hpp"
+#include "loaders/NativeBlobURL.h"
 
 #include <cstdint>
 #include <string>
@@ -24,6 +25,50 @@ std::vector<std::uint8_t> makeFlat() {
     return data;
 }
 }  // namespace
+
+TEST_CASE("Public HDR texture loads retain their own parser, callbacks and return value on reentry",
+          "[hdrloader-reentry]") {
+    using Args = std::vector<JSValue>;
+    const auto realm = JSValue::object();
+    const auto url = NativeBlobURL::create(Uint8Array(makeFlat()));
+    const auto other = NativeBlobURL::create(Uint8Array(makeFlat()));
+    const auto outer = HDRLoader().object();
+    const auto inner = HDRLoader().setDataType(HDRLoader::kFloatType).object();
+    const auto state = JSValue::object();
+    const auto onLoad = [&](const char* key) {
+        return JSValue::function([](const JSValue&, const Args& a, const Args& c) -> JSValue {
+            auto state = c[0];
+            state.set(c[1], a.at(0));
+            state.set(c[1].string() + "Data", a.at(1));
+            return {};
+        }, {state, key});
+    };
+    const auto startNested = JSValue::function([](const JSValue&, const Args&, const Args& c) -> JSValue {
+        auto state = c[0];
+        // The first inner request joins the in-flight outer transfer. Its JS load
+        // method returns before its callback and temporary C++ facade have finished.
+        state.set("joinedReturn", c[1].get("load").call(c[1], {c[2], c[4]}));
+        state.set("innerReturn", c[1].get("load").call(c[1], {c[3], c[5]}));
+        return {};
+    }, {state, inner, url, other, onLoad("joined"), onLoad("inner")});
+    const auto returned = outer.get("load").call(outer, {url, onLoad("outer"), startNested});
+    NativeBlobURL::revoke(url);
+    NativeBlobURL::revoke(other);
+    REQUIRE(returned.strictEquals(state.get("outer")));
+    REQUIRE(state.get("joinedReturn").strictEquals(state.get("joined")));
+    REQUIRE(state.get("innerReturn").strictEquals(state.get("inner")));
+    REQUIRE_FALSE(returned.strictEquals(state.get("inner")));
+    REQUIRE_FALSE(returned.strictEquals(state.get("joined")));
+    REQUIRE_FALSE(state.get("joined").strictEquals(state.get("inner")));
+    REQUIRE(state.get("outerData").get("type").strictEquals(HalfFloatType));
+    for (const auto key : {"joinedData", "innerData"}) {
+        const auto data = state.get(key);
+        REQUIRE(data.get("type").strictEquals(FloatType));
+        REQUIRE(data.get("width").strictEquals(2));
+        REQUIRE(data.get("height").strictEquals(2));
+        REQUIRE(data.get("data").get("0").toNumber() == Approx(128.0 / 255.0));
+    }
+}
 
 TEST_CASE("HDRLoader decodes the RGBE scale exactly") {
     float out[4] = {0, 0, 0, 0};

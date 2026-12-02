@@ -1,3 +1,8 @@
+# 2026-12-03 MaterialX 归档纹理、带环境光的物理材质与 HDR 加载
+
+- 公开的 MaterialXLoader.loadAsync() 已能通过 LoadingManager 和原生 HDRLoader 解码归档内的纹理。Windows Vulkan 的四角方向、中心插值和透明物理材质在四种环境光下的颜色均与固定上游一致。test/unit/utils/parity 下的 materialx-archive-pixels.html 和 materialx-ambient-pixels.html 可重取上游像素。
+- DataTextureLoader 现在按请求保存返回纹理和回调，纹理及其 source 的版本一起更新。HDR 立方体的每张面保留解码像素，复制加载器后可分别设置像素类型。待验收项包括更多归档图像格式、其他光源与材质组合，以及 Linux/macOS 的像素对照。
+
 # 2026-12-03 公开 MaterialX 加载器、纹理资源与表面材质
 
 - MaterialXLoader 支持 XML 和 ZIP，按文档内 nodedef 解析节点和默认值，并经编译注册表和表面映射生成原生节点材质。load 和 loadAsync 等待纹理资源，dispose 撤销归档 URL。宿主可通过 ImageLoader 或 ImageBitmapLoader 的解码接口读取归档原始字节。

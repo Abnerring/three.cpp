@@ -1,0 +1,45 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>MaterialX archived HDR pixel reference</title>
+<!-- Serve three.js at the HTTP root and the test fixture as /quadrants.mtlx.zip. -->
+<script type="importmap">
+{"imports":{"three":"/build/three.webgpu.js","three/webgpu":"/build/three.webgpu.js","three/tsl":"/build/three.tsl.js"}}
+</script>
+<pre id="result"></pre>
+<script type="module">
+import { LoadingManager, LinearSRGBColorSpace, Mesh, OrthographicCamera, PlaneGeometry,
+    RenderTarget, Scene, WebGPURenderer } from 'three/webgpu';
+import { HDRLoader } from '/examples/jsm/loaders/HDRLoader.js';
+import { MaterialXLoader } from '/examples/jsm/loaders/MaterialXLoader.js';
+
+try {
+    const renderer = new WebGPURenderer({antialias:false});
+    await renderer.init();
+    if (!renderer.backend.isWebGPUBackend) throw new Error('WebGPU backend required');
+    renderer.outputColorSpace = LinearSRGBColorSpace;
+    renderer.setSize(32, 32);
+    const target = new RenderTarget(32, 32);
+    renderer.setRenderTarget(target);
+    renderer.setClearColor(0, 1);
+    const camera = new OrthographicCamera(-1, 1, 1, -1, .1, 10);
+    camera.position.z = 3;
+    const scene = new Scene(), manager = new LoadingManager();
+    manager.addHandler(/^blob:/, new HDRLoader(manager));
+    const loader = new MaterialXLoader(manager);
+    const {log, materials} = await loader.loadAsync('/quadrants.mtlx.zip');
+    if (log.length) throw new Error(JSON.stringify(log));
+    loader.dispose();
+    scene.add(new Mesh(new PlaneGeometry(1.5, 1.5), materials.Quadrants));
+    renderer.render(scene, camera);
+    const pixels = [];
+    for (const [x,y] of [[9,9],[22,9],[16,16],[9,22],[22,22],[1,1]]) {
+        const rgba = await renderer.readRenderTargetPixelsAsync(target,x,y,1,1);
+        pixels.push(Array.from(rgba.slice(0,3)));
+    }
+    target.dispose();
+    await renderer.dispose();
+    document.querySelector('#result').textContent = JSON.stringify(pixels);
+} catch (error) {
+    document.querySelector('#result').textContent = error.stack || String(error);
+}
+</script>

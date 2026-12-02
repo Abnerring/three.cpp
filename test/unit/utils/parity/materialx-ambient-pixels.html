@@ -1,0 +1,54 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>MaterialX ambient light pixel reference</title>
+<!-- Serve this page alongside the pinned three.js checkout at the HTTP root. -->
+<script type="importmap">
+{"imports":{"three":"/build/three.webgpu.js","three/webgpu":"/build/three.webgpu.js","three/tsl":"/build/three.tsl.js"}}
+</script>
+<pre id="result"></pre>
+<script type="module">
+import { AmbientLight, LinearSRGBColorSpace, Mesh, OrthographicCamera, PlaneGeometry,
+    RenderTarget, Scene, WebGPURenderer } from 'three/webgpu';
+import { MaterialXLoader } from '/examples/jsm/loaders/MaterialXLoader.js';
+
+const result = document.querySelector('#result');
+try {
+    const renderer = new WebGPURenderer({ antialias: false });
+    await renderer.init();
+    if (!renderer.backend.isWebGPUBackend) throw new Error('WebGPU backend required');
+    renderer.outputColorSpace = LinearSRGBColorSpace;
+    renderer.setSize(32, 32);
+    const target = new RenderTarget(32, 32);
+    renderer.setRenderTarget(target);
+    renderer.setClearColor(0, 1);
+    const camera = new OrthographicCamera(-1, 1, 1, -1, .1, 10);
+    camera.position.z = 3;
+    const scene = new Scene();
+    const { materials } = await new MaterialXLoader().loadAsync('/examples/materialx/standard_surface_opacity_only_test.mtlx');
+    const mesh = new Mesh(new PlaneGeometry(1.5, 1.5), materials.mat_opacity_only_test);
+    scene.add(mesh);
+    const light = new AmbientLight();
+    scene.add(light);
+
+    async function readSamples() {
+        const samples = [];
+        for (const [x, y] of [[9, 9], [22, 9], [16, 16], [9, 22], [22, 22], [1, 1]]) {
+            const rgba = await renderer.readRenderTargetPixelsAsync(target, x, y, 1, 1);
+            samples.push(Array.from(rgba.slice(0, 3)));
+        }
+        return samples;
+    }
+    const pixels = [];
+    for (const [intensity, greenOnly] of [[0, false], [Math.PI, false], [Math.PI / 2, false], [Math.PI, true]]) {
+        light.intensity = intensity;
+        light.color.setRGB(greenOnly ? 0 : 1, 1, greenOnly ? 0 : 1);
+        renderer.render(scene, camera);
+        pixels.push(await readSamples());
+    }
+    target.dispose();
+    await renderer.dispose();
+    result.textContent = JSON.stringify(pixels);
+} catch (error) {
+    result.textContent = error.stack || String(error);
+}
+</script>
