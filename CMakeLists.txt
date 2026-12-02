@@ -156,6 +156,8 @@ target_sources(threecpp PRIVATE
     src/renderers/common/ClippingContext.cpp
     src/renderers/common/Animation.cpp
     src/renderers/common/XRManager.cpp
+    src/renderers/common/XRRenderTarget.cpp
+    src/renderers/webxr/WebXRController.cpp
     src/renderers/common/Info.cpp
     src/renderers/common/RenderContext.cpp
     src/renderers/common/RenderContexts.cpp

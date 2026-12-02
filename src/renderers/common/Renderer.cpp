@@ -67,6 +67,33 @@ JSValue call(const JSValue& object, const char* method, const Args& args = {}) {
     return object.get(method).call(object, args);
 }
 
+void disposeFrameBufferTargets(const JSValue& renderer) {
+    auto keys = getJSIterator(call(renderer.get("_frameBufferTargets"), "keys"));
+    while (const auto target = stepJSIterator(keys)) {
+        try {
+            call(*target, "dispose");
+        } catch (...) {
+            closeJSIterator(keys, std::current_exception());
+        }
+    }
+}
+
+JSValue setXRLayerSize(const JSValue& renderer, const Args& args, const Args&) {
+    const auto width = argument(args, 0), height = argument(args, 1);
+    renderer.get("_canvasTarget").set("_width", width);
+    renderer.get("_canvasTarget").set("_height", height);
+    call(renderer, "setViewport", {0, 0, width, height});
+    return {};
+}
+
+JSValue resetXRState(const JSValue& renderer, const Args&, const Args&) {
+    call(renderer.get("backend"), "setXRTarget", {nullptr});
+    call(renderer, "setOutputRenderTarget", {nullptr});
+    call(renderer, "setRenderTarget", {nullptr});
+    disposeFrameBufferTargets(renderer);
+    return {};
+}
+
 JSValue frameBufferTarget(const JSValue& renderer, const Args&, const Args&) {
     if (renderer.get("needsFrameBufferTarget").strictEquals(false)) return nullptr;
 
@@ -695,11 +722,7 @@ struct Renderer::State {
                     for (const char* manager : {"_inspector", "_animation", "_objects", "_geometries", "_attributes",
                         "_pipelines", "_nodes", "_bindings", "_renderLists", "_renderContexts"})
                         call(renderer.get(manager), "dispose");
-                    auto keys = getJSIterator(call(renderer.get("_frameBufferTargets"), "keys"));
-                    while (const auto target = stepJSIterator(keys)) {
-                        try { call(*target, "dispose"); }
-                        catch (...) { closeJSIterator(keys, std::current_exception()); }
-                    }
+                    disposeFrameBufferTargets(renderer);
                     call(renderer.get("_textures"), "dispose");
                     call(renderer.get("info"), "dispose");
                     awaitNativePromise(call(renderer.get("backend"), "dispose"), c[1], c[2]);
@@ -1550,6 +1573,8 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     object_.set("_frameBufferTargets", createNativeMap());
     object_.set("_quadCache", createNativeMap());
     object_.set("_getFrameBufferTarget", JSValue::function(frameBufferTarget, {}, "_getFrameBufferTarget", 0));
+    object_.set("_setXRLayerSize", JSValue::function(setXRLayerSize, {}, "_setXRLayerSize", 2));
+    object_.set("_resetXRState", JSValue::function(resetXRState, {}, "_resetXRState", 0));
     auto element = JSValue::object();
     element.set("width", backend ? backend->getWidth() : parameters.width);
     element.set("height", backend ? backend->getHeight() : parameters.height);
@@ -1645,6 +1670,10 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     }
     auto backendObject = JSValue::object();
     backendObject.set("isVulkanBackend", true);
+    // The common Backend hook is empty unless a host binds an external XR framebuffer.
+    backendObject.set("setXRTarget", JSValue::function(+[](const JSValue&, const Args&, const Args&) -> JSValue {
+        return {};
+    }, {}, "setXRTarget", 0));
     backendObject.set("dispose", JSValue::function(+[](const JSValue&, const Args&, const Args& c) -> JSValue {
         const auto state = State::lock(c[0]);
         if (state->backend) {

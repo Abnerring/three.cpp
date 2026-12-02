@@ -105,6 +105,59 @@ JSValue foveationCalls(JSValue renderer, JSValue xr) {
     return trace;
 }
 
+JSValue controllerEvents(JSValue xr) {
+    auto trace = JSValue::array();
+    const auto sources = xr.get("_controllerInputSources");
+    const auto a = labeled("A"), b = labeled("B"), c = labeled("C");
+    const auto space = labeled("space"), frame = labeled("frame");
+    const auto detachedChange = xr.get("_onInputSourcesChange");
+    const auto detachedEvent = xr.get("_onSessionEvent");
+    auto change = [&](const Args& added, const Args& removed) {
+        auto event = JSValue::object();
+        event.set("added", array(added));
+        event.set("removed", array(removed));
+        detachedChange.call(nullptr, {event});
+        auto ids = JSValue::array();
+        for (std::size_t i = 0; i < sources.length(); ++i) {
+            const auto source = sources.get(JSValue(i));
+            call(ids, "push", {source.isNull() ? JSValue(nullptr) : source.get("label")});
+        }
+        call(trace, "push", {array({"slots", ids})});
+    };
+    change({a}, {});
+    for (int slot = 0; slot < 2; ++slot) {
+        const auto ray = call(xr, "getController", {slot});
+        const auto fn = JSValue::function(+[](const JSValue& receiver, const Args& args, const Args& c) -> JSValue {
+            const auto event = args.at(0);
+            call(c[0], "push", {array({c[1], event.get("type"), event.get("data").get("label"),
+                call(c[2], "indexOf", {event.get("data")}), receiver.strictEquals(c[3])})});
+            return {};
+        }, {trace, slot, sources, ray});
+        for (const char* type : {"connected", "disconnected", "selectend"}) call(ray, "addEventListener", {type, fn});
+    }
+    change({a, b, c, a}, {});
+    change({b}, {c});
+    change({c}, {a, a});
+    auto event = JSValue::object();
+    event.set("inputSource", a);
+    event.set("frame", frame);
+    event.set("type", "select");
+    detachedEvent.call(nullptr, {event});
+    call(xr, "setReferenceSpace", {space});
+    auto controller = call(xr, "_getController", {0});
+    controller.set("update", JSValue::function(+[](const JSValue& receiver, const Args& args, const Args& captures) -> JSValue {
+        call(captures[0], "push", {array({"update", receiver.strictEquals(captures[1]), args.at(0).strictEquals(captures[2]),
+            args.at(1).strictEquals(captures[3]), args.at(2).strictEquals(captures[4])})});
+        auto current = captures[5];
+        current.set("type", "selectend");
+        return {};
+    }, {trace, controller, c, frame, space, event}));
+    event.set("inputSource", c);
+    detachedEvent.call(nullptr, {event});
+    change({}, {b, c});
+    return trace;
+}
+
 JSValue probe() {
     WebGPURenderer first(VulkanRendererParameters{8, 8}), second(VulkanRendererParameters{.width = 8, .height = 8, .multiview = true});
     auto renderer = first.object(), xr = first.xr, other = second.xr;
@@ -186,6 +239,7 @@ JSValue probe() {
     call(xr, "dispatchEvent", {event});
     record("after removal", call(xr, "hasEventListener", {"probe", listener}));
     record("event calls", calls);
+    record("input source events", controllerEvents(other));
     record("dispose without session", call(xr, "_disposeWebGPUSession"));
     record("foveation calls", foveationCalls(renderer, xr));
     return result;

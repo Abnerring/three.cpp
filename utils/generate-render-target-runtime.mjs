@@ -7,7 +7,7 @@ import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 
 const [upstreamArg, ...selected] = process.argv.slice(2);
-if (!upstreamArg) throw new Error('Usage: generate-render-target-runtime.mjs pinned-threejs [RenderTarget|RenderTarget3D|WebGLRenderTarget|WebGL3DRenderTarget|CubeDepthTexture|WebGLCubeRenderTarget|PMREMGenerator]');
+if (!upstreamArg) throw new Error('Usage: generate-render-target-runtime.mjs pinned-threejs [RenderTarget|RenderTarget3D|XRRenderTarget|WebGLRenderTarget|WebGL3DRenderTarget|CubeDepthTexture|WebGLCubeRenderTarget|PMREMGenerator]');
 const upstream = path.resolve(upstreamArg), repo = path.resolve(import.meta.dirname, '..');
 const lock = JSON.parse(fs.readFileSync(path.join(repo, 'upstream.json')));
 if (execFileSync('git', ['-C', upstream, 'rev-parse', 'HEAD'], {encoding:'utf8'}).trim() !== lock.commit)
@@ -15,7 +15,16 @@ if (execFileSync('git', ['-C', upstream, 'rev-parse', 'HEAD'], {encoding:'utf8'}
 const {parse} = createRequire(path.join(upstream, 'package.json'))('acorn');
 const q = JSON.stringify;
 const names=selected.length?selected:['RenderTarget','WebGLRenderTarget'];
-const modules={RenderTarget:'core/RenderTarget',RenderTarget3D:'core/RenderTarget3D',WebGLRenderTarget:'renderers/WebGLRenderTarget',WebGL3DRenderTarget:'renderers/WebGL3DRenderTarget',CubeDepthTexture:'textures/CubeDepthTexture',WebGLCubeRenderTarget:'renderers/WebGLCubeRenderTarget',PMREMGenerator:'extras/PMREMGenerator'};
+const modules = {
+    RenderTarget: 'core/RenderTarget',
+    RenderTarget3D: 'core/RenderTarget3D',
+    XRRenderTarget: 'renderers/common/XRRenderTarget',
+    WebGLRenderTarget: 'renderers/WebGLRenderTarget',
+    WebGL3DRenderTarget: 'renderers/WebGL3DRenderTarget',
+    CubeDepthTexture: 'textures/CubeDepthTexture',
+    WebGLCubeRenderTarget: 'renderers/WebGLCubeRenderTarget',
+    PMREMGenerator: 'extras/PMREMGenerator'
+};
 const knownImports = {
     EventDispatcher:['core/EventDispatcher.h','EventDispatcher::runtimeConstructor()'],
     RenderTarget:['core/RenderTarget.h','nativeRenderTargetConstructor()'],

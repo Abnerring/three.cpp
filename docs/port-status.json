@@ -971,7 +971,7 @@
       "path": "src/renderers/common",
       "upstreamFiles": 58,
       "moduleCount": 58,
-      "modulesWithCppFiles": 34,
+      "modulesWithCppFiles": 35,
       "verifiedComplete": 0
     },
     {
@@ -1069,7 +1069,7 @@
       "path": "src/renderers/webxr",
       "upstreamFiles": 3,
       "moduleCount": 3,
-      "modulesWithCppFiles": 0,
+      "modulesWithCppFiles": 1,
       "verifiedComplete": 0
     },
     {
@@ -15637,8 +15637,8 @@
       "scope": "src",
       "kind": "core",
       "upstreamSha256": "2c8a3b76711eda3c94e52866e8850cc68960db75df603478e2d7db76e0c8bb3e",
-      "header": null,
-      "implementation": null,
+      "header": "src/renderers/common/XRRenderTarget.h",
+      "implementation": "src/renderers/common/XRRenderTarget.cpp",
       "expectedHeader": "src/renderers/common/XRRenderTarget.h",
       "expectedImplementation": "src/renderers/common/XRRenderTarget.cpp",
       "status": "vulkan-port-pending",
@@ -21760,8 +21760,8 @@
       "scope": "src",
       "kind": "core",
       "upstreamSha256": "b22f05eccca405045327bdaccc07612e0b6a50185bc3ed1d847c4792c853e7db",
-      "header": null,
-      "implementation": null,
+      "header": "src/renderers/webxr/WebXRController.h",
+      "implementation": "src/renderers/webxr/WebXRController.cpp",
       "expectedHeader": "src/renderers/webxr/WebXRController.h",
       "expectedImplementation": "src/renderers/webxr/WebXRController.cpp",
       "status": "vulkan-port-pending",

@@ -136,6 +136,41 @@ try {
 }
 record('foveation calls', trace);
 
+function controllerEvents(xr) {
+    const trace = [], sources = xr._controllerInputSources;
+    const a = {label: 'A'}, b = {label: 'B'}, c = {label: 'C'};
+    const space = {label: 'space'}, frame = {label: 'frame'};
+    const changeCallback = xr._onInputSourcesChange, sessionEvent = xr._onSessionEvent;
+    function change(added, removed) {
+        changeCallback.call(null, {added, removed});
+        trace.push(['slots', sources.map(source => source?.label ?? null)]);
+    }
+    change([a], []);
+    for (let slot = 0; slot < 2; ++slot) {
+        const ray = xr.getController(slot);
+        function listener(event) {
+            trace.push([slot, event.type, event.data.label, sources.indexOf(event.data), this === ray]);
+        }
+        for (const type of ['connected', 'disconnected', 'selectend']) ray.addEventListener(type, listener);
+    }
+    change([a, b, c, a], []);
+    change([b], [c]);
+    change([c], [a, a]);
+    const event = {inputSource: a, frame, type: 'select'};
+    sessionEvent.call(null, event);
+    xr.setReferenceSpace(space);
+    const controller = xr._getController(0);
+    controller.update = function(source, currentFrame, referenceSpace) {
+        trace.push(['update', this === controller, source === c, currentFrame === frame, referenceSpace === space]);
+        event.type = 'selectend';
+    };
+    event.inputSource = c;
+    sessionEvent.call(null, event);
+    change([], [b, c]);
+    return trace;
+}
+record('input source events', controllerEvents(another.xr));
+
 const actual = JSON.parse(execFileSync(probe, [], {encoding: 'utf8'}));
 assert.deepEqual(actual, expected);
 console.log('XRManager before session matched three.js for %d observations.', Object.keys(expected).length);

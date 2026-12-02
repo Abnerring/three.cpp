@@ -1,3 +1,9 @@
+# 2026-12-03 现代 XR 控制器、帧更新和双眼渲染目标
+
+- WebXRController 接入现代 renderer.xr 的控制器射线、握把、关节姿态和输入事件。XRManager 处理逐帧控制器更新、用户回调、平面检测以及活动相机矩阵。固定上游的双眼路径使用左眼投影矩阵及其逆矩阵更新阵列相机。
+- 通过 XRRenderTarget 创建、复制、克隆和渲染器重置差分。Windows Vulkan 使用注入的 XR 帧和本地离屏目标，验证了两眼图层、交换视口以及单眼位移。各项差分计数见 docs/VALIDATION.md。
+- 下一步实现公开 setSession() 的异步初始化和帧上下文切换。在固定上游，会话的 end 事件负责清理并恢复原回调，setSession(null) 只更新会话字段。然后接入 Vulkan 外部交换链图像并验证真实头显。Linux 和 macOS GPU 仍待验收。
+
 # 2026-12-03 现代 XRManager 相机与无会话配置
 
 - 现代 WebGPURenderer 在初始化之前即可通过 xr 取得各自的管理器、双眼相机和 ArrayCamera。两个眼睛各有自己的视口，而 ArrayCamera 在没有 XR 会话时没有子相机。已接入参考空间、缩放、注视点渲染、事件派发和多视图配置。
