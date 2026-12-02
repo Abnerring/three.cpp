@@ -7,8 +7,9 @@
 </script>
 <pre id="result"></pre>
 <script type="module">
-import { DirectionalLight, LinearSRGBColorSpace, Mesh, OrthographicCamera, PlaneGeometry,
+import { DirectionalLight, LinearSRGBColorSpace, Mesh, MeshBasicNodeMaterial, OrthographicCamera, PlaneGeometry,
     RenderTarget, Scene, WebGPURenderer } from 'three/webgpu';
+import { normalMap, uv, vec3 } from 'three/tsl';
 import { MaterialXLoader } from '/examples/jsm/loaders/MaterialXLoader.js';
 
 try {
@@ -27,19 +28,11 @@ try {
     if (log.length) throw new Error(JSON.stringify(log));
     loader.dispose();
     const scene = new Scene();
-    const geometry = new PlaneGeometry(1.5, 1.5);
-    geometry.computeTangents();
-    const mesh = new Mesh(geometry, materials.Flat);
     const light = new DirectionalLight(0xffffff, Math.PI * .75);
-    scene.add(mesh, light, light.target);
+    scene.add(light, light.target);
     const result = [];
-    for (const [name, x, y, z] of [
-        ['Flat', 0, 0, 1], ['Mapped', 0, 0, 1],
-        ['Mapped', 1, 0, 1], ['Mapped', -1, 0, 1], ['Mapped', 0, 1, 1], ['Mapped', 0, 0, -1]
-    ]) {
-        if (!materials[name]?.isMeshPhysicalNodeMaterial) throw new Error('Missing ' + name);
-        mesh.material = materials[name];
-        light.position.set(x, y, z);
+    const capture = async () => {
+        renderer.backend.device.pushErrorScope('validation');
         renderer.render(scene, camera);
         const pixels = [];
         for (const [px, py] of [[9,9], [22,9], [16,16], [9,22], [22,22], [1,1]]) {
@@ -47,7 +40,48 @@ try {
             pixels.push(Array.from(rgba));
         }
         result.push(pixels);
+        const error = await renderer.backend.device.popErrorScope();
+        if (error) throw new Error(error.message);
+    };
+    for (const hasTangents of [true, false]) {
+        const geometry = new PlaneGeometry(1.5, 1.5);
+        if (hasTangents) geometry.computeTangents();
+        const mesh = new Mesh(geometry, materials.Flat);
+        scene.add(mesh);
+        for (const [name, x, y, z] of [
+            ['Flat', 0, 0, 1], ['Mapped', 0, 0, 1],
+            ['Mapped', 1, 0, 1], ['Mapped', -1, 0, 1], ['Mapped', 0, 1, 1], ['Mapped', 0, 0, -1]
+        ]) {
+            if (!materials[name]?.isMeshPhysicalNodeMaterial) throw new Error('Missing ' + name);
+            mesh.material = materials[name];
+            light.position.set(x, y, z);
+            await capture();
+        }
+        scene.remove(mesh);
+        geometry.dispose();
     }
+    // Visualize the ordinary TSL normalMap() result directly in linear RGB.
+    // Mapping [-1,1] to [0,1] distinguishes a change of sign in either UV axis.
+    const frame = new MeshBasicNodeMaterial();
+    frame.colorNode = normalMap(vec3(.875, .75, .75)).mul(.5).add(.5);
+    const derivatives = new MeshBasicNodeMaterial();
+    const texcoord = uv();
+    derivatives.colorNode = vec3(texcoord.x.dFdx(), texcoord.y.dFdy(), 0).mul(6).add(.5);
+    for (const [scaleU, scaleV] of [[1,1], [-1,1], [1,-1], [.5,1], [0,0]]) {
+        const geometry = new PlaneGeometry(1.5, 1.5);
+        const uv = geometry.getAttribute('uv');
+        for (let i = 0; i < uv.count; ++i)
+            uv.setXY(i, uv.getX(i) * scaleU, uv.getY(i) * scaleV);
+        const mesh = new Mesh(geometry, derivatives);
+        scene.add(mesh);
+        await capture();
+        mesh.material = frame;
+        await capture();
+        scene.remove(mesh);
+        geometry.dispose();
+    }
+    frame.dispose();
+    derivatives.dispose();
     target.dispose();
     await renderer.dispose();
     document.querySelector('#result').textContent = JSON.stringify(result);

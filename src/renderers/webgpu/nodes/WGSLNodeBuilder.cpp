@@ -721,7 +721,7 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
             if (!helper.isUndefined()) return helper;
         }
         static constexpr std::pair<std::string_view, std::string_view> names[] = {
-            {"dFdx", "dpdx"}, {"dFdy", "dpdy"}, {"inversesqrt", "inverseSqrt"},
+            {"dFdx", "dpdx"}, {"dFdy", "- dpdy"}, {"inversesqrt", "inverseSqrt"},
             {"faceforward", "faceForward"}, {"floatBitsToUint", "bitcast<u32>"},
             {"intBitsToFloat", "bitcast<f32>"}, {"uintBitsToFloat", "bitcast<f32>"}
         };

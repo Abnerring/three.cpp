@@ -1,3 +1,7 @@
+# 2026-12-03 无切线法线贴图与 WGSL 导数
+
+WGSLNodeBuilder 已按固定版将 dFdy 生成为 -dpdy。在 Windows Vulkan 上验证了 MaterialX 缺切线时的表现、普通 TSL 法线贴图和有符号 UV 导数。测试覆盖镜像、单轴缩放及重合 UV。
+
 # 2026-12-03 MaterialX 方向光与法线贴图
 
 NodeBuilder 的递归构建方法已独立注册。带 JPEG 底色与 PNG 法线贴图的物理材质可以在 Windows 默认 1 MiB 栈下完成绘制。固定版的 36 处光照像素、三组 NodeBuilder 差分和 Khronos 同步验证通过。此组用例使用显式顶点切线，下轮可检查没有切线属性的几何体。

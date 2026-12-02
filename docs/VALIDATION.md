@@ -1,3 +1,8 @@
+# 2026-12-03 无切线法线贴图与纵向导数
+
+- 固定版 MaterialX 在缺顶点切线时，Mapped 材质在五种光照下均为黑色。普通 TSL normalMap() 使用片元导数，原始 UV 的像素为 (220,189,189)，镜像 U 后变为 (35,189,189)，镜像 V 后变为 (220,66,189)。参考页为 test/unit/utils/parity/materialx-directional-pixels.html。
+- Windows Vulkan 的 MaterialXLoaderPixelsTests 在同步验证下通过，对照了有无切线、两个方向的镜像、单轴缩放、重合 UV 及直接输出的有符号导数。MRT/WGSL 差分也验证了纵向导数的生成代码。
+
 # 2026-12-03 MaterialX 方向光与法线贴图
 
 - 测试归档有两种物理材质，共用一张 sRGB JPEG，第二种增加四象限 PNG 法线贴图。固定上游在 Edge WebGPU 中绘制正面、侧面、上方和背面光照，浏览器复测页为 test/unit/utils/parity/materialx-directional-pixels.html。

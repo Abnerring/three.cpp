@@ -11,6 +11,8 @@
 #include "lights/DirectionalLight.h"
 #include "materials/nodes/MeshBasicNodeMaterial.h"
 #include "materials/nodes/MeshPhysicalNodeMaterial.h"
+#include "nodes/accessors/UV.h"
+#include "nodes/display/NormalMapNode.h"
 #include "nodes/tsl/TSLBase.h"
 #include "objects/Mesh.h"
 #include "renderers/webgpu/WebGPURenderer.h"
@@ -207,9 +209,8 @@ void checkArchivedRasterImages(WebGPURenderer& renderer, const JSValue& scene, c
     call(target, "dispose");
 }
 
-void checkDirectionalNormalMap(WebGPURenderer& renderer, const JSValue& scene, const JSValue& camera, JSValue mesh) {
+void checkDirectionalNormalMap(WebGPURenderer& renderer, const JSValue& scene, const JSValue& camera) {
     const auto materials = archivedMaterials("lit-normal-map.mtlx.zip");
-    call(mesh.get("geometry"), "computeTangents");
     const auto light = nativeDirectionalLightConstructor().construct({0xffffff, std::numbers::pi * .75});
     call(scene, "add", {light, light.get("target")});
     const auto target = nativeRenderTargetConstructor().construct({extent, extent});
@@ -229,25 +230,78 @@ void checkDirectionalNormalMap(WebGPURenderer& renderer, const JSValue& scene, c
         {"Mapped", 0,1,1, {{{8,25,106}, {0,0,0}, {14,35,13}, {53,3,9}, {5,40,14}}}},
         {"Mapped", 0,0,-1, {{{0,0,0}, {0,0,0}, {0,0,0}, {0,0,0}, {0,0,0}}}}
     };
-    for (const auto& entry : cases) {
-        const auto material = materials.get(entry.name);
-        if (!material.instanceOf(nativeMeshPhysicalNodeMaterialConstructor()))
-            throw std::runtime_error(std::string("Missing physical MaterialX material ") + entry.name);
-        mesh.set("material", material);
-        call(light.get("position"), "set", {entry.x, entry.y, entry.z});
+    for (const bool hasTangents : {true, false}) {
+        const auto geometry = nativePlaneGeometryConstructor().construct({1.5, 1.5});
+        if (hasTangents) call(geometry, "computeTangents");
+        auto mesh = nativeMeshConstructor().construct({geometry, materials.get("Flat")});
+        call(scene, "add", {mesh});
+        for (const auto& entry : cases) {
+            const auto material = materials.get(entry.name);
+            if (!material.instanceOf(nativeMeshPhysicalNodeMaterialConstructor()))
+                throw std::runtime_error(std::string("Missing physical MaterialX material ") + entry.name);
+            mesh.set("material", material);
+            call(light.get("position"), "set", {entry.x, entry.y, entry.z});
+            renderer.render(scene, camera);
+            const auto pixels = readTarget(renderer, target);
+            const auto label = std::string(entry.name) + (hasTangents ? " with" : " without")
+                + " tangents, light (" + std::to_string(entry.x) + "," + std::to_string(entry.y)
+                + "," + std::to_string(entry.z) + ")";
+            // The pinned MaterialX Mapped graph gives black for every light without tangents.
+            const bool black = !hasTangents && std::string_view(entry.name) == "Mapped";
+            for (std::size_t i = 0; i < samples.size(); ++i) {
+                const auto [x,y] = samples[i];
+                check(pixels, x, y, black ? RGB{0,0,0} : entry.colors[i], black ? 0 : 2, label.c_str());
+            }
+            check(pixels, 1, 1, {0,0,0}, 0, label.c_str());
+        }
+        call(scene, "remove", {mesh});
+        call(geometry, "dispose");
+    }
+    call(scene, "remove", {light, light.get("target")});
+
+    // The ordinary TSL normal map uses the derivative frame. Encode the view-space
+    // normal as linear RGB so mirrored and anisotropic UVs give distinct colors.
+    auto frame = nativeMeshBasicNodeMaterialConstructor().construct();
+    const auto normal = nativeNormalMapNodeBinding("normalMap").call({}, {tsl("vec3", {.875, .75, .75})});
+    frame.set("colorNode", call(call(normal, "mul", {.5}), "add", {.5}));
+    auto derivatives = nativeMeshBasicNodeMaterialConstructor().construct();
+    const auto texcoord = nativeUVBinding("uv").call();
+    const auto gradient = tsl("vec3", {call(texcoord.get("x"), "dFdx"), call(texcoord.get("y"), "dFdy"), 0});
+    derivatives.set("colorNode", call(call(gradient, "mul", {6}), "add", {.5}));
+    struct FrameCase { double scaleU, scaleV; RGB color, gradient; const char* label; };
+    constexpr FrameCase frames[] = {
+        {1, 1, {220,189,189}, {191,191,128}, "ordinary UV"},
+        {-1, 1, {35,189,189}, {64,191,128}, "mirrored U"},
+        {1, -1, {220,66,189}, {191,64,128}, "mirrored V"},
+        {.5, 1, {187,207,207}, {159,191,128}, "half-scale U"},
+        {0, 0, {128,128,255}, {128,128,128}, "collapsed UV"}
+    };
+    for (const auto& entry : frames) {
+        const auto geometry = nativePlaneGeometryConstructor().construct({1.5, 1.5});
+        const auto uv = call(geometry, "getAttribute", {"uv"});
+        for (int i = 0; i < uv.get("count").toNumber(); ++i) {
+            const double u = call(uv, "getX", {i}).toNumber() * entry.scaleU;
+            const double v = call(uv, "getY", {i}).toNumber() * entry.scaleV;
+            call(uv, "setXY", {i, u, v});
+        }
+        auto mesh = nativeMeshConstructor().construct({geometry, derivatives});
+        call(scene, "add", {mesh});
+        renderer.render(scene, camera);
+        const auto gradientPixels = readTarget(renderer, target);
+        const auto gradientLabel = std::string("signed UV derivatives, ") + entry.label;
+        for (const auto& [x, y] : samples) check(gradientPixels, x, y, entry.gradient, 1, gradientLabel.c_str());
+        mesh.set("material", frame);
         renderer.render(scene, camera);
         const auto pixels = readTarget(renderer, target);
-        const auto label = std::string(entry.name) + " directional light (" + std::to_string(entry.x)
-            + "," + std::to_string(entry.y) + "," + std::to_string(entry.z) + ")";
-        for (std::size_t i = 0; i < samples.size(); ++i) {
-            const auto [x,y] = samples[i];
-            check(pixels, x, y, entry.colors[i], 2, label.c_str());
-        }
-        check(pixels, 1, 1, {0,0,0}, 0, label.c_str());
+        for (const auto& [x, y] : samples) check(pixels, x, y, entry.color, 1, entry.label);
+        check(pixels, 1, 1, {0,0,0}, 0, entry.label);
+        call(scene, "remove", {mesh});
+        call(geometry, "dispose");
     }
+    call(frame, "dispose");
+    call(derivatives, "dispose");
     renderer.setRenderTarget(nullptr);
     call(target, "dispose");
-    call(scene, "remove", {light, light.get("target")});
 }
 
 void run(const std::filesystem::path& checkout, bool validation) {
@@ -277,7 +331,9 @@ void run(const std::filesystem::path& checkout, bool validation) {
     check(basicPixels, 1, 1, pixel(background, 1, 1), 0, "nodegraph exterior");
     checkArchivedTexture(renderer, scene, camera, mesh);
     checkArchivedRasterImages(renderer, scene, camera, mesh);
-    checkDirectionalNormalMap(renderer, scene, camera, mesh);
+    call(scene, "remove", {mesh});
+    checkDirectionalNormalMap(renderer, scene, camera);
+    call(scene, "add", {mesh});
 
     // Without lighting the surface contributes black, so the two clear colors each
     // expose the 50% background contribution specified by the fixture.

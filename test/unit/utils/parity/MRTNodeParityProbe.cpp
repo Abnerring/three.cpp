@@ -1,6 +1,8 @@
 #include "constants.h"
 #include "nodes/core/ContextNode.h"
 #include "nodes/core/MRTNode.h"
+#include "nodes/display/ScreenNode.h"
+#include "nodes/math/MathNode.h"
 #include "nodes/tsl/TSLCore.h"
 #include "renderers/common/BlendMode.h"
 #include "renderers/webgpu/nodes/WGSLNodeBuilder.h"
@@ -70,6 +72,10 @@ std::string buildFragment() {
     outputs.set("normal", vec4.call({}, {0, 1, 0, 1}));
     outputs.set("unused", vec4.call({}, {1, 1, 1, 1}));
     outputs.set("output", vec4.call({}, {1, 0, 0, 1}));
+    const auto coordinate = nativeScreenNodeBinding("screenCoordinate");
+    outputs.set("gradient", vec4.call({}, {
+        nativeMathNodeBinding("dFdx").call({}, {coordinate.get("x")}),
+        nativeMathNodeBinding("dFdy").call({}, {coordinate.get("y")}), 0, 1}));
     auto overrides = JSValue::object();
     overrides.set("normal", vec4.call({}, {0, 0, 1, 1}));
     const auto mrt = nativeMRTNodeBinding("mrt");
@@ -90,7 +96,7 @@ std::string buildFragment() {
     object.set("material", material);
 
     auto textures = JSValue::array();
-    call(textures, "push", {attachment("output"), attachment("normal")});
+    call(textures, "push", {attachment("output"), attachment("normal"), attachment("gradient")});
     auto target = JSValue::object();
     target.set("textures", textures);
     auto renderer = JSValue::object();
