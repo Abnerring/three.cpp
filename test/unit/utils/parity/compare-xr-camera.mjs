@@ -9,6 +9,9 @@ const lock = JSON.parse(readFileSync(new URL('../../../../upstream.json', import
 assert.equal(execFileSync('git', ['-C', upstream, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim(), lock.commit);
 const from = name => import(pathToFileURL(path.join(upstream, 'src', name)));
 const { default: XRManager } = await from('renderers/common/XRManager.js');
+const { default: Renderer } = await from('renderers/common/Renderer.js');
+const { default: QuadMesh } = await from('renderers/common/QuadMesh.js');
+const { WebGPUCoordinateSystem } = await from('constants.js');
 const { Object3D } = await from('core/Object3D.js');
 const { PerspectiveCamera } = await from('cameras/PerspectiveCamera.js');
 const { OrthographicCamera } = await from('cameras/OrthographicCamera.js');
@@ -93,7 +96,17 @@ function run(stereo, orthographic) {
     return result;
 }
 
-const expected = [run(false, false), run(true, false), run(false, true)];
+function outputCameraFrames() {
+    const camera = new QuadMesh().camera;
+    const renderer = { coordinateSystem: WebGPUCoordinateSystem, xr: { enabled: false } };
+    return [true, false, true].map(presenting => {
+        renderer.xr.isPresenting = presenting;
+        const selected = Renderer.prototype._updateCamera.call(renderer, camera, presenting);
+        return [selected === camera, camera.coordinateSystem, camera.projectionMatrix.elements[14] || 0];
+    });
+}
+
+const expected = [run(false, false), run(true, false), run(false, true), outputCameraFrames()];
 const actual = JSON.parse(execFileSync(probe, [], { encoding: 'utf8' }));
 assert.deepEqual(actual, expected);
-console.log('XRManager camera matrices and update order match three.js in all three scenarios.');
+console.log('XR camera matrices, update order and cold/warm fullscreen camera projections match three.js.');

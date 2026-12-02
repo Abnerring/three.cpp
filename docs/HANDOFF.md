@@ -1,3 +1,9 @@
+# 2026-12-03 现代 XR 的宿主 Vulkan 颜色附件
+
+- XR 宿主可用 wrapVulkanXRImage() 把已获取的 VkImage 交给渲染器。直接渲染按每眼视图描述选择颜色层，sRGB 全屏转换按当前眼序选择输出层，换图和四倍 MSAA 已通过 Windows GPU 验证。
+- 读回与复制使用宿主声明的传输用途并恢复附件布局。初始化和释放渲染器目标后，宿主仍拥有原图像。详见 docs/VALIDATION.md。
+- 真实 OpenXR 会话的交换链获取、等待、释放及合成提交还需原生宿主和头显验收。Linux 与 macOS GPU 仍待验收。固定版本审计仍有 279 个自有扩展缺少对应文件。
+
 # 2026-12-03 现代 XR 会话、合成层与后端设备
 
 - 已接入 setSession() 及会话 end 事件。三种启动路径、引用空间等待、回调切换和退出恢复已通过固定版本差分。公开的 createQuadLayer()、createCylinderLayer() 和 renderLayers() 已能驱动模拟及原生合成层。

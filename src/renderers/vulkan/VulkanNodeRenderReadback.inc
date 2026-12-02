@@ -58,6 +58,8 @@ JSValue readNodeRenderTargetPixelsAsync(const JSValue& target, std::uint32_t x, 
         // The selected texture is copied from mip zero using its array layer or z offset.
         const auto color = managedTransferTextureColor(*storage, 0, faceIndex);
         if (!color.image) throw std::invalid_argument("RenderTarget color attachment is unavailable");
+        if (!color.allowsTransfer(VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
+            throw std::invalid_argument("Reading an external XR color image requires TRANSFER_SRC usage");
         // Node rendering maps the viewport directly to top-left Vulkan image coordinates.
         if (x > color.width || y > color.height || readWidth > color.width - x || readHeight > color.height - y)
             throw JSRangeError("RenderTarget readback rectangle is out of range");

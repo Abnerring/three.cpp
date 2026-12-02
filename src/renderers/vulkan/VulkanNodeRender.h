@@ -60,8 +60,11 @@ struct VulkanNodeRender {
     };
 
     static void setRenderTarget(VulkanRenderer& renderer, const JSValue& target,
-                                std::uint32_t face, std::uint32_t mip, bool reversedDepth);
-    static void initRenderTarget(VulkanRenderer& renderer, const JSValue& target, bool reversedDepth);
+                                std::uint32_t face, std::uint32_t mip, bool reversedDepth,
+                                const JSValue& externalTexture = {}, const JSValue& externalView = {},
+                                const JSValue& externalViewDescriptors = {});
+    static void initRenderTarget(VulkanRenderer& renderer, const JSValue& target, bool reversedDepth,
+                                 const JSValue& externalTexture = {}, const JSValue& externalViewDescriptors = {});
     struct TextureSize { JSValue width, height, depth; };
     static TextureSize getTextureSize(const JSValue& texture);
     static JSValue getTargetDepthTexture(VulkanRenderer& renderer, const JSValue& target, std::uint32_t mip);

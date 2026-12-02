@@ -32,6 +32,7 @@
 #include "renderers/shaders/DFGLUTData.h"
 #include "renderers/vulkan/VulkanProgramCommands.h"
 #include "renderers/vulkan/VulkanNodeRender.h"
+#include "renderers/vulkan/VulkanXRImage.h"
 #include "renderers/vulkan/VulkanTextureCommands.h"
 #include "core/NativeArray.h"
 #include "core/JSGlobal.h"
@@ -938,6 +939,7 @@ struct VulkanRenderer::Impl {
         std::uint32_t unpackAlignment = 1;
     };
     struct TextureResource {
+        std::shared_ptr<const VulkanXRImage> xrImage;
         std::shared_ptr<GpuTarget> target;
         Image image;
         VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
@@ -3779,17 +3781,47 @@ void VulkanNodeRender::draw(VulkanRenderer& renderer, const Draw& command, PassS
     renderer.impl->drawNodeGraphics(command, pass);
 }
 
+static std::shared_ptr<const VulkanXRImage> nodeExternalImage(VulkanRenderer& renderer, const JSValue& texture) {
+    if (texture.isUndefined()) return {};
+    auto image = getVulkanXRImage(texture, renderer.getDeviceObject());
+    if (!image)
+        throw JSTypeError("Vulkan XR drawing requires a wrapped color image");
+    return image;
+}
+
 void VulkanNodeRender::setRenderTarget(VulkanRenderer& renderer, const JSValue& target, std::uint32_t face,
-                                      std::uint32_t mip, bool reversedDepth) {
-    renderer.impl->setNodeRenderTarget(target, face, mip, reversedDepth);
+                                      std::uint32_t mip, bool reversedDepth, const JSValue& externalTexture,
+                                      const JSValue& externalView, const JSValue& externalViewDescriptors) {
+    const auto image = nodeExternalImage(renderer, externalTexture);
+    std::uint32_t layer = face;
+    if (image) {
+        if (mip != 0) throw JSRangeError("A Vulkan XR image has a single mip level");
+        if (!externalView.isUndefined() && !externalView.isNull()) {
+            const auto field = [&](const char* name, const JSValue& fallback) {
+                const auto value = externalView.get(name);
+                return value.isUndefined() ? fallback : value;
+            };
+            if (!field("format", externalTexture.get("format")).strictEquals(externalTexture.get("format")) ||
+                !field("aspect", "all").strictEquals("all") || !field("dimension", "2d").strictEquals("2d") ||
+                !field("mipLevelCount", 1).strictEquals(1) || !field("baseMipLevel", 0).strictEquals(0) ||
+                !field("arrayLayerCount", 1).strictEquals(1))
+                throw JSTypeError("Vulkan XR rendering requires a 2D color attachment view of one layer and mip");
+            layer = VulkanRenderer::Impl::nodeInputInteger(field("baseArrayLayer", 0), "XR view layer");
+        }
+        if (layer >= image->arrayLayers) throw JSRangeError("Vulkan XR view layer is outside the supplied image");
+    }
+    const auto count = externalViewDescriptors.isObject() ? externalViewDescriptors.length() : 0;
+    renderer.impl->setNodeRenderTarget(target, face, mip, reversedDepth, true, image, layer, count);
 }
 
 JSValue VulkanNodeRender::getTargetDepthTexture(VulkanRenderer& renderer, const JSValue& target, std::uint32_t mip) {
     return renderer.impl->nodeTargetDepthTexture(target, mip);
 }
 
-void VulkanNodeRender::initRenderTarget(VulkanRenderer& renderer, const JSValue& target, bool reversedDepth) {
-    renderer.impl->setNodeRenderTarget(target, 0, 0, reversedDepth, false);
+void VulkanNodeRender::initRenderTarget(VulkanRenderer& renderer, const JSValue& target, bool reversedDepth,
+                                       const JSValue& externalTexture, const JSValue& externalViewDescriptors) {
+    const auto count = externalViewDescriptors.isObject() ? externalViewDescriptors.length() : 0;
+    renderer.impl->setNodeRenderTarget(target, 0, 0, reversedDepth, false, nodeExternalImage(renderer, externalTexture), 0, count);
 }
 
 VulkanNodeRender::TextureSize VulkanNodeRender::getTextureSize(const JSValue& texture) {

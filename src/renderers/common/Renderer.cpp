@@ -515,10 +515,28 @@ struct Renderer::State {
         context.set("stencil", target.get("stencilBuffer"));
     }
 
-    void bindTarget(const JSValue& renderer, const RenderTargetSelection& selection, bool copyingScreenDepth = false) {
+    // XR registers a borrowed color image on this backend's texture record. Look
+    // it up for each pass: both the image and its eye views may change each frame.
+    JSValue externalColor(const JSValue& renderer, const JSValue& target) const {
+        if (!target.isObject()) return {};
+        const auto textures = target.get("textures");
+        if (!textures.isObject() || !textures.length()) return {};
+        const auto backendObject = renderer.get("backend");
+        if (!backendObject.get("isWebGPUBackend").strictEquals(true)) return {};
+        const auto records = backendObject.get("data");
+        if (!records.isObject()) return {};
+        const auto data = JSWeakMap(records).get(textures.get("0"));
+        return data.isObject() && data.get("externalTexture").strictEquals(true) ? data : JSValue{};
+    }
+
+    void bindTarget(const JSValue& renderer, const RenderTargetSelection& selection, bool copyingScreenDepth = false,
+                    const JSValue& eyeView = {}) {
         const auto& target = selection.target;
         const bool reversedDepth = renderer.get("reversedDepthBuffer").strictEquals(true);
-        VulkanNodeRender::setRenderTarget(*backend, target, selection.face, selection.mip, reversedDepth);
+        const auto external = externalColor(renderer, target);
+        VulkanNodeRender::setRenderTarget(*backend, target, selection.face, selection.mip, reversedDepth,
+                                         external.isUndefined() ? JSValue{} : external.get("texture"), eyeView,
+                                         external.isUndefined() ? JSValue{} : external.get("xrViewDescriptors"));
         if (!target.isObject()) {
             const auto canvas = renderer.get("_canvasTarget");
             const double ratio = canvas.get("_pixelRatio").toNumber();
@@ -563,7 +581,10 @@ struct Renderer::State {
     void initRenderTarget(const JSValue& renderer, const JSValue& target) {
         if (!backend || renderer.get("_initialized").strictEquals(false))
             throw std::logic_error("THREE.Renderer: .initRenderTarget() called before the backend is initialized. Use \"await renderer.init();\" before using this method.");
-        VulkanNodeRender::initRenderTarget(*backend, target, renderer.get("reversedDepthBuffer").strictEquals(true));
+        const auto external = externalColor(renderer, target);
+        VulkanNodeRender::initRenderTarget(*backend, target, renderer.get("reversedDepthBuffer").strictEquals(true),
+                                           external.isUndefined() ? JSValue{} : external.get("texture"),
+                                           external.isUndefined() ? JSValue{} : external.get("xrViewDescriptors"));
         trackRenderTarget(renderer, target);
         const auto context = call(renderer.get("_renderContexts"), "get", {target});
         updateContextAttachments(context, renderer, target, 0);
@@ -1343,7 +1364,11 @@ struct Renderer::State {
         managedContext.set("clearDepth", autoClear && renderer.get("autoClearDepth").strictEquals(true));
         managedContext.set("clearStencil", autoClear && renderer.get("autoClearStencil").strictEquals(true));
         managedContext.set("camera", camera);
-        const bool clearColorBuffer = managedContext.get("clearColor").toBoolean();
+        const auto external = externalColor(renderer, target.target);
+        // The WebGPU output pass clears the external image before drawing the
+        // fullscreen quad, even when the application has turned autoClear off.
+        const bool clearColorBuffer = managedContext.get("clearColor").toBoolean() ||
+            (managedContext.get("fullscreenPass").strictEquals(true) && external.isObject());
         const bool clearDepthBuffer = managedContext.get("clearDepth").toBoolean() &&
             (target.target.isObject() || renderer.get("depth").toBoolean());
         const bool clearStencilBuffer = managedContext.get("clearStencil").toBoolean() &&
@@ -1378,11 +1403,15 @@ struct Renderer::State {
             views.layered.emplace(layerCount);
             // The layered path records each object once, then runs one pass per view.
             auto& [layers, draws, copies] = *views.layered;
+            const auto descriptors = external.isObject() ? external.get("xrViewDescriptors") : JSValue{};
             try {
                 drawList();
                 for (std::uint32_t layer = 0; layer < layerCount; ++layer) {
                     const RenderTargetSelection selection{target.target, target.mrt, layer, target.mip};
-                    bindTarget(renderer, selection);
+                    // Layered scene passes use the provider's view. A fullscreen
+                    // output pass uses activeCubeFace instead (see renderOutput).
+                    const auto view = descriptors.toBoolean() ? descriptors.get(JSValue(layer)) : JSValue{};
+                    bindTarget(renderer, selection, false, view);
                     VulkanNodeRender::PassState layerPass;
                     beginPass(layerPass);
                     auto next = layers[layer].begin();

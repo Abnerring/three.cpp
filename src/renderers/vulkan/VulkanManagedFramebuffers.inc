@@ -70,8 +70,10 @@ struct ManagedRenderbufferStorage final:VulkanTextureCommands::RenderbufferStora
     explicit ManagedRenderbufferStorage(const std::shared_ptr<Lifecycle>& token):lifecycle(token){}
     Impl& owner()const{const auto token=lifecycle.lock();if(!token||!token->owner)throw JSTypeError("Native renderbuffer owner has been retired");return *token->owner;}
     void allocate(std::uint32_t internalFormat,int width,int height,int samples)override{
+        allocateFormat(managedRenderbufferFormat(internalFormat), width, height, samples);
+    }
+    void allocateFormat(ManagedRenderbufferFormat format, int width, int height, int samples) {
         auto& r=owner();
-        const auto format=managedRenderbufferFormat(internalFormat);
         const auto sampleCount=std::uint32_t(std::max(1,samples));
         VkImageFormatProperties properties{};
         if(samples<0||(sampleCount&(sampleCount-1))||
@@ -156,7 +158,7 @@ struct ManagedFramebufferStorage final:VulkanTextureCommands::FramebufferStorage
                     layer=std::uint32_t(attachment.layer);break;
                 default:return 0x8cd6;
                 }
-                if(!t.isDefined(definedLayer,level))return 0x8cd6;
+                if(!t.resource->xrImage&&!t.isDefined(definedLayer,level))return 0x8cd6;
                 if(!t.immutable){
                     // ES 3.0.6 4.4.4.1: mutable non-base attachments require
                     // the complete mip chain, independently of MIN_FILTER.
@@ -299,7 +301,8 @@ struct ManagedFramebufferStorage final:VulkanTextureCommands::FramebufferStorage
             result->colorFormat=firstColor.format;
             if(firstColor.texture){
                 result->color=firstColor.texture->image;
-                result->pixels.resize(std::size_t(result->width)*result->height*colorPixelBytes(result->colorFormat));
+                if (!firstColor.texture->xrImage)
+                    result->pixels.resize(std::size_t(result->width)*result->height*colorPixelBytes(result->colorFormat));
             }else if(firstColor.renderbuffer){
                 result->color=firstColor.renderbuffer->image;
             }
@@ -448,7 +451,7 @@ void beginManagedFramebufferFrame(bool clearColor,bool clearDepth,const Color& c
             clear.aspectMask=VK_IMAGE_ASPECT_COLOR_BIT;
             clear.colorAttachment=slot;
             initialColors.push_back(clear);
-        }else if(attachment.texture&&!previousVolumeAttachmentSharesMip(active->managedColors,slot)){
+        }else if(attachment.texture&&!attachment.texture->xrImage&&!previousVolumeAttachmentSharesMip(active->managedColors,slot)){
             managedFramebufferBarrier(attachment.image,VK_IMAGE_ASPECT_COLOR_BIT,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                 VK_ACCESS_SHADER_READ_BIT,VK_ACCESS_COLOR_ATTACHMENT_READ_BIT|VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
                 VK_PIPELINE_STAGE_VERTEX_SHADER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
@@ -496,7 +499,7 @@ void endManagedFramebufferFrame(){
     const bool copyToHost=!active->pixels.empty();
     for(std::uint32_t slot=0;slot<active->managedColors.size();++slot){
         const auto& attachment=active->managedColors[slot];
-        if(!attachment.texture||previousVolumeAttachmentSharesMip(active->managedColors,slot))continue;
+        if(!attachment.texture||attachment.texture->xrImage||previousVolumeAttachmentSharesMip(active->managedColors,slot))continue;
         auto layout=VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         VkAccessFlags access=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         VkPipelineStageFlags stage=VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
@@ -557,8 +560,14 @@ struct ManagedTransferColor {
     bool sharesSubresource(const ManagedTransferColor& other) const {
         return image == other.image && mip == other.mip && layer == other.layer;
     }
+    bool shaderReadableAtRest() const {
+        return texture && !texture->xrImage;
+    }
+    bool allowsTransfer(VkImageUsageFlags usage) const {
+        return !texture || !texture->xrImage || (texture->xrImage->usage & usage) == usage;
+    }
     VkImageLayout idleLayout() const {
-        return texture ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        return shaderReadableAtRest() ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     }
 };
 
@@ -635,16 +644,16 @@ void prepareManagedTransferColor(VkCommandBuffer commands, const ManagedTransfer
             access, managedTransferStage, managedTransferStage);
     } else {
         managedTransferColorBarrier(commands, color, color.idleLayout(), layout,
-            color.texture ? VK_ACCESS_SHADER_READ_BIT : managedTransferAttachmentAccess, access,
-            color.texture ? managedTransferShaderStage : managedTransferAttachmentStage, managedTransferStage);
+            color.shaderReadableAtRest() ? VK_ACCESS_SHADER_READ_BIT : managedTransferAttachmentAccess, access,
+            color.shaderReadableAtRest() ? managedTransferShaderStage : managedTransferAttachmentStage, managedTransferStage);
     }
 }
 
 void restoreManagedTransferColor(VkCommandBuffer commands, const ManagedTransferColor& color,
     VkImageLayout layout, VkAccessFlags access) {
     managedTransferColorBarrier(commands, color, layout, color.idleLayout(), access,
-        color.texture ? VK_ACCESS_SHADER_READ_BIT : managedTransferAttachmentAccess, managedTransferStage,
-        color.texture ? managedTransferShaderStage : managedTransferAttachmentStage);
+        color.shaderReadableAtRest() ? VK_ACCESS_SHADER_READ_BIT : managedTransferAttachmentAccess, managedTransferStage,
+        color.shaderReadableAtRest() ? managedTransferShaderStage : managedTransferAttachmentStage);
 }
 
 std::shared_ptr<Image> createManagedBlitIntermediate(const ManagedTransferColor& source,
@@ -735,7 +744,7 @@ std::uint32_t blitManagedFramebuffer(const VulkanTextureCommands::Blit& blit){
         }else if(blit.readBuffer==0x0405u&&screen){
             source=managedScreenColor(*screen);
         }
-        if(!source.image)return invalidOperation;
+        if(!source.image || !source.allowsTransfer(VK_IMAGE_USAGE_TRANSFER_SRC_BIT))return invalidOperation;
     }
     VkImageAspectFlags resolveAspects=0;
     if(blit.mask&depthBit)resolveAspects|=VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -745,7 +754,7 @@ std::uint32_t blitManagedFramebuffer(const VulkanTextureCommands::Blit& blit){
     const bool resolve=copyColor&&source.samples!=VK_SAMPLE_COUNT_1_BIT;
     const auto colorType=managedColorType(source.format);
     for(const auto& destination:destinations){
-        if(!destination.image||destination.samples!=VK_SAMPLE_COUNT_1_BIT||
+        if(!destination.image||!destination.allowsTransfer(VK_IMAGE_USAGE_TRANSFER_DST_BIT)||destination.samples!=VK_SAMPLE_COUNT_1_BIT||
             (source.sharesSubresource(destination)&&source.z==destination.z))
             return invalidOperation;
         if(colorType!=managedColorType(destination.format)||(linear&&colorType!=ManagedColorType::NonInteger))
@@ -1024,6 +1033,7 @@ static ManagedReadFormat managedReadFormat(VkFormat format) {
     case VK_FORMAT_R8G8_UNORM:return {0x8227,0x1401,2,1};
     case VK_FORMAT_R8G8B8_UNORM:case VK_FORMAT_R8G8B8_SRGB:return {0x1907,0x1401,3,1};
     case VK_FORMAT_R8G8B8A8_UNORM:case VK_FORMAT_R8G8B8A8_SRGB:return {0x1908,0x1401,4,1};
+    case VK_FORMAT_B8G8R8A8_UNORM:case VK_FORMAT_B8G8R8A8_SRGB:return {0x80e1,0x1401,4,1};
     case VK_FORMAT_R16_SFLOAT:return {0x1903,0x140b,1,2};
     case VK_FORMAT_R16G16_SFLOAT:return {0x8227,0x140b,2,2};
     case VK_FORMAT_R16G16B16A16_SFLOAT:return {0x1908,0x140b,4,2};
@@ -1216,6 +1226,7 @@ struct ManagedFramebufferReadback final : VulkanTextureCommands::Readback {
                     std::memcpy(dst, components, sizeof(components));
                 } else {
                     std::memcpy(dst, src, sourcePixelBytes);
+                    if (native.format == 0x80e1) std::swap(dst[0], dst[2]); // BGRA8 requested as RGBA8
                     if (native.components < 4) {
                         auto* alpha = dst + 3 * native.componentBytes;
                         if (native.type == 0x1401) *alpha = std::byte{255};
@@ -1240,7 +1251,7 @@ struct ManagedFramebufferReadback final : VulkanTextureCommands::Readback {
 
 std::uint32_t readManagedColorPixels(VulkanTextureCommands::ReadPixels& read, const ManagedTransferColor& color) {
     constexpr std::uint32_t invalidOperation = 0x0502;
-    if (!color.image || color.samples != VK_SAMPLE_COUNT_1_BIT) return invalidOperation;
+    if (!color.image || !color.allowsTransfer(VK_IMAGE_USAGE_TRANSFER_SRC_BIT) || color.samples != VK_SAMPLE_COUNT_1_BIT) return invalidOperation;
     const auto native = managedReadFormat(color.format);
     if (!native.format) return invalidOperation;
     const bool direct = read.format == native.format && read.type == native.type;

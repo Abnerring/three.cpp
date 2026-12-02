@@ -194,6 +194,8 @@ std::map<VkFormat, TextureRef> nodeDefaultImages;
 
 struct NodeRenderTarget {
     using Subresource = std::pair<std::uint32_t, std::uint32_t>;
+    // Color layers from the XR host can use a different order from the depth and MSAA layers.
+    using ViewKey = std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>;
 
     struct SubresourceFramebuffer {
         JSValue framebuffer, resolveFramebuffer;
@@ -209,9 +211,11 @@ struct NodeRenderTarget {
     std::vector<JSWeakValue> textures;
     std::vector<std::uint32_t> formats, mipLevels;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> colorShapes;
-    std::map<Subresource, SubresourceFramebuffer> subresourceFramebuffers;
+    std::map<ViewKey, SubresourceFramebuffer> subresourceFramebuffers;
+    std::shared_ptr<const VulkanXRImage> xrImage;
     std::uint32_t width = 0, height = 0, depthFormat = 0, samples = 1;
     std::uint32_t requestedSamples = 1;
+    std::size_t xrViewCount = 0;
     bool resolveColor = true, depthAttached = false, stencilAttached = false;
     bool useArrayDepth = false;
     bool passOpen = false;
@@ -249,24 +253,17 @@ void releaseNodeSubresourceFramebuffer(const JSValue& gl, const NodeRenderTarget
 }
 
 void releaseNodeRenderTarget(const JSValue& gl, const NodeRenderTarget& entry, bool releaseColors = true,
-                             bool forgetTextures = true) {
+                             bool keepMSAA = false) {
     for (const auto& item : entry.subresourceFramebuffers) releaseNodeSubresourceFramebuffer(gl, item.second);
     nodeFramebufferCall(gl, "deleteFramebuffer", {entry.framebuffer});
     if (!entry.multisampleFramebuffer.isUndefined())
         nodeFramebufferCall(gl, "deleteFramebuffer", {entry.multisampleFramebuffer});
-    if (!releaseColors) return;
-    for (const auto& [subresource, colors] : entry.multisampleColors)
-        for (const auto& attachment : colors)
-            nodeFramebufferCall(gl, "deleteRenderbuffer", {attachment});
-    for (const auto& image : entry.images) nodeFramebufferCall(gl, "deleteTexture", {image});
-    if (!forgetTextures) return;
-    for (const auto& weak : entry.textures) {
-        if (const auto texture = weak.lock())
-            std::erase_if(nodeDataTextures, [&](const auto& data) {
-                const auto owner = data->owner.lock();
-                return owner && owner->strictEquals(*texture);
-            });
-    }
+    if (!keepMSAA)
+        for (const auto& [subresource, colors] : entry.multisampleColors)
+            for (const auto& attachment : colors)
+                nodeFramebufferCall(gl, "deleteRenderbuffer", {attachment});
+    if (releaseColors)
+        for (const auto& image : entry.images) nodeFramebufferCall(gl, "deleteTexture", {image});
 }
 
 auto findNodeDataTexture(const JSValue& texture) {
@@ -275,6 +272,19 @@ auto findNodeDataTexture(const JSValue& texture) {
         const auto owner = entry->owner.lock();
         return owner && owner->strictEquals(texture);
     });
+}
+
+using RetiredTextureListeners = std::vector<std::pair<JSValue, JSValue>>;
+
+void forgetNodeTargetColors(const NodeRenderTarget& target, RetiredTextureListeners& listeners) {
+    for (const auto& weak : target.textures) {
+        const auto texture = weak.lock();
+        if (!texture) continue;
+        const auto found = findNodeDataTexture(*texture);
+        if (found == nodeDataTextures.end()) continue;
+        if (const auto listener = (*found)->disposeListener.lock()) listeners.emplace_back(*texture, *listener);
+        nodeDataTextures.erase(found);
+    }
 }
 
 std::shared_ptr<NodeDataTexture> nodeDataTexture(const JSValue& texture) {
@@ -385,7 +395,7 @@ void releaseRendererResources(const void* user) {
     for (auto it = nodeRenderTargets.begin(); it != nodeRenderTargets.end();) {
         if (it->users.release(user)) {
             if (it->ownsDrawFramebuffer(nodeRenderFramebuffer)) setNodeRenderTarget(nullptr, 0, 0);
-            releaseNodeRenderTarget(managedTextureCommands->object(), *it, true, false);
+            releaseNodeRenderTarget(managedTextureCommands->object(), *it);
             retireListener(it->owner, it->disposeListener);
             it = nodeRenderTargets.erase(it);
             continue;
@@ -437,6 +447,17 @@ std::uint32_t nodeColorAttachmentFormat(const JSValue& texture) {
         if (type == FloatType) return 0x822e;
     }
     throw std::invalid_argument("Unsupported Vulkan node attachment format or type");
+}
+
+// The managed texture's logical format carries its component type. The native
+// attachment uses the exact VkFormat of the supplied image, including BGRA.
+static std::uint32_t nodeXRColorFormat(VkFormat format) {
+    switch (format) {
+    case VK_FORMAT_B8G8R8A8_UNORM: case VK_FORMAT_R8G8B8A8_UNORM: return 0x8058;
+    case VK_FORMAT_B8G8R8A8_SRGB: case VK_FORMAT_R8G8B8A8_SRGB: return 0x8c43;
+    case VK_FORMAT_R16G16B16A16_SFLOAT: return 0x881a;
+    default: throw std::invalid_argument("Unsupported Vulkan XR color attachment format");
+    }
 }
 
 JSValue createNodeDepthTexture(const TextureConfig& config, VkSampleCountFlagBits samples,
@@ -557,7 +578,8 @@ JSValue nodeTargetDepthTexture(const JSValue& target, std::uint32_t mip) const {
 }
 
 void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_t mip, bool reversedDepth = false,
-                         bool bindForDrawing = true) {
+                         bool bindForDrawing = true, const std::shared_ptr<const VulkanXRImage>& xrImage = {},
+                         std::uint32_t xrLayer = 0, std::size_t xrViewCount = 0) {
     if (rendering || recording || computing || disposing)
         throw std::logic_error("Cannot switch a Vulkan node target during a pass");
     const bool defaultTarget = target.isNull() || target.isUndefined();
@@ -601,6 +623,8 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
     const auto size = VulkanNodeRender::getTextureSize(count ? attachments.get(JSValue(0)) : depthTexture);
     const auto targetWidth = nodeInputInteger(size.width, "render target width");
     const auto targetHeight = nodeInputInteger(size.height, "render target height");
+    if (xrImage && (count != 1 || targetWidth != xrImage->width || targetHeight != xrImage->height))
+        throw std::invalid_argument("A Vulkan XR image must match the render target's sole color attachment and extent");
     const auto maxColors = nodeFramebufferCall(gl, "getParameter", {0x8cdf}).toNumber();
     const auto maxOutputs = nodeFramebufferCall(gl, "getParameter", {0x8824}).toNumber();
     if (!targetWidth || !targetHeight || count > maxColors || count > maxOutputs ||
@@ -631,20 +655,23 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
                                                texture.get("isDataArrayTexture").strictEquals(true));
         if (volume != volumeTarget || (volume && cube))
             throw std::invalid_argument("Vulkan node 3D color attachments require a RenderTarget3D");
+        if (xrImage && (cube || volume))
+            throw std::invalid_argument("A Vulkan XR color attachment must be a 2D image or array");
         const auto layers = cube ? 6u : (array || volume) ?
             nodeInputInteger(i ? VulkanNodeRender::getTextureSize(texture).depth : size.depth, "render target depth") : 1u;
         if (!layers || (!volume && face >= layers))
             throw std::out_of_range("Vulkan node render target face or layer is out of range");
         if (cube && targetWidth != targetHeight)
             throw std::invalid_argument("Vulkan node cube render targets must be square");
-        colorShapes.emplace_back(volume ? tex3D : cube ? texCube : array ? texArray : tex2D, layers);
-        formats.push_back(nodeColorAttachmentFormat(texture));
+        const bool arrayImage = array || (xrImage && xrImage->arrayLayers > 1);
+        colorShapes.emplace_back(volume ? tex3D : cube ? texCube : arrayImage ? texArray : tex2D, layers);
+        formats.push_back(xrImage ? nodeXRColorFormat(xrImage->format) : nodeColorAttachmentFormat(texture));
         const auto explicitLevels = nodeInputInteger(texture.get("mipmaps").get("length"), "render target mip count");
         const auto levels = explicitLevels ? explicitLevels :
             texture.get("generateMipmaps").strictEquals(true) ? maxGeneratedLevels : 1u;
         const auto maxExtent = volume ? std::max(maxPlaneExtent, layers) : maxPlaneExtent;
         const auto maxLevels = std::uint32_t(std::bit_width(maxExtent));
-        if (levels > maxLevels || mip >= levels)
+        if ((xrImage && levels != 1) || levels > maxLevels || mip >= levels)
             throw std::out_of_range("Vulkan node render target mip level exceeds the allocated texture chain");
         if (volume && face >= std::max(1u, layers >> mip))
             throw std::out_of_range("Vulkan node render target slice is out of range for its mip level");
@@ -748,20 +775,23 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
         current->height != targetHeight || current->requestedSamples != requestedSamples;
     if (sizeOrSamplesChanged && !target.get("isXRRenderTarget").strictEquals(true))
         for (auto& texture : textures) texture.set("needsUpdate", true);
-    const bool matchingColors = current != nodeRenderTargets.end() && current->width == targetWidth &&
-        current->height == targetHeight &&
-        current->samples == samples && current->formats == formats && current->mipLevels == mipLevels &&
-        current->colorShapes == colorShapes &&
+    const bool sameTextures = current != nodeRenderTargets.end() &&
         std::ranges::equal(current->textures, textures, [](const auto& weak, const auto& value) {
             const auto previous = weak.lock();
             return previous && previous->strictEquals(value);
         });
-    const bool cached = matchingColors && current->depthFormat == depthFormat &&
+    const bool matchingColors = sameTextures && current->width == targetWidth && current->height == targetHeight &&
+        current->samples == samples && current->formats == formats && current->mipLevels == mipLevels &&
+        current->colorShapes == colorShapes;
+    const bool reuseColors = matchingColors && current->xrImage == xrImage;
+    if (xrImage) xrViewCount = std::max(xrViewCount, std::size_t(face) + 1);
+    const bool reuseMSAA = matchingColors && samples > 1 && ((!xrImage && !current->xrImage) ||
+        (xrImage && current->xrImage && xrImage->format == current->xrImage->format && current->xrViewCount == xrViewCount));
+    const bool cached = reuseColors && (samples == 1 || reuseMSAA) && current->depthFormat == depthFormat &&
         current->useArrayDepth == useArrayDepth &&
         current->depthAttached == depth && current->stencilAttached == stencil &&
         (hasDepthTexture ? reuseDepth && current->depthImage.strictEquals(depthData->depthImage) :
                          current->depthImage.isUndefined());
-    const bool reuseColors = matchingColors;
     const auto createFramebuffer = [&] {
         const auto handle = nodeFramebufferCall(gl, "createFramebuffer");
         const auto storage = std::static_pointer_cast<ManagedFramebufferStorage>(managedTextureCommands->framebufferStorage(handle));
@@ -777,6 +807,8 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
     auto& entry = cached ? *current : next;
     JSValue selected = entry.drawFramebuffer();
     const auto subresource = NodeRenderTarget::Subresource{mip, face};
+    const auto colorLayer = xrImage ? xrLayer : face;
+    const auto viewKey = NodeRenderTarget::ViewKey{mip, face, colorLayer};
     NodeRenderTarget::SubresourceFramebuffer newLevel;
     std::vector<JSValue> newLevelColors;
     const auto attachTexture = [&](std::uint32_t attachment, std::uint32_t binding, const JSValue& image,
@@ -813,8 +845,14 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
                     const auto attachment = nodeFramebufferCall(gl, "createRenderbuffer");
                     multisampleAttachments.push_back(attachment);
                     nodeFramebufferCall(gl, "bindRenderbuffer", {renderbuffer, attachment});
-                    nodeFramebufferCall(gl, "renderbufferStorageMultisample",
-                        {renderbuffer, samples, formats[i], targetWidth, targetHeight});
+                    if (xrImage) {
+                        const auto storage = std::static_pointer_cast<ManagedRenderbufferStorage>(
+                            managedTextureCommands->renderbufferStorage(attachment));
+                        storage->allocateFormat({xrImage->format, VK_IMAGE_ASPECT_COLOR_BIT}, targetWidth, targetHeight, samples);
+                    } else {
+                        nodeFramebufferCall(gl, "renderbufferStorageMultisample",
+                            {renderbuffer, samples, formats[i], targetWidth, targetHeight});
+                    }
                 }
                 nodeFramebufferCall(gl, "framebufferRenderbuffer",
                     {framebuffer, color0 + i, renderbuffer, multisampleAttachments[i]});
@@ -834,6 +872,8 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
             next.owner = JSWeakValue(target);
             next.width = targetWidth;
             next.height = targetHeight;
+            next.xrImage = xrImage;
+            next.xrViewCount = xrViewCount;
             next.formats = formats;
             next.mipLevels = mipLevels;
             next.colorShapes = colorShapes;
@@ -856,10 +896,10 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
                 nodeFramebufferCall(gl, "bindRenderbuffer", {renderbuffer, oldRenderbuffer});
             };
             try {
+                if (reuseMSAA) next.multisampleColors = current->multisampleColors;
                 if (reuseColors) {
                     next.images = current->images;
                     next.textures = current->textures;
-                    next.multisampleColors = current->multisampleColors;
                 } else {
                     for (std::uint32_t i = 0; i < count; ++i) {
                         const auto image = nodeFramebufferCall(gl, "createTexture");
@@ -870,7 +910,23 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
                         nodeFramebufferCall(gl, "texParameteri", {binding, 0x2800, 0x2600});
                         // The managed texture image view must expose the full mip chain.
                         nodeFramebufferCall(gl, "texParameteri", {binding, 0x2801, 0x2700});
-                        if (binding == texArray || binding == tex3D) {
+                        if (xrImage) {
+                            auto storage = std::static_pointer_cast<ManagedTextureStorage>(managedTextureCommands->storage(image));
+                            storage->config = managedTextureFormat(formats[i]);
+                            storage->config.format = xrImage->format;
+                            storage->config.width = targetWidth;
+                            storage->config.height = targetHeight;
+                            storage->shape = {binding, xrImage->arrayLayers};
+                            storage->config.arrayLayers = xrImage->arrayLayers;
+                            storage->config.viewType = storage->shape.view();
+                            storage->immutable = true;
+                            // A runtime image is already allocated at every supplied layer.
+                            storage->resource = std::make_shared<TextureResource>();
+                            storage->resource->config = storage->config;
+                            storage->resource->image.image = xrImage->image;
+                            storage->resource->layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                            storage->resource->xrImage = xrImage;
+                        } else if (binding == texArray || binding == tex3D) {
                             nodeFramebufferCall(gl, "texStorage3D",
                                 {binding, mipLevels[i], formats[i], targetWidth, targetHeight, layers});
                         } else {
@@ -904,8 +960,8 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
             }
             restoreBindings();
         }
-        if (mip || face) {
-            if (const auto found = entry.subresourceFramebuffers.find(subresource); found != entry.subresourceFramebuffers.end()) {
+        if (mip || face || colorLayer) {
+            if (const auto found = entry.subresourceFramebuffers.find(viewKey); found != entry.subresourceFramebuffers.end()) {
                 selected = found->second.framebuffer;
             } else {
                 newLevel.framebuffer = createFramebuffer();
@@ -913,7 +969,7 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
                 if (samples > 1) newLevel.resolveFramebuffer = createFramebuffer();
                 nodeFramebufferCall(gl, "bindFramebuffer",
                     {framebuffer, samples > 1 ? newLevel.resolveFramebuffer : selected});
-                const auto outputs = attachColors(mip, face);
+                const auto outputs = attachColors(mip, colorLayer);
                 if (samples > 1) {
                     const auto colors = entry.multisampleColors.find(subresource);
                     attachMultisampleColors(selected, outputs,
@@ -937,12 +993,13 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
         releaseNodeSubresourceFramebuffer(gl, newLevel);
         for (const auto& attachment : newLevelColors)
             nodeFramebufferCall(gl, "deleteRenderbuffer", {attachment});
-        if (!cached) releaseNodeRenderTarget(gl, next, !reuseColors);
+        if (!cached) releaseNodeRenderTarget(gl, next, !reuseColors, reuseMSAA);
         throw;
     }
-    if (!newLevel.framebuffer.isUndefined()) entry.subresourceFramebuffers.emplace(subresource, std::move(newLevel));
+    if (!newLevel.framebuffer.isUndefined()) entry.subresourceFramebuffers.emplace(viewKey, std::move(newLevel));
     if (!newLevelColors.empty()) entry.multisampleColors.emplace(subresource, std::move(newLevelColors));
     if (createImplicit) implicitMips.set(JSValue(mip), depthTexture);
+    RetiredTextureListeners retiredListeners;
     if (!cached) {
         if (current == nodeRenderTargets.end()) {
             const auto token = JSValue::hostObject(lifecycle, lifecycle.get(), "VulkanRenderer.Lifecycle");
@@ -960,6 +1017,10 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
                 const auto retired = std::move(*found);
                 renderer.nodeRenderTargets.erase(found);
                 renderer.releaseNodeRenderTarget(renderer.managedTextureCommands->object(), retired);
+                RetiredTextureListeners listeners;
+                renderer.forgetNodeTargetColors(retired, listeners);
+                for (const auto& [texture, callback] : listeners)
+                    texture.get("removeEventListener").call(texture, {"dispose", callback});
                 if (const auto depth = retired.depthTexture.lock()) renderer.releaseOwnedNodeDepthTexture(source, *depth);
                 for (const auto& mip : captures[1].keys()) renderer.releaseOwnedNodeDepthTexture(source, captures[1].get(mip));
                 if (const auto callback = retired.disposeListener.lock())
@@ -973,7 +1034,10 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
         } else {
             next.disposeListener = current->disposeListener;
             next.users = std::move(current->users);
-            releaseNodeRenderTarget(gl, *current, !reuseColors);
+            // Swapping a runtime image replaces the storage of the same logical
+            // texture. Keep its disposal listener and its renderer users.
+            releaseNodeRenderTarget(gl, *current, !reuseColors, reuseMSAA);
+            if (!sameTextures) forgetNodeTargetColors(*current, retiredListeners);
             *current = std::move(next);
         }
         for (std::uint32_t i = 0; i < count; ++i) {
@@ -995,14 +1059,109 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
     current->requestedSamples = requestedSamples;
     current->resolveColor = resolveColor;
     current->users.retain();
-    if (!bindForDrawing) return;
-    if (nodeRenderFramebuffer.isNull()) {
-        nodeRenderSavedViewport = previousView;
-        nodeRenderSavedScissor = previousScissor;
-        nodeRenderSavedScissorTest = previousScissorTest;
+    if (bindForDrawing) {
+        if (nodeRenderFramebuffer.isNull()) {
+            nodeRenderSavedViewport = previousView;
+            nodeRenderSavedScissor = previousScissor;
+            nodeRenderSavedScissorTest = previousScissorTest;
+        }
+        nodeRenderFramebuffer = selected;
+        setRectangles(targetViewport, targetScissor, targetScissorTest);
     }
-    nodeRenderFramebuffer = selected;
-    setRectangles(targetViewport, targetScissor, targetScissorTest);
+    // The replacement must be fully published before calling user-overridable methods.
+    for (const auto& [texture, callback] : retiredListeners)
+        texture.get("removeEventListener").call(texture, {"dispose", callback});
+}
+
+// XR swapchains can advertise COLOR_ATTACHMENT without TRANSFER_DST. Resolve
+// through a Vulkan subpass, so the runtime color image stays in its attachment
+// layout and needs no transfer usage. The source stores its samples for any
+// subsequent three.js pass that loads them.
+void resolveNodeXRColor(ManagedFramebufferStorage& destination) {
+    constexpr std::array outputs{0x8ce0u};
+    const auto resolved = destination.target(outputs);
+    const auto& source = active->managedColors.at(0);
+    const auto& color = resolved->managedColors.at(0);
+    if (!source.renderbuffer || !color.texture || !color.texture->xrImage ||
+        source.format != color.format || resolved->width != active->width || resolved->height != active->height)
+        throw std::logic_error("Incompatible Vulkan XR multisample resolve attachments");
+
+    VkAttachmentDescription attachments[2]{};
+    for (auto& attachment : attachments) {
+        attachment.format = color.format;
+        attachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        attachment.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        attachment.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        attachment.initialLayout = attachment.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    }
+    attachments[0].samples = active->samples;
+    attachments[0].loadOp = source.renderbuffer->initialized ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
+    if (!source.renderbuffer->initialized) attachments[0].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    attachments[1].samples = VK_SAMPLE_COUNT_1_BIT;
+    attachments[1].loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    const VkAttachmentReference msaa{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}, output{1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription subpass{};
+    subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    subpass.colorAttachmentCount = 1;
+    subpass.pColorAttachments = &msaa;
+    subpass.pResolveAttachments = &output;
+    VkSubpassDependency dependency{};
+    dependency.srcSubpass = VK_SUBPASS_EXTERNAL;
+    dependency.dstSubpass = 0;
+    dependency.srcStageMask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    dependency.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+    dependency.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dependency.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    VkRenderPassCreateInfo passInfo{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
+    passInfo.attachmentCount = 2;
+    passInfo.pAttachments = attachments;
+    passInfo.subpassCount = 1;
+    passInfo.pSubpasses = &subpass;
+    passInfo.dependencyCount = 1;
+    passInfo.pDependencies = &dependency;
+    VkRenderPass pass = VK_NULL_HANDLE;
+    check(api.vkCreateRenderPass(device, &passInfo, nullptr, &pass), "vkCreateRenderPass(XR resolve)");
+    VkFramebuffer framebuffer = VK_NULL_HANDLE;
+    const auto destroy = [&] {
+        if (framebuffer) api.vkDestroyFramebuffer(device, framebuffer, nullptr);
+        api.vkDestroyRenderPass(device, pass, nullptr);
+    };
+    try {
+        const VkImageView views[]{source.view, color.view};
+        VkFramebufferCreateInfo fb{VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO};
+        fb.renderPass = pass;
+        fb.attachmentCount = 2;
+        fb.pAttachments = views;
+        fb.width = active->width;
+        fb.height = active->height;
+        fb.layers = 1;
+        check(api.vkCreateFramebuffer(device, &fb, nullptr, &framebuffer), "vkCreateFramebuffer(XR resolve)");
+        VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+        begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+        check(api.vkResetCommandBuffer(textureCommandBuffer, 0), "vkResetCommandBuffer(XR resolve)");
+        check(api.vkBeginCommandBuffer(textureCommandBuffer, &begin), "vkBeginCommandBuffer(XR resolve)");
+        VkRenderPassBeginInfo render{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
+        render.framebuffer = framebuffer;
+        render.renderPass = pass;
+        render.renderArea.extent = {active->width, active->height};
+        const VkClearValue clear{};
+        render.clearValueCount = 1;
+        render.pClearValues = &clear;
+        api.vkCmdBeginRenderPass(textureCommandBuffer, &render, VK_SUBPASS_CONTENTS_INLINE);
+        api.vkCmdEndRenderPass(textureCommandBuffer);
+        check(api.vkEndCommandBuffer(textureCommandBuffer), "vkEndCommandBuffer(XR resolve)");
+        check(api.vkResetFences(device, 1, &textureFence), "vkResetFences(XR resolve)");
+        VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+        submit.commandBufferCount = 1;
+        submit.pCommandBuffers = &textureCommandBuffer;
+        check(api.vkQueueSubmit(queue, 1, &submit, textureFence), "vkQueueSubmit(XR resolve)");
+        check(api.vkWaitForFences(device, 1, &textureFence, VK_TRUE, UINT64_MAX), "vkWaitForFences(XR resolve)");
+        source.renderbuffer->initialized = true;
+    } catch (...) {
+        destroy();
+        throw;
+    }
+    destroy();
 }
 
 void resolveNodeRenderColor(const NodeRenderTarget& target) {
@@ -1015,6 +1174,10 @@ void resolveNodeRenderColor(const NodeRenderTarget& target) {
     const auto destination = std::dynamic_pointer_cast<ManagedFramebufferStorage>(
         managedTextureCommands->framebufferStorage(destinationFramebuffer));
     if (!resolve.read || !destination) throw std::logic_error("Unavailable Vulkan node color resolve framebuffer");
+    if (target.xrImage) {
+        resolveNodeXRColor(*destination);
+        return;
+    }
     resolve.draw = destination;
     resolve.source = resolve.destination = {0, 0, int(active->width), int(active->height)};
     resolve.mask = 0x4000; // COLOR_BUFFER_BIT
@@ -1399,13 +1562,19 @@ VulkanNodeRender::FramebufferCopy prepareNodeFramebufferCopy(
         if (found == nodeDataTextures.end() || !(*found)->image)
             throw std::invalid_argument("The framebuffer copy source attachment has no GPU texture");
         source = (*found)->image;
+        if (source->xrImage && !(source->xrImage->usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
+            throw std::invalid_argument("Copying from an external XR color image requires TRANSFER_SRC usage");
     } else {
         ensureBoundTarget();
     }
     auto entry = nodeDataTexture(texture);
+    if (entry->image && entry->image->xrImage && !(entry->image->xrImage->usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT))
+        throw std::invalid_argument("Copying to an external XR color image requires TRANSFER_DST usage");
     const auto version = texture.get("version").toNumber();
     const bool generate = texture.get("generateMipmaps").strictEquals(true);
-    if (!entry->image || entry->version != version) {
+    // A host image has fixed storage. Public texture updates cannot replace
+    // its allocation while the render target is bound to the XR swapchain.
+    if (!entry->image || (!entry->image->xrImage && entry->version != version)) {
         const auto owner = depth ? texture.get("renderTarget") : JSValue{};
         if (framebuffer) {
             const auto selected = renderer.get("getRenderTarget").call(renderer);
@@ -1541,13 +1710,14 @@ void copyNodeFramebufferToTexture(const VulkanNodeRender::FramebufferCopy& copy,
     constexpr auto write = VK_ACCESS_TRANSFER_WRITE_BIT;
     constexpr auto depthAccess = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
     constexpr auto depthStages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
-    const auto sourceLayout = sourceTexture ? shaderLayout :
+    const bool sourceAtShaderLayout = sourceTexture && !sourceTexture->xrImage;
+    const auto sourceLayout = sourceAtShaderLayout ? shaderLayout :
         depth ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     const auto imageAccess = VK_ACCESS_SHADER_READ_BIT | (depth ? depthAccess : 0);
     const auto imageStages = nodeTextureShaderStages() | (depth ? depthStages : 0);
-    const auto sourceAccess = sourceTexture ? imageAccess | read | write :
+    const auto sourceAccess = sourceAtShaderLayout ? imageAccess | read | write :
         depth ? depthAccess : managedTransferAttachmentAccess;
-    const auto sourceStages = sourceTexture ? imageStages | transfer :
+    const auto sourceStages = sourceAtShaderLayout ? imageStages | transfer :
         depth ? depthStages : managedTransferAttachmentStage;
     const auto commands = textureCommandBuffer;
     check(api.vkResetCommandBuffer(commands, 0), "vkResetCommandBuffer(node framebuffer copy)");
@@ -1574,8 +1744,11 @@ void copyNodeFramebufferToTexture(const VulkanNodeRender::FramebufferCopy& copy,
     } else {
         transitionSource(sourceLayout, readLayout, sourceAccess, read, sourceStages, transfer);
     }
-    managedFramebufferBarrier(destination->image.image, aspect, shaderLayout, writeLayout,
-        imageAccess | read | write, write, imageStages | transfer, transfer, 0, 0, commands);
+    const auto destinationLayout = destination->xrImage ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : shaderLayout;
+    const auto destinationAccess = destination->xrImage ? managedTransferAttachmentAccess : imageAccess | read | write;
+    const auto destinationStages = destination->xrImage ? managedTransferAttachmentStage : imageStages | transfer;
+    managedFramebufferBarrier(destination->image.image, aspect, destinationLayout, writeLayout,
+        destinationAccess, write, destinationStages, transfer, 0, 0, commands);
     std::array<VkImageCopy, 2> regions{};
     std::uint32_t count = 0;
     for (const auto plane : {VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_DEPTH_BIT, VK_IMAGE_ASPECT_STENCIL_BIT}) {
@@ -1587,8 +1760,9 @@ void copyNodeFramebufferToTexture(const VulkanNodeRender::FramebufferCopy& copy,
         region.extent = {copyWidth, copyHeight, 1};
     }
     api.vkCmdCopyImage(commands, sourceImage, readLayout, destination->image.image, writeLayout, count, regions.data());
-    managedFramebufferBarrier(destination->image.image, aspect, writeLayout, shaderLayout,
-        write, imageAccess, transfer, imageStages, 0, 0, commands);
+    managedFramebufferBarrier(destination->image.image, aspect, writeLayout, destinationLayout,
+        write, destination->xrImage ? managedTransferAttachmentAccess : imageAccess, transfer,
+        destination->xrImage ? managedTransferAttachmentStage : imageStages, 0, 0, commands);
     transitionSource(readLayout, sourceLayout, read, sourceAccess, transfer, sourceStages);
     check(api.vkEndCommandBuffer(commands), "vkEndCommandBuffer(node framebuffer copy)");
     check(api.vkResetFences(device, 1, &textureFence), "vkResetFences(node framebuffer copy)");
@@ -1746,6 +1920,8 @@ TextureRef nodeTextureBinding(const JSValue& texture, VkDescriptorType kind,
                 state.image = state.entry->image;
                 if (!state.image)
                     throw std::invalid_argument("The node render target texture has not been allocated");
+                if (state.image->xrImage)
+                    throw std::invalid_argument("Sampling external Vulkan XR color attachments is unsupported");
             } else {
                 state.image = nodeDataTextureImage(texture, *state.entry);
             }

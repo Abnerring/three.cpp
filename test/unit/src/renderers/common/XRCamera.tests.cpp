@@ -1,7 +1,9 @@
 #include "cameras/OrthographicCamera.h"
 #include "cameras/PerspectiveCamera.h"
 #include "core/Object3D.h"
+#include "renderers/common/QuadMesh.h"
 #include "renderers/common/XRManager.h"
+#include "renderers/webgpu/WebGPURenderer.h"
 #include <cmath>
 #include <iostream>
 
@@ -115,11 +117,27 @@ JSValue run(bool stereo, bool orthographic) {
     result.set("trace", trace);
     return result;
 }
+
+JSValue outputCameraFrames() {
+    WebGPURenderer renderer;
+    const auto runtime = renderer.object();
+    const auto camera = nativeQuadMeshConstructor().construct().get("camera");
+    auto frames = JSValue::array();
+    // renderOutput disables XR camera substitution, including while presenting.
+    renderer.xr.set("enabled", false);
+    for (const bool presenting : {true, false, true}) {
+        renderer.xr.set("isPresenting", presenting);
+        const auto selected = call(runtime, "_updateCamera", {camera, presenting});
+        call(frames, "push", {array({selected.strictEquals(camera), camera.get("coordinateSystem"),
+                                    camera.get("projectionMatrix").get("elements").get("14")})});
+    }
+    return frames;
+}
 }
 
 int main() {
     try {
-        std::cout << array({run(false, false), run(true, false), run(false, true)}).toJSON()->dump() << '\n';
+        std::cout << array({run(false, false), run(true, false), run(false, true), outputCameraFrames()}).toJSON()->dump() << '\n';
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
