@@ -20,7 +20,7 @@ const { RaymarchingBox } = await load('examples/jsm/tsl/utils/Raymarching.js');
 const { softParticles } = await load('examples/jsm/tsl/utils/SoftParticles.js');
 const { Texture } = await load('build/three.webgpu.js');
 const displays = {};
-for (const [file, name] of [['Shape', 'circle'], ['MotionBlur', 'motionBlur'], ['lensDirt', 'lensDirt']]) {
+for (const [file, name] of [['Shape', 'circle'], ['MotionBlur', 'motionBlur'], ['lensDirt', 'lensDirt'], ['hashBlur', 'hashBlur']]) {
     const module = await load('examples/jsm/tsl/display/' + file + '.js');
     assert.deepEqual(Object.keys(module), [name]);
     displays[name] = module[name];
@@ -104,6 +104,11 @@ function displayEffect(kind, mode) {
     } else if (kind === 'motionBlur') {
         args.push(texture('source'), tsl.vec2(.25, -.125));
         if (mode === 'explicit') args.push(tsl.int(5));
+    } else if (kind === 'hashBlur') {
+        args.push(mode === 'converted' ? tsl.vec4(.1, .2, .3, .5) : texture('source', mode === 'explicit' ? coord : undefined));
+        if (mode === 'explicit') args.push(tsl.float(.375), { repeats: tsl.float(6) });
+        if (mode === 'premultiplied') args.push(undefined, { repeats: 4, premultipliedAlpha: true });
+        if (mode === 'zero') args.push(tsl.float(0), { repeats: 0, premultipliedAlpha: false });
     } else {
         const source = mode === 'converted' ? tsl.vec4(.1, .2, .3, 1) :
             texture('source', mode === 'explicit' ? coord : undefined);
@@ -114,11 +119,11 @@ function displayEffect(kind, mode) {
     const invocation = fn(...args);
     const result = stacked(() => fn.shaderNode.jsFunc(args));
     const output = { invocation, result };
-    if (kind === 'motionBlur') {
+    if (kind === 'motionBlur' || kind === 'hashBlur') {
         const loop = find(result.nodes, value => value.type === 'LoopNode');
-        assert(loop, 'motion blur loop missing');
-        output.body = stacked(() => loop.params[1].shaderNode.jsFunc({ i: tsl.int(3) }));
-        assert(output.body.nodes.length > 0, 'motion blur loop body missing');
+        assert(loop, kind + ' loop missing');
+        output.body = stacked(() => loop.params[1].shaderNode.jsFunc({ i: kind === 'hashBlur' ? tsl.float(3) : tsl.int(3) }));
+        assert(output.body.nodes.length > 0, kind + ' loop body missing');
     }
     return graph(output, true);
 }
@@ -170,7 +175,7 @@ function evaluate({ kind, mode }) {
         const contrast = stacked(() => curve.jsFunc([tsl.float(.625), tsl.float(3)]));
         return graph({ result, reads, contrast });
     }
-    case 'circle': case 'motionBlur': case 'lensDirt': return displayEffect(kind, mode);
+    case 'circle': case 'motionBlur': case 'lensDirt': case 'hashBlur': return displayEffect(kind, mode);
     default: throw new Error('Unknown TSL addon scenario');
     }
 }
@@ -181,7 +186,8 @@ const cases = [
     { kind: 'soft', mode: 'default' }, { kind: 'soft', mode: 'explicit' }, { kind: 'soft', mode: 'getters' },
     ...['default', 'partial', 'explicit'].map(mode => ({ kind: 'circle', mode })),
     ...['default', 'explicit'].map(mode => ({ kind: 'motionBlur', mode })),
-    ...['default', 'explicit', 'converted'].map(mode => ({ kind: 'lensDirt', mode }))
+    ...['default', 'explicit', 'converted'].map(mode => ({ kind: 'lensDirt', mode })),
+    ...['default', 'explicit', 'premultiplied', 'zero', 'converted'].map(mode => ({ kind: 'hashBlur', mode }))
 ];
 function normalizeLayoutNames(graphs) {
     const names = new Map();

@@ -230,9 +230,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 660,
+    "partial-unverified": 661,
     "vulkan-port-pending": 290,
-    "missing": 281,
+    "missing": 280,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -246,8 +246,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 281,
-        "partial-unverified": 195,
+        "missing": 280,
+        "partial-unverified": 196,
         "dependency-unverified": 20
       }
     }
@@ -614,7 +614,7 @@
       "path": "examples/jsm/tsl/display",
       "upstreamFiles": 49,
       "moduleCount": 49,
-      "modulesWithCppFiles": 5,
+      "modulesWithCppFiles": 6,
       "verifiedComplete": 0
     },
     {
@@ -34638,11 +34638,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "0446c8c9b418bab6d53279b79dd5c3525c7d9d0157c4f8636f6df42cda253d9e",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/tsl/display/hashBlur.h",
+      "implementation": "examples/jsm/tsl/display/hashBlur.cpp",
       "expectedHeader": "examples/jsm/tsl/display/hashBlur.h",
       "expectedImplementation": "examples/jsm/tsl/display/hashBlur.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "partial-static",
       "verification": {

@@ -39,6 +39,7 @@
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
 #include "tsl/display/MotionBlur.h"
 #include "tsl/display/Shape.h"
+#include "tsl/display/hashBlur.h"
 #include "tsl/display/lensDirt.h"
 #endif
 
@@ -298,10 +299,13 @@ void runDisplayAddons(bool validation) {
         renderer.render(textureScene(material), camera);
         return backend.readPixels();
     };
-    const auto texture = [&](unsigned width, unsigned height, const std::vector<RGB>& colors) {
+    const auto texture = [&](unsigned width, unsigned height, const std::vector<RGB>& colors,
+                             const std::vector<std::uint8_t>& alpha = {}) {
         require(colors.size() == width * height, "Invalid display texture fixture");
+        require(alpha.empty() || alpha.size() == colors.size(), "Invalid display texture alpha fixture");
         auto bytes = nativeGlobalBinding("Uint8Array").construct({colors.size() * 4});
         for (std::size_t i = 0; i < colors.size(); ++i) setTexel(bytes, i, colors[i]);
+        for (std::size_t i = 0; i < alpha.size(); ++i) bytes.set(JSValue(i * 4 + 3), alpha[i]);
         auto map = nativeDataTextureConstructor().construct({bytes, width, height});
         map.set("minFilter", NearestFilter);
         map.set("magFilter", NearestFilter);
@@ -326,6 +330,28 @@ void runDisplayAddons(bool validation) {
     // The initial sample plus the inclusive loop use offsets 0, 0, 0.25 and 0.5, divided by 3.
     expectPixel(motionPixels, 9, 24, {60, 20, 10}, "Motion blur starting in the red band", 1);
     expectPixel(motionPixels, 21, 24, {0, 40, 10}, "Motion blur starting in the green band", 1);
+
+    const auto hashBlur = nativeHashBlurBinding("hashBlur");
+    const auto redBlue = texture(2, 1, {red, blue}, {255, 0});
+    // Expose the sampled alpha in the blue readback channel of the opaque material.
+    const auto renderBlur = [&](const Args& args) {
+        const auto blurred = hashBlur.call({}, args);
+        return render(vec4.call({}, {blurred.get("rba"), 1}));
+    };
+    // The default displacement is at most 0.11 UV, well inside either half at these pixels.
+    const auto defaultBlur = renderBlur({redBlue});
+    expectPixel(defaultBlur, 6, 24, {255, 0, 255}, "Default hash blur preserves the opaque red texel");
+    expectPixel(defaultBlur, 41, 24, {0, 255, 0}, "Default hash blur preserves RGB in the transparent texel");
+
+    // With radius one, the two taps at 0 and pi clamp to opposite ends for every hash value.
+    const auto radius = nativeTSLBaseBinding("float").call({}, {1});
+    auto options = JSValue::object();
+    options.set("repeats", 2);
+    const auto straight = renderBlur({redBlue, radius, options});
+    expectPixel(straight, 24, 24, {128, 128, 128}, "Hash blur averages both texels and their alpha", 1);
+    options.set("premultipliedAlpha", true);
+    const auto premultiplied = renderBlur({redBlue, radius, options});
+    expectPixel(premultiplied, 24, 24, {255, 0, 128}, "Premultiplied hash blur excludes transparent blue", 1);
 
     // The top row of the quad samples row 1. The bottom row has no luminance.
     const auto luminance = texture(1, 2, {black, {128, 255, 64}});

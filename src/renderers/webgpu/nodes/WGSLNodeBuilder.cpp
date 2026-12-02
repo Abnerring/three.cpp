@@ -2,6 +2,7 @@
 
 #include "constants.h"
 #include "nodes/accessors/Camera.h"
+#include "nodes/code/CodeNode.h"
 #include "nodes/code/ExpressionNode.h"
 #include "nodes/core/NodeBuilder.h"
 #include "nodes/core/VarNode.h"
@@ -26,6 +27,30 @@ JSValue arg(const Args& args, std::size_t index, JSValue fallback = {}) {
 
 JSValue call(const JSValue& object, const char* member, const Args& args = {}) {
     return object.get(member).call(object, args);
+}
+
+JSValue moduloMethod(const JSValue& builder, const std::string& method) {
+    static constexpr std::pair<std::string_view, std::string_view> variants[] = {
+        {"mod_float", "f32"}, {"mod_vec2", "vec2f"}, {"mod_vec3", "vec3f"}, {"mod_vec4", "vec4f"}
+    };
+    static thread_local JSWeakValue helpers[4];
+    for (std::size_t i = 0; i < std::size(variants); ++i) {
+        if (variants[i].first != method) continue;
+        const auto name = "tsl_" + method;
+        auto helper = helpers[i].lock();
+        if (!helper || !helper->isObject()) {
+            const std::string type(variants[i].second);
+            const auto code = "fn " + name + "( x : " + type + ", y : " + type + " ) -> " + type +
+                " { return x - y * floor( x / y ); }";
+            helper = nativeCodeNodeConstructor().construct({code});
+            helper->retainForHeapLifetime();
+            helpers[i] = JSWeakValue(*helper);
+        }
+        call(*helper, "build", {builder});
+        call(builder, "addInclude", {*helper});
+        return name;
+    }
+    return {};
 }
 
 std::string typeName(std::string_view type) {
@@ -684,6 +709,14 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
     }
     if (method == "getMethod") {
         const auto name = a.toString();
+        const auto output = arg(args, 1, nullptr);
+        if (name == "mod" && !output.isNull()) {
+            const auto helper = moduloMethod(builder, name + "_" + output.toString());
+            if (!helper.isUndefined()) return helper;
+        } else if (name.starts_with("mod_")) {
+            const auto helper = moduloMethod(builder, name);
+            if (!helper.isUndefined()) return helper;
+        }
         static constexpr std::pair<std::string_view, std::string_view> names[] = {
             {"dFdx", "dpdx"}, {"dFdy", "dpdy"}, {"inversesqrt", "inverseSqrt"},
             {"faceforward", "faceForward"}, {"floatBitsToUint", "bitcast<u32>"},

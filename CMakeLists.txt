@@ -643,6 +643,7 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/tsl/display/MotionBlur.cpp
         examples/jsm/tsl/display/Sepia.cpp
         examples/jsm/tsl/display/Shape.cpp
+        examples/jsm/tsl/display/hashBlur.cpp
         examples/jsm/tsl/display/lensDirt.cpp
         examples/jsm/tsl/math/curlNoise.cpp
         examples/jsm/tsl/math/voronoiNoise.cpp

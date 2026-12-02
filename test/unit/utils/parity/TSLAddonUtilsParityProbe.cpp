@@ -10,6 +10,7 @@
 #include "textures/Texture.h"
 #include "tsl/display/MotionBlur.h"
 #include "tsl/display/Shape.h"
+#include "tsl/display/hashBlur.h"
 #include "tsl/display/lensDirt.h"
 #include "tsl/utils/GroundedSkybox.h"
 #include "tsl/utils/Raymarching.h"
@@ -268,6 +269,23 @@ JSValue displayEffect(const std::string& kind, const JSValue& mode) {
         module = nativeMotionBlurModule();
         args = {texture("source"), node("vec2", {.25, -.125})};
         if (mode.strictEquals("explicit")) args.push_back(node("int", {5}));
+    } else if (kind == "hashBlur") {
+        module = nativeHashBlurModule();
+        args = {mode.strictEquals("converted") ? node("vec4", {.1, .2, .3, .5}) :
+            texture("source", mode.strictEquals("explicit") ? coord : JSValue{})};
+        auto options = JSValue::object();
+        if (mode.strictEquals("explicit")) {
+            own(options, "repeats", node("float", {6}));
+            args.insert(args.end(), {node("float", {.375}), options});
+        } else if (mode.strictEquals("premultiplied")) {
+            own(options, "repeats", 4);
+            own(options, "premultipliedAlpha", true);
+            args.insert(args.end(), {JSValue{}, options});
+        } else if (mode.strictEquals("zero")) {
+            own(options, "repeats", 0);
+            own(options, "premultipliedAlpha", false);
+            args.insert(args.end(), {node("float", {0}), options});
+        }
     } else {
         module = nativeLensDirtModule();
         const auto source = mode.strictEquals("converted") ? node("vec4", {.1, .2, .3, 1}) :
@@ -283,13 +301,13 @@ JSValue displayEffect(const std::string& kind, const JSValue& mode) {
     auto out = JSValue::object();
     own(out, "invocation", invocation);
     own(out, "result", result);
-    if (kind == "motionBlur") {
+    if (kind == "motionBlur" || kind == "hashBlur") {
         const auto loop = find(result.get("nodes"), [](const JSValue& value) {
             return value.get("type").strictEquals("LoopNode");
-        }, "Motion blur loop missing");
+        }, "Blur loop missing");
         own(out, "body", stacked([&] {
             auto index = JSValue::object();
-            own(index, "i", node("int", {3}));
+            own(index, "i", node(kind == "hashBlur" ? "float" : "int", {3}));
             return invoke(loop.get("params").get("1").get("shaderNode"), "jsFunc")({index});
         }));
     }
@@ -302,7 +320,7 @@ JSValue evaluate(const JSValue& request) {
     if (kind.strictEquals("skybox")) return skybox(mode.strictEquals("small"));
     if (kind.strictEquals("raymarch")) return raymarch(mode.strictEquals("node"));
     if (kind.strictEquals("soft")) return soft(mode);
-    if (kind.strictEquals("circle") || kind.strictEquals("motionBlur") || kind.strictEquals("lensDirt"))
+    if (kind.strictEquals("circle") || kind.strictEquals("motionBlur") || kind.strictEquals("lensDirt") || kind.strictEquals("hashBlur"))
         return displayEffect(kind.toString(), mode);
     throw std::runtime_error("Unknown TSL addon scenario");
 }
