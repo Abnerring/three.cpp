@@ -1601,6 +1601,8 @@ void runDefaultFramebufferStencil(bool validation) {
     VulkanRendererParameters parameters{size, size, validation};
     parameters.stencil = true;
     WebGPURenderer renderer(parameters);
+    // Exercise the physical screen attachment directly.
+    renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
     await(renderer.init());
     auto& backend = renderer.vulkanBackend();
     require(!validation || backend.getInfo().validationEnabled, "Khronos validation layer was not enabled");
@@ -1740,7 +1742,7 @@ void runDefaultFramebufferStencil(bool validation) {
     expectScreen(yellow, green, "Automatic stencil-only clear preserves default color and depth");
 
     constexpr unsigned resizedWidth = 32, resizedHeight = 24;
-    backend.setSize(resizedWidth, resizedHeight);
+    renderer.setSize(resizedWidth, resizedHeight);
     require(backend.getWidth() == resizedWidth && backend.getHeight() == resizedHeight,
             "The default framebuffer must change size before testing the replacement attachment");
     call(copyTarget, "setSize", {resizedWidth, resizedHeight});
@@ -1939,8 +1941,7 @@ void runDepthModeChange(WebGPURenderer& renderer, const JSValue& camera, bool st
     const auto resizedCopy = depthCopy(12, forwardType);
     renderer.copyFramebufferToTexture(resizedCopy);
     renderer.setRenderTarget(nullptr);
-    renderer.clear(false, false, false); // Bind the canvas before resizing it through the native backend.
-    renderer.vulkanBackend().setSize(24, 24);
+    renderer.setSize(24, 24);
     renderer.setClearDepth(.625);
     renderer.clear();
     const auto screenCopy = depthCopy(24, forwardType);
@@ -1954,6 +1955,7 @@ void runReversedDefaultDepth(bool validation, bool stencil) {
     parameters.reversedDepthBuffer = true;
     parameters.stencil = stencil;
     WebGPURenderer renderer(parameters);
+    renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
     await(renderer.init());
     auto& backend = renderer.vulkanBackend();
     require(!validation || backend.getInfo().validationEnabled, "Khronos validation layer was not enabled");
@@ -2590,6 +2592,7 @@ void runFramebufferCopies(WebGPURenderer& renderer, const JSValue& camera) {
 
 void runColdDefaultFramebufferDepthCopy(bool validation) {
     WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
+    renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
     for (const auto clear : {&WebGPURenderer::clearColorAsync, &WebGPURenderer::clearDepthAsync,
                              &WebGPURenderer::clearStencilAsync}) {
         const auto promise = (renderer.*clear)();
@@ -2915,6 +2918,9 @@ void runSrgbTextureNode(WebGPURenderer& renderer, const JSValue& camera) {
 
 void run(bool validation) {
     WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
+    // These readbacks compare raw shader outputs and screen depth. Output
+    // conversion and blending in the intermediate are covered by RendererOutputTargetTests.
+    renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
     require(await(renderer.init()).strictEquals(renderer.object()), "init() did not resolve to the renderer");
     auto& backend = renderer.vulkanBackend();
     require(!validation || backend.getInfo().validationEnabled, "Khronos validation layer was not enabled");

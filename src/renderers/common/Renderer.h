@@ -37,6 +37,15 @@ class Renderer {
     JSValue clearStencilAsync();
     void setRenderTarget(JSValue target, std::uint32_t activeCubeFace = 0, std::uint32_t activeMipmapLevel = 0);
     JSValue getRenderTarget() const;
+    void setOutputRenderTarget(JSValue target);
+    JSValue getOutputRenderTarget() const;
+    bool isOutputTarget() const;
+    bool needsFrameBufferTarget() const;
+    JSValue getCanvasTarget() const;
+    void setCanvasTarget(JSValue target);
+    void setSize(double width, double height, bool updateStyle = true);
+    void setPixelRatio(double value = 1);
+    double getPixelRatio() const;
     std::uint32_t getActiveCubeFace() const;
     std::uint32_t getActiveMipmapLevel() const;
     Renderer& setMRT(JSValue mrt);

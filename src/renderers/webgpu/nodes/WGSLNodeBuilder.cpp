@@ -159,6 +159,9 @@ std::string_view requireTexture(const JSValue& builder, const JSValue& texture, 
     const auto dimension = textureDimension(texture);
     const bool renderTargetTexture = texture.get("isRenderTargetTexture").strictEquals(true);
     if (texture.get("isFramebufferTexture").strictEquals(true) && dimension == TextureDimension::TwoD) return {};
+    // The linear output buffer is a filterable rgba16float attachment. Like
+    // rgba8unorm, its sampled WGSL component type is f32.
+    if (renderTargetTexture && texture.get("type").strictEquals(HalfFloatType) && texture.get("format").strictEquals(RGBAFormat)) return {};
     if ((dimension != TextureDimension::TwoD && !renderTargetTexture) ||
         !texture.get("type").strictEquals(UnsignedByteType) || !texture.get("format").strictEquals(RGBAFormat))
         throw std::invalid_argument("WGSLNodeBuilder: expected RGBA8 for a sampled color texture");
@@ -502,7 +505,7 @@ JSValue dispatch(const JSValue& receiver, const Args& args, const Args& captures
         return "instanceIndex";
     }
     if (method == "getVertexIndex") return getBuiltin(builder, "vertex", "vertex_index", "vertexIndex", "u32");
-    if (method == "getFragCoord") return getBuiltin(builder, "fragment", "position", "fragCoord", "vec4<f32>");
+    if (method == "getFragCoord") return getBuiltin(builder, "fragment", "position", "fragCoord", "vec4<f32>").toString() + ".xy";
     if (method == "getFragDepth") return "output." + getBuiltin(builder, "output", "frag_depth", "depth", "f32").toString();
     if (method == "getFrontFacing") return getBuiltin(builder, "fragment", "front_facing", "frontFacing", "bool");
     if (method == "getOutputStructName") return "output";

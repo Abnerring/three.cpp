@@ -96,6 +96,7 @@ struct ManagedFramebufferStorage final:VulkanTextureCommands::FramebufferStorage
     std::map<std::uint32_t,Attachment> attachments;
     std::shared_ptr<GpuTarget> cached;
     std::vector<std::uint32_t> cachedOutputs;
+    bool nodeRenderTarget = false;
     explicit ManagedFramebufferStorage(const std::shared_ptr<Lifecycle>& token):lifecycle(token){}
     Impl& owner()const{const auto token=lifecycle.lock();if(!token||!token->owner)throw JSTypeError("Native framebuffer owner has been retired");return *token->owner;}
     void resetTarget(){
@@ -187,8 +188,8 @@ struct ManagedFramebufferStorage final:VulkanTextureCommands::FramebufferStorage
                 // These sized texture formats are not color-renderable in
                 // WebGL 2, even when Vulkan can attach the corresponding image.
                 if(format==VK_FORMAT_R8G8B8_SRGB||format==VK_FORMAT_R16G16B16_SFLOAT||format==VK_FORMAT_R32G32B32_SFLOAT)return 0x8cd6;
-                // Sampling alone does not enable floating color attachments.
-                if(!renderer.managedFloatColorEnabled&&(format==VK_FORMAT_R16_SFLOAT||format==VK_FORMAT_R16G16_SFLOAT||format==VK_FORMAT_R16G16B16A16_SFLOAT||
+                // WebGL requires EXT_color_buffer_float. WebGPU render targets use the device's per-format capabilities.
+                if(!nodeRenderTarget&&!renderer.managedFloatColorEnabled&&(format==VK_FORMAT_R16_SFLOAT||format==VK_FORMAT_R16G16_SFLOAT||format==VK_FORMAT_R16G16B16A16_SFLOAT||
                    format==VK_FORMAT_R32_SFLOAT||format==VK_FORMAT_R32G32_SFLOAT||format==VK_FORMAT_R32G32B32A32_SFLOAT||format==VK_FORMAT_B10G11R11_UFLOAT_PACK32))return 0x8cd6;
                 required=VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
                 for(const auto& other:colorImages)if(sameImage(other,image))return 0x8cdd;

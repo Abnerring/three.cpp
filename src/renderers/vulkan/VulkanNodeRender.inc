@@ -575,11 +575,17 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
         (explicitDepth ? reuseDepth && current->depthImage.strictEquals(depthData->depthImage) :
                          current->depthImage.isUndefined());
     const bool reuseColors = matchingColors;
+    const auto createFramebuffer = [&] {
+        const auto handle = nodeFramebufferCall(gl, "createFramebuffer");
+        const auto storage = std::static_pointer_cast<ManagedFramebufferStorage>(managedTextureCommands->framebufferStorage(handle));
+        storage->nodeRenderTarget = true;
+        return handle;
+    };
     NodeRenderTarget next;
     if (!cached) {
-        next.framebuffer = nodeFramebufferCall(gl, "createFramebuffer");
+        next.framebuffer = createFramebuffer();
         next.samples = samples;
-        if (samples > 1) next.multisampleFramebuffer = nodeFramebufferCall(gl, "createFramebuffer");
+        if (samples > 1) next.multisampleFramebuffer = createFramebuffer();
     }
     auto& entry = cached ? *current : next;
     JSValue selected = entry.drawFramebuffer();
@@ -752,9 +758,9 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
             if (const auto found = entry.subresourceFramebuffers.find(subresource); found != entry.subresourceFramebuffers.end()) {
                 selected = found->second.framebuffer;
             } else {
-                newLevel.framebuffer = nodeFramebufferCall(gl, "createFramebuffer");
+                newLevel.framebuffer = createFramebuffer();
                 selected = newLevel.framebuffer;
-                if (samples > 1) newLevel.resolveFramebuffer = nodeFramebufferCall(gl, "createFramebuffer");
+                if (samples > 1) newLevel.resolveFramebuffer = createFramebuffer();
                 nodeFramebufferCall(gl, "bindFramebuffer",
                     {framebuffer, samples > 1 ? newLevel.resolveFramebuffer : selected});
                 const auto outputs = attachColors(mip, face);

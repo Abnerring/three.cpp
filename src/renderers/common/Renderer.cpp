@@ -1,18 +1,30 @@
 #include "renderers/common/Renderer.h"
 
 #include "core/JSIterator.h"
+#include "core/JSMap.h"
 #include "core/JSPromise.h"
 #include "core/JSWeakMap.h"
 #include "core/NativeArray.h"
 #include "core/RenderTarget.h"
+#include "math/ColorManagement.h"
 #include "math/Frustum.h"
 #include "math/FrustumArray.h"
 #include "math/Matrix4.h"
+#include "math/Vector2.h"
 #include "math/Vector4.h"
+#include "materials/nodes/NodeMaterial.h"
+#include "nodes/accessors/TextureNode.h"
 #include "nodes/core/ContextNode.h"
 #include "nodes/core/NodeFrame.h"
+#include "nodes/core/UniformGroupNode.h"
+#include "nodes/core/UniformNode.h"
+#include "nodes/display/RenderOutputNode.h"
+#include "nodes/display/ScreenNode.h"
+#include "nodes/display/ToneMappingFunctions.h"
 #include "nodes/lighting/LightsNode.h"
+#include "renderers/common/CanvasTarget.h"
 #include "renderers/common/InspectorBase.h"
+#include "renderers/common/QuadMesh.h"
 #include "renderers/common/RenderLists.h"
 #include "renderers/common/RendererComputeProgram.h"
 #include "renderers/vulkan/VulkanCompute.h"
@@ -44,6 +56,70 @@ JSValue argument(const Args& args, std::size_t i, JSValue fallback = {}) {
 
 JSValue call(const JSValue& object, const char* method, const Args& args = {}) {
     return object.get(method).call(object, args);
+}
+
+JSValue frameBufferTarget(const JSValue& renderer, const Args&, const Args&) {
+    if (renderer.get("needsFrameBufferTarget").strictEquals(false)) return nullptr;
+
+    const auto size = call(renderer, "getDrawingBufferSize", {nativeVector2Constructor().construct()});
+    const auto output = renderer.get("_outputRenderTarget");
+    const auto destination = output.toBoolean() ? output : renderer.get("_canvasTarget");
+    auto cache = JSMap(renderer.get("_frameBufferTargets"));
+    auto buffer = cache.get(destination);
+    if (buffer.isUndefined()) {
+        auto options = JSValue::object();
+        options.set("depthBuffer", renderer.get("depth"));
+        options.set("stencilBuffer", renderer.get("stencil"));
+        options.set("type", renderer.get("_outputBufferType"));
+        options.set("format", RGBAFormat);
+        options.set("colorSpace", nativeColorManagement().get("workingColorSpace"));
+        options.set("generateMipmaps", false);
+        options.set("minFilter", LinearFilter);
+        options.set("magFilter", LinearFilter);
+        options.set("samples", renderer.get("samples"));
+        buffer = nativeRenderTargetConstructor().construct({size.get("width"), size.get("height"), options});
+        buffer.set("isPostProcessingRenderTarget", true);
+
+        auto holder = JSValue::object();
+        const auto dispose = JSValue::function(+[](const JSValue& destination, const Args&, const Args& captures) -> JSValue {
+            const auto& buffer = captures[0];
+            call(destination, "removeEventListener", {"dispose", captures[3].get("listener")});
+            call(buffer, "dispose");
+            JSMap(captures[1]).remove(destination);
+            auto quads = JSMap(captures[2]);
+            const auto data = quads.get(buffer);
+            if (!data.isUndefined()) {
+                call(data.get("quad").get("material"), "dispose");
+                quads.remove(buffer);
+            }
+            return {};
+        }, {buffer, cache.object(), renderer.get("_quadCache"), holder});
+        holder.set("listener", dispose);
+        call(destination, "addEventListener", {"dispose", dispose});
+        cache.set(destination, buffer);
+    }
+
+    const auto currentOutput = call(renderer, "getOutputRenderTarget");
+    buffer.set("depthBuffer", renderer.get("depth"));
+    buffer.set("stencilBuffer", renderer.get("stencil"));
+    if (currentOutput.isNull()) {
+        call(buffer, "setSize", {size.get("width"), size.get("height"), 1});
+    } else {
+        call(buffer, "setSize", {currentOutput.get("width"), currentOutput.get("height"), currentOutput.get("depth")});
+    }
+    const auto ratio = output.toBoolean() ? JSValue(1) : destination.get("_pixelRatio");
+    for (const auto& [field, canvasField] : {std::pair{"viewport", "_viewport"}, std::pair{"scissor", "_scissor"}}) {
+        auto rect = buffer.get(field);
+        call(rect, "copy", {destination.get(output.toBoolean() ? field : canvasField)});
+        call(rect, "multiplyScalar", {ratio});
+    }
+    buffer.set("scissorTest", destination.get(output.toBoolean() ? "scissorTest" : "_scissorTest"));
+    for (const auto* field : {"multiview", "useArrayDepthTexture", "_autoAllocateDepthBuffer"})
+        buffer.set(field, currentOutput.isNull() ? JSValue(false) : currentOutput.get(field));
+    for (const auto* field : {"resolveDepthBuffer", "resolveStencilBuffer", "storeMultisampledColorBuffer",
+                               "storeMultisampledDepthBuffer", "storeMultisampledStencilBuffer"})
+        buffer.set(field, currentOutput.isNull() ? JSValue(true) : currentOutput.get(field));
+    return buffer;
 }
 
 template <typename Function>
@@ -251,10 +327,22 @@ struct Renderer::State {
         const auto& target = selection.target;
         const bool reversedDepth = renderer.get("reversedDepthBuffer").strictEquals(true);
         VulkanNodeRender::setRenderTarget(*backend, target, selection.face, selection.mip, reversedDepth);
-        if (!target.isObject() && (renderer.get("depth").strictEquals(true) || renderer.get("stencil").strictEquals(true)))
-            VulkanNodeRender::updateScreenDepth(*backend, renderer.get("stencil").strictEquals(true),
-                reversedDepth, framebufferIndex(renderer.get("currentSamples")), copyingScreenDepth);
-        if (!target.isObject()) return;
+        if (!target.isObject()) {
+            const auto canvas = renderer.get("_canvasTarget");
+            const double ratio = canvas.get("_pixelRatio").toNumber();
+            const auto rectangle = [&](const char* field) {
+                const auto rect = canvas.get(field);
+                return Vector4(std::floor(rect.get("x").toNumber() * ratio), std::floor(rect.get("y").toNumber() * ratio),
+                    std::floor(rect.get("z").toNumber() * ratio), std::floor(rect.get("w").toNumber() * ratio));
+            };
+            backend->setViewport(rectangle("_viewport"));
+            backend->setScissor(rectangle("_scissor"));
+            backend->setScissorTest(canvas.get("_scissorTest").toBoolean());
+            if (renderer.get("depth").strictEquals(true) || renderer.get("stencil").strictEquals(true))
+                VulkanNodeRender::updateScreenDepth(*backend, renderer.get("stencil").strictEquals(true),
+                    reversedDepth, framebufferIndex(renderer.get("currentSamples")), copyingScreenDepth);
+            return;
+        }
 
         auto data = getRenderTargetData(target);
         if (data.get("onDispose").isCallable()) return;
@@ -342,7 +430,9 @@ struct Renderer::State {
     void clear(const JSValue& renderer, const Args& args) {
         if (!backend || !renderer.get("_initialized").strictEquals(true))
             throw std::logic_error("THREE.Renderer: .clear() called before the backend is initialized. Use \"await renderer.init();\" before using this method.");
-        const RenderTargetSelection selected{call(renderer, "getRenderTarget"), nullptr,
+        const auto explicitTarget = renderer.get("_renderTarget");
+        const auto clearTarget = explicitTarget.toBoolean() ? explicitTarget : call(renderer, "_getFrameBufferTarget");
+        const RenderTargetSelection selected{clearTarget, nullptr,
             framebufferIndex(call(renderer, "getActiveCubeFace")), framebufferIndex(call(renderer, "getActiveMipmapLevel"))};
         bindTarget(renderer, selected);
         const bool offscreen = selected.target.isObject();
@@ -355,6 +445,7 @@ struct Renderer::State {
             argument(args, 1, true).toBoolean() && (offscreen || renderer.get("depth").toBoolean()),
             argument(args, 2, true).toBoolean() && (offscreen || renderer.get("stencil").toBoolean()),
             clearColor, clearDepth, clearStencil);
+        if (offscreen && renderer.get("_renderTarget").isNull()) renderOutput(renderer, clearTarget);
     }
 
     void copyFramebufferToTexture(const JSValue& renderer, const JSValue& texture, const JSValue& rectangle) {
@@ -376,9 +467,11 @@ struct Renderer::State {
             dimension(area4 ? rectangle.get("z").toNumber() : image.get("width").toNumber()),
             dimension(area4 ? rectangle.get("w").toNumber() : image.get("height").toNumber())};
         const auto current = currentRenderContext;
-        const auto selected = call(renderer, "getRenderTarget");
-        const RenderTargetSelection target = current ? current->target : RenderTargetSelection{
-            selected, call(renderer, "getMRT"), 0, 0};
+        const auto target = [&]() -> RenderTargetSelection {
+            if (current) return current->target;
+            const auto selected = renderer.get("_renderTarget");
+            return {selected.toBoolean() ? selected : call(renderer, "_getFrameBufferTarget"), call(renderer, "getMRT"), 0, 0};
+        }();
         bindTarget(renderer, target, texture.get("isDepthTexture").strictEquals(true));
         const auto samples = renderer.get("currentSamples").toNumber() >= 4 ? 4u : 1u;
         auto copy = VulkanNodeRender::prepareFramebufferCopy(*backend, texture, target.target, area, samples);
@@ -418,6 +511,23 @@ struct Renderer::State {
                 }
                 auto nodes = JSValue::object();
                 nodes.set("nodeFrame", state->frame.object());
+                const auto layer = call(nativeUniformFactory().call({}, {0, "int"}), "setGroup", {nativeRenderGroup()});
+                nodes.set("setOutputLayerIndex", JSValue::function(+[](const JSValue&, const Args& args, const Args& c) -> JSValue {
+                    auto layer = c[0];
+                    layer.set("value", argument(args, 0));
+                    return {};
+                }, {layer}, "setOutputLayerIndex", 1));
+                nodes.set("getOutputCacheKey", JSValue::function(+[](const JSValue&, const Args&, const Args& c) -> JSValue {
+                    const auto& r = c[0];
+                    return r.get("toneMapping").toString() + "," + r.get("currentColorSpace").toString() + "," +
+                           r.get("xr").get("isPresenting").toString();
+                }, {renderer}, "getOutputCacheKey", 0));
+                nodes.set("getOutputNode", JSValue::function(+[](const JSValue&, const Args& args, const Args& c) -> JSValue {
+                    const auto texture = argument(args, 0);
+                    auto sample = nativeTextureNodeBinding("texture").call({}, {texture, nativeScreenNodeBinding("screenUV")});
+                    if (texture.get("isArrayTexture").toBoolean()) sample = call(sample, "depth", {c[1]});
+                    return nativeRenderOutputNodeBinding("renderOutput").call({}, {sample, c[0].get("toneMapping"), c[0].get("currentColorSpace")});
+                }, {renderer, layer}, "getOutputNode", 1));
                 renderer.set("_nodes", nodes);
                 renderer.set("_initialized", true);
             } catch (...) {
@@ -640,17 +750,78 @@ struct Renderer::State {
 #endif
     }
 
-    JSValue render(const JSValue& renderer, const JSValue& scene, JSValue camera) {
+    void renderOutput(JSValue renderer, const JSValue& target) {
+        const auto nodes = renderer.get("_nodes");
+        const auto key = call(nodes, "getOutputCacheKey");
+        auto quads = JSMap(renderer.get("_quadCache"));
+        auto data = quads.get(target);
+        if (data.isUndefined()) {
+            auto material = nativeNodeMaterialConstructor().construct();
+            auto quad = nativeQuadMeshConstructor().construct({material});
+            quad.set("name", "Output Color Transform");
+            material.set("name", "outputColorTransform");
+            material.set("fragmentNode", call(nodes, "getOutputNode", {target.get("texture")}));
+            data = JSValue::object();
+            data.set("quad", quad);
+            data.set("cacheKey", key);
+            quads.set(target, data);
+        } else if (!data.get("cacheKey").strictEquals(key)) {
+            auto material = data.get("quad").get("material");
+            material.set("fragmentNode", call(nodes, "getOutputNode", {target.get("texture")}));
+            material.set("needsUpdate", true);
+            data.set("cacheKey", key);
+        }
+
+        auto xr = renderer.get("xr");
+        const auto previousClear = renderer.get("autoClear"), previousXR = xr.get("enabled");
+        renderer.set("autoClear", false);
+        xr.set("enabled", false);
+        const auto quad = data.get("quad"), texture = target.get("texture");
+        const auto face = renderer.get("_activeCubeFace");
+        const bool array = texture.get("isArrayTexture").strictEquals(true) && texture.get("image").get("depth").toNumber() > 1;
+        const auto restore = [&] {
+            if (array) {
+                call(nodes, "setOutputLayerIndex", {0});
+                renderer.set("_activeCubeFace", face);
+            }
+            renderer.set("autoClear", previousClear);
+            xr.set("enabled", previousXR);
+        };
+        try {
+            if (array) {
+                const auto layers = texture.get("image").get("depth").toNumber();
+                for (unsigned layer = 0; layer < layers; ++layer) {
+                    call(nodes, "setOutputLayerIndex", {layer});
+                    renderer.set("_activeCubeFace", layer);
+                    render(renderer, quad, quad.get("camera"), false);
+                }
+            } else {
+                render(renderer, quad, quad.get("camera"), false);
+            }
+        } catch (...) {
+            restore();
+            throw;
+        }
+        restore();
+    }
+
+    JSValue render(JSValue renderer, const JSValue& scene, JSValue camera, bool useFrameBufferTarget = true) {
         if (renderer.get("_initialized").strictEquals(false))
             throw std::logic_error("THREE.Renderer: .render() called before the backend is initialized. Use \"await renderer.init();\" before rendering.");
         if (renderer.get("_isDeviceLost").strictEquals(true)) return {};
+        const auto buffer = useFrameBufferTarget ? call(renderer, "_getFrameBufferTarget") : JSValue(nullptr);
         struct Restore {
             State& state;
             RenderContext* renderContext;
             JSValue renderId, renderer, material, camera, object, scene, compute;
-            ~Restore() {
+            JSValue receiver, previousContext;
+            bool active = true;
+            void finish() {
+                if (!active) return;
+                active = false;
                 --state.renderDepth;
                 state.currentRenderContext = renderContext;
+                receiver.set("_currentRenderContext", previousContext);
                 state.frame.renderId = renderId;
                 state.frame.renderer = renderer;
                 state.frame.material = material;
@@ -659,14 +830,28 @@ struct Renderer::State {
                 state.frame.scene = scene;
                 state.frame.compute = compute;
             }
+            ~Restore() { finish(); }
         } restore{*this, currentRenderContext, frame.renderId, frame.renderer, frame.material, frame.camera, frame.objectReference,
-                  frame.scene, frame.compute};
+                  frame.scene, frame.compute, renderer, renderer.get("_currentRenderContext")};
         const auto depth = renderDepth++;
-        const RenderTargetSelection target{call(renderer, "getRenderTarget"), call(renderer, "getMRT"),
+        const auto explicitTarget = renderer.get("_renderTarget");
+        const auto outputTarget = explicitTarget.toBoolean() ? explicitTarget : renderer.get("_outputRenderTarget");
+        const RenderTargetSelection target{buffer.isNull() ? outputTarget : buffer, call(renderer, "getMRT"),
             framebufferIndex(renderer.get("_activeCubeFace")), framebufferIndex(renderer.get("_activeMipmapLevel"))};
         const auto xr = renderer.get("xr");
         const bool useXRCamera = xr.isObject() && xr.get("isPresenting").strictEquals(true) &&
             renderer.get("isOutputTarget").toBoolean();
+        struct TargetGuard {
+            JSValue renderer, previous, face, mip;
+            bool changed;
+            ~TargetGuard() {
+                if (!changed) return;
+                renderer.set("_renderTarget", previous);
+                renderer.set("_activeCubeFace", face);
+                renderer.set("_activeMipmapLevel", mip);
+            }
+        } targetGuard{renderer, explicitTarget, renderer.get("_activeCubeFace"), renderer.get("_activeMipmapLevel"), !buffer.isNull()};
+        if (!buffer.isNull()) call(renderer, "setRenderTarget", {buffer});
         if (target.target.isObject() && target.target.get("depthBuffer").strictEquals(true)) {
             auto data = getRenderTargetData(target.target);
             if (!data.get("depthInitialized").strictEquals(true)) {
@@ -691,6 +876,9 @@ struct Renderer::State {
         ViewState views;
         RenderContext context{target, views};
         currentRenderContext = &context;
+        auto managedContext = JSValue::object();
+        managedContext.set("renderTarget", target.target);
+        renderer.set("_currentRenderContext", managedContext);
         call(inspector, "beginRender", {timestamp, scene, camera, target.target});
         if (scene.get("matrixWorldAutoUpdate").strictEquals(true)) call(scene, "updateMatrixWorld");
         camera = call(renderer, "_updateCamera", {camera, useXRCamera});
@@ -736,6 +924,7 @@ struct Renderer::State {
             call(list, "sort", {renderer.get("_opaqueSort"), renderer.get("_transparentSort")});
 
         const auto background = sceneRef.get("background");
+        managedContext.set("fullscreenPass", scene.get("isQuadMesh").strictEquals(true));
         const bool backgroundColor = background.isObject() && background.get("isColor").strictEquals(true);
         bindTarget(renderer, target);
         const bool autoClear = renderer.get("autoClear").strictEquals(true) || backgroundColor;
@@ -828,8 +1017,12 @@ struct Renderer::State {
             bindTarget(renderer, target);
             VulkanNodeRender::finish(*backend, target.target, pass);
         }
-        currentRenderContext = restore.renderContext;
-        frame.renderId = restore.renderId;
+        restore.finish();
+        if (!buffer.isNull()) {
+            call(renderer, "setRenderTarget", {outputTarget, targetGuard.face, targetGuard.mip});
+            targetGuard.changed = false;
+            renderOutput(renderer, buffer);
+        }
         call(sceneRef, "onAfterRender", {renderer, scene, camera, target.target});
         call(inspector, "finishRender", {timestamp});
         return {};
@@ -1085,6 +1278,19 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     object_.set("_nodes", nullptr);
     object_.set("_samples", 0);
     object_.set("_renderTarget", nullptr);
+    object_.set("_outputRenderTarget", nullptr);
+    object_.set("_outputBufferType", HalfFloatType);
+    object_.set("_currentRenderContext", nullptr);
+    object_.set("_frameBufferTargets", createNativeMap());
+    object_.set("_quadCache", createNativeMap());
+    object_.set("_getFrameBufferTarget", JSValue::function(frameBufferTarget, {}, "_getFrameBufferTarget", 0));
+    auto element = JSValue::object();
+    element.set("width", backend ? backend->getWidth() : parameters.width);
+    element.set("height", backend ? backend->getHeight() : parameters.height);
+    element.set("style", JSValue::object());
+    auto canvas = nativeCanvasTargetConstructor().construct({element});
+    canvas.set("isDefaultCanvasTarget", true);
+    object_.set("_canvasTarget", canvas);
     object_.set("_mrt", nullptr);
     object_.set("_activeCubeFace", 0);
     object_.set("_activeMipmapLevel", 0);
@@ -1111,7 +1317,19 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     object_.set("outputColorSpace", SRGBColorSpace);
     object_.set("toneMapping", NoToneMapping);
     object_.set("toneMappingExposure", 1);
+    auto xr = JSValue::object();
+    xr.set("enabled", false);
+    xr.set("isPresenting", false);
+    object_.set("xr", xr);
     auto library = JSValue::object();
+    library.set("getToneMappingFunction", JSValue::function(+[](const JSValue&, const Args& args, const Args&) -> JSValue {
+        const auto mode = argument(args, 0);
+        for (const auto& [id, name] : {std::pair{LinearToneMapping, "linearToneMapping"},
+             {ReinhardToneMapping, "reinhardToneMapping"}, {CineonToneMapping, "cineonToneMapping"},
+             {ACESFilmicToneMapping, "acesFilmicToneMapping"}, {AgXToneMapping, "agxToneMapping"}, {NeutralToneMapping, "neutralToneMapping"}})
+            if (mode.strictEquals(id)) return nativeToneMappingFunctionsBinding(name);
+        return nullptr;
+    }, {}, "getToneMappingFunction", 1));
     library.set("fromMaterial", JSValue::function(+[](const JSValue&, const Args& args, const Args&) -> JSValue {
         const auto material = argument(args, 0);
         return material.isObject() && material.get("isNodeMaterial").toBoolean() ? material : JSValue(nullptr);
@@ -1135,6 +1353,31 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     object_.set("debug", debug);
     const auto weak = std::make_shared<State::Token>(state_);
     const auto token = JSValue::hostObject(weak, weak.get(), State::tokenType);
+    auto resize = JSValue::function(+[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+        const auto& renderer = captures[0];
+        const auto state = State::lock(captures[1]);
+        const auto size = call(renderer, "getDrawingBufferSize", {nativeVector2Constructor().construct()});
+        state->parameters.width = framebufferIndex(size.get("width"));
+        state->parameters.height = framebufferIndex(size.get("height"));
+        if (renderer.get("_initialized").toBoolean()) {
+            VulkanNodeRender::setRenderTarget(*state->backend, nullptr, 0, 0, renderer.get("reversedDepthBuffer").strictEquals(true));
+            state->backend->setSize(state->parameters.width, state->parameters.height);
+        }
+        return {};
+    }, {object_, token}, "_onCanvasTargetResize", 0);
+    object_.set("_onCanvasTargetResize", resize);
+    call(canvas, "addEventListener", {"resize", resize});
+    for (const auto& [name, arity] : {std::pair{"getPixelRatio", 0}, {"setPixelRatio", 0}, {"getDrawingBufferSize", 1},
+        {"setDrawingBufferSize", 3}, {"getSize", 1}, {"setSize", 2}, {"getViewport", 1}, {"setViewport", 4},
+        {"getScissor", 1}, {"setScissor", 4}, {"getScissorTest", 0}, {"setScissorTest", 1}}) {
+        object_.set(name, JSValue::function(+[](const JSValue& renderer, const Args& args, const Args& captures) -> JSValue {
+            const auto method = captures[0].toString();
+            const auto xr = renderer.get("xr");
+            if ((method == "setSize" || method == "setDrawingBufferSize") && xr.toBoolean() && xr.get("isPresenting").toBoolean())
+                return {};
+            return call(renderer.get("_canvasTarget"), method.c_str(), args);
+        }, {name}, name, arity));
+    }
     auto backendObject = JSValue::object();
     backendObject.set("isVulkanBackend", true);
     backendObject.setInternalSlot("VulkanBackend.textureSampleCount", JSValue::function(
@@ -1210,7 +1453,8 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     }
     for (const auto* name : {"init", "render", "compute", "computeAsync", "getArrayBufferAsync",
                              "setRenderTarget", "getRenderTarget", "getActiveCubeFace", "getActiveMipmapLevel", "hasCompatibility",
-                             "setMRT", "getMRT", "getCanvasTarget", "getDrawingBufferSize",
+                             "setMRT", "getMRT", "getCanvasTarget", "setCanvasTarget",
+                             "setOutputRenderTarget", "getOutputRenderTarget", "getOutputBufferType",
                              "copyFramebufferToTexture", "readRenderTargetPixelsAsync"}) {
         object_.set(name, JSValue::function(+[](const JSValue& renderer, const Args& args, const Args& c) -> JSValue {
             const auto method = c[1];
@@ -1223,12 +1467,22 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
             if (method.strictEquals("render"))
                 return state->render(renderer, argument(args, 0), argument(args, 1));
             if (method.strictEquals("getRenderTarget")) return renderer.get("_renderTarget");
-            if (method.strictEquals("getCanvasTarget")) return nullptr;
-            if (method.strictEquals("getDrawingBufferSize")) {
-                const auto result = argument(args, 0);
-                const auto width = state->backend ? state->backend->getWidth() : state->parameters.width;
-                const auto height = state->backend ? state->backend->getHeight() : state->parameters.height;
-                return call(result, "set", {width, height});
+            if (method.strictEquals("getCanvasTarget")) return renderer.get("_canvasTarget");
+            if (method.strictEquals("setCanvasTarget")) {
+                const auto listener = renderer.get("_onCanvasTargetResize");
+                call(renderer.get("_canvasTarget"), "removeEventListener", {"resize", listener});
+                auto receiver = renderer;
+                const auto canvas = argument(args, 0);
+                receiver.set("_canvasTarget", canvas);
+                call(canvas, "addEventListener", {"resize", listener});
+                return {};
+            }
+            if (method.strictEquals("getOutputBufferType")) return renderer.get("_outputBufferType");
+            if (method.strictEquals("getOutputRenderTarget")) return renderer.get("_outputRenderTarget");
+            if (method.strictEquals("setOutputRenderTarget")) {
+                auto receiver = renderer;
+                receiver.set("_outputRenderTarget", argument(args, 0));
+                return {};
             }
             if (method.strictEquals("getActiveCubeFace")) return renderer.get("_activeCubeFace");
             if (method.strictEquals("getActiveMipmapLevel")) return renderer.get("_activeMipmapLevel");
@@ -1272,17 +1526,30 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
             std::string_view(name) == "getArrayBufferAsync" || std::string_view(name) == "getDrawingBufferSize" ||
             std::string_view(name).starts_with("set") ? 1 : 0));
     }
-    for (const auto* name : {"currentColorSpace", "currentToneMapping", "currentSamples", "isOutputTarget"}) {
+    for (const auto* name : {"currentColorSpace", "currentToneMapping", "currentSamples", "samples", "isOutputTarget",
+                             "needsFrameBufferTarget", "domElement"}) {
         JSPropertyDescriptor descriptor;
         descriptor.getter = JSValue::function(+[](const JSValue& renderer, const Args&, const Args& c) -> JSValue {
-            const auto target = call(renderer, "getRenderTarget");
-            const bool output = target.isNull();
-            if (c[0].strictEquals("isOutputTarget")) return output;
-            if (c[0].strictEquals("currentSamples"))
-                return output ? renderer.get("_samples") : target.get("samples");
+            const auto target = renderer.get("_renderTarget");
+            if (c[0].strictEquals("domElement")) return renderer.get("_canvasTarget").get("domElement");
+            if (c[0].strictEquals("samples")) return renderer.get("_samples");
+            if (c[0].strictEquals("isOutputTarget")) return target.strictEquals(renderer.get("_outputRenderTarget")) || target.isNull();
+            if (c[0].strictEquals("needsFrameBufferTarget")) {
+                const bool toneMapping = !renderer.get("currentToneMapping").strictEquals(NoToneMapping);
+                const bool colorSpace = !renderer.get("currentColorSpace").strictEquals(nativeColorManagement().get("workingColorSpace"));
+                return toneMapping || colorSpace;
+            }
+            if (c[0].strictEquals("currentSamples")) {
+                if (!target.isNull()) return target.get("samples");
+                const auto context = renderer.get("_currentRenderContext");
+                if (renderer.get("needsFrameBufferTarget").toBoolean() ||
+                    (context.isObject() && context.get("fullscreenPass").strictEquals(true))) return 0;
+                return renderer.get("_samples");
+            }
+            const bool output = renderer.get("isOutputTarget").toBoolean();
             if (c[0].strictEquals("currentToneMapping"))
                 return output ? renderer.get("toneMapping") : JSValue(NoToneMapping);
-            return output ? renderer.get("outputColorSpace") : JSValue(LinearSRGBColorSpace);
+            return output ? renderer.get("outputColorSpace") : nativeColorManagement().get("workingColorSpace");
         }, {name});
         descriptor.configurable = true;
         object_.defineProperty(name, descriptor);
@@ -1336,6 +1603,15 @@ void Renderer::setRenderTarget(JSValue target, std::uint32_t activeCubeFace, std
 }
 
 JSValue Renderer::getRenderTarget() const { return call(object_, "getRenderTarget"); }
+void Renderer::setOutputRenderTarget(JSValue target) { call(object_, "setOutputRenderTarget", {target}); }
+JSValue Renderer::getOutputRenderTarget() const { return call(object_, "getOutputRenderTarget"); }
+bool Renderer::isOutputTarget() const { return object_.get("isOutputTarget").toBoolean(); }
+bool Renderer::needsFrameBufferTarget() const { return object_.get("needsFrameBufferTarget").toBoolean(); }
+JSValue Renderer::getCanvasTarget() const { return call(object_, "getCanvasTarget"); }
+void Renderer::setCanvasTarget(JSValue target) { call(object_, "setCanvasTarget", {target}); }
+void Renderer::setSize(double width, double height, bool updateStyle) { call(object_, "setSize", {width, height, updateStyle}); }
+void Renderer::setPixelRatio(double value) { call(object_, "setPixelRatio", {value}); }
+double Renderer::getPixelRatio() const { return call(object_, "getPixelRatio").toNumber(); }
 
 std::uint32_t Renderer::getActiveCubeFace() const { return framebufferIndex(call(object_, "getActiveCubeFace")); }
 std::uint32_t Renderer::getActiveMipmapLevel() const { return framebufferIndex(call(object_, "getActiveMipmapLevel")); }

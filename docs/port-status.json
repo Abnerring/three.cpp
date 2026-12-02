@@ -971,7 +971,7 @@
       "path": "src/renderers/common",
       "upstreamFiles": 58,
       "moduleCount": 58,
-      "modulesWithCppFiles": 27,
+      "modulesWithCppFiles": 28,
       "verifiedComplete": 0
     },
     {
@@ -14391,8 +14391,8 @@
       "scope": "src",
       "kind": "core",
       "upstreamSha256": "98be153e9df78e345aab7a55775dc4f0ffb80ed437f94d51c2cde32c109c719b",
-      "header": null,
-      "implementation": null,
+      "header": "src/renderers/common/CanvasTarget.h",
+      "implementation": "src/renderers/common/CanvasTarget.cpp",
       "expectedHeader": "src/renderers/common/CanvasTarget.h",
       "expectedImplementation": "src/renderers/common/CanvasTarget.cpp",
       "status": "vulkan-port-pending",
