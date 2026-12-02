@@ -1,4 +1,5 @@
 #include <constants.h>
+#include "cameras/ArrayCamera.h"
 #include "cameras/OrthographicCamera.h"
 #include "core/JSPromise.h"
 #include "core/RenderTarget.h"
@@ -184,6 +185,84 @@ JSValue awaitResult(const JSValue& promise) {
     return result.get("value");
 }
 
+std::array<int, 4> readPixel(WebGPURenderer& renderer, const JSValue& target, unsigned x, unsigned y,
+                             unsigned layer = 0) {
+    const auto pixel = awaitResult(renderer.readRenderTargetPixelsAsync(target, x, y, 1, 1, 0, layer));
+    expect(pixel.get("length"), 4, "Target readback size");
+    std::array<int, 4> actual;
+    for (unsigned i = 0; i < actual.size(); ++i) actual[i] = static_cast<int>(pixel.get(JSValue(i)).toNumber());
+    return actual;
+}
+
+void expectGray(const std::array<int, 4>& actual, int gray, const std::string& message) {
+    const std::array expected{gray, gray, gray, 255};
+    for (unsigned i = 0; i < actual.size(); ++i) {
+        if (std::abs(actual[i] - expected[i]) > 1) throw std::runtime_error(message +
+            " channel " + std::to_string(i) + " expected " + std::to_string(expected[i]) +
+            ", got " + std::to_string(actual[i]));
+    }
+}
+
+void runLayeredOutput(WebGPURenderer& renderer) {
+    constexpr unsigned extent = 12, layers = 3;
+    constexpr std::array grays{0.25, 0.5, 0.75};
+    constexpr std::array encoded{137, 188, 225};
+    auto options = JSValue::object();
+    options.set("depth", layers);
+    options.set("useArrayDepthTexture", true);
+    const auto target = nativeRenderTargetConstructor().construct({extent, extent, options});
+    const auto cameras = JSValue::array();
+    const auto scene = nativeSceneConstructor().construct();
+    const auto plane = nativePlaneGeometryConstructor().construct({2, 2});
+    const auto vec4 = nativeTSLBase().get("vec4");
+    for (unsigned layer = 0; layer < layers; ++layer) {
+        const auto view = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
+        call(view.get("position"), "set", {0, 0, 4});
+        call(view, "updateMatrixWorld");
+        call(view.get("layers"), "set", {layer});
+        call(cameras, "push", {view});
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        const auto gray = grays[layer];
+        material.set("fragmentNode", vec4.call({}, {gray, gray, gray, 1}));
+        const auto mesh = nativeMeshConstructor().construct({plane, material});
+        call(mesh.get("layers"), "set", {layer});
+        call(scene, "add", {mesh});
+    }
+    const auto camera = nativeArrayCameraConstructor().construct({cameras});
+    call(camera.get("layers"), "enableAll");
+
+    renderer.setOutputRenderTarget(target);
+    renderer.setRenderTarget(nullptr, 1);
+    const auto runtime = renderer.object();
+    const auto intermediate = call(runtime, "_getFrameBufferTarget");
+    expect(intermediate.get("texture").get("isArrayTexture"), true, "Intermediate has an array texture");
+    const auto quads = runtime.get("_quadCache");
+    const auto renderFrame = [&](unsigned rotation) {
+        renderer.render(scene, camera);
+        expect(renderer.getRenderTarget(), target, "Layered rendering restores the output destination");
+        expect(renderer.getActiveCubeFace(), 1, "Output loop restores the incoming middle layer");
+        for (unsigned layer = 0; layer < layers; ++layer) {
+            const auto actual = readPixel(renderer, target, extent / 2, extent / 2, layer);
+            expectGray(actual, encoded[(layer + rotation) % layers],
+                "Array output frame " + std::to_string(rotation + 1) + " layer " + std::to_string(layer));
+        }
+    };
+    renderFrame(0);
+    const auto entry = call(quads, "get", {intermediate});
+    const auto quad = entry.get("quad");
+    const auto fragment = quad.get("material").get("fragmentNode");
+    for (unsigned layer = 0; layer < layers; ++layer)
+        call(cameras.get(JSValue(layer)).get("layers"), "set", {(layer + 1) % layers});
+    renderFrame(1);
+    expect(call(runtime, "_getFrameBufferTarget"), intermediate, "Layered intermediate is reused");
+    expect(call(quads, "get", {intermediate}).get("quad"), quad, "All views and frames share the output quad");
+    expect(quad.get("material").get("fragmentNode"), fragment, "Layer selection reuses the output fragment node");
+    renderer.setRenderTarget(nullptr);
+    renderer.setOutputRenderTarget(nullptr);
+    call(target, "dispose");
+    expect(call(quads, "has", {intermediate}), false, "Disposing the layered destination evicts its output quad");
+}
+
 void runPixels(bool validation) {
     constexpr unsigned extent = 16;
     WebGPURenderer renderer(VulkanRendererParameters{extent, extent, validation});
@@ -212,16 +291,9 @@ void runPixels(bool validation) {
             const auto offset = (y * extent + x) * 4;
             for (unsigned i = 0; i < actual.size(); ++i) actual[i] = pixels[offset + i];
         } else {
-            const auto pixel = awaitResult(renderer.readRenderTargetPixelsAsync(target, x, y, 1, 1));
-            expect(pixel.get("length"), 4, "Target readback size");
-            for (unsigned i = 0; i < actual.size(); ++i) actual[i] = static_cast<int>(pixel.get(JSValue(i)).toNumber());
+            actual = readPixel(renderer, target, x, y);
         }
-        const std::array expected{gray, gray, gray, 255};
-        for (unsigned i = 0; i < actual.size(); ++i) {
-            if (std::abs(actual[i] - expected[i]) > 1) throw std::runtime_error(std::string(message) +
-                " channel " + std::to_string(i) + " expected " + std::to_string(expected[i]) +
-                ", got " + std::to_string(actual[i]));
-        }
+        expectGray(actual, gray, message);
     };
     const auto check = [&](const JSValue& target, int gray, const char* message) {
         checkAt(target, extent / 2, extent / 2, gray, message);
@@ -293,6 +365,8 @@ void runPixels(bool validation) {
     check(nullptr, 188, "First blended frame converts linear .5");
     renderer.render(transparentWhite, camera);
     check(nullptr, 225, "Second frame blends into retained linear color and converts .75");
+    renderer.object().set("autoClear", true);
+    runLayeredOutput(renderer);
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }
 }

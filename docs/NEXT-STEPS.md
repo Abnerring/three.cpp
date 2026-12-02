@@ -8,13 +8,13 @@
 | 范围 | missing | partial-unverified | 其他 |
 |---|---|---|---|
 | `src` | **0** | 465 | vulkan-port-pending 290 |
-| `examples/jsm` | **280** | 196 | dependency-unverified 20 |
+| `examples/jsm` | **279** | 197 | dependency-unverified 20 |
 
 上游固定为 `11738a9d55e502fb484cefffcea3a66dc44e9fe9`（`upstream.json`）；审计脚本**拒绝其他 commit**。
 
 四类合计 1,251 个模块；`partial-unverified` 表示已有对应代码，`vulkan-port-pending` 也可能已有部分实现。二者均不代表全功能通过，文件覆盖率不能换算成完成率。普通 src 的对应文件缺失数已为 0；Vulkan 分类内的渲染器主执行链及已有模块的完整行为验收仍待完成。
 
-从 11 月 6 日的 `a25f6376` 到 12 月 1 日的 `87ef49dd`，按同一上游版本统计，缺少对应文件的自有扩展由 322 个降至 284 个。12 月 3 日完成 `circle`、`motionBlur` 和 `lensDirt` 的原生 C++ 移植后，缺少对应文件的自有扩展降至 281 个，随后移植 hashBlur 后为 280 个。剩余最多的目录是 `examples/jsm/tsl`（58 个）、`inspector`（41 个）和 `loaders`（19 个）。自有扩展共 476 个，另有 20 个第三方依赖。Vulkan 的进度要结合 `docs/VALIDATION.md` 中的绘制、计算和像素验证记录来判断。
+从 11 月 6 日的 `a25f6376` 到 12 月 1 日的 `87ef49dd`，按同一上游版本统计，缺少对应文件的自有扩展由 322 个降至 284 个。12 月 3 日完成 `circle`、`motionBlur` 和 `lensDirt` 的原生 C++ 移植后，缺少对应文件的自有扩展降至 281 个，随后移植 hashBlur 和 boxBlur 后为 279 个。剩余最多的目录是 `examples/jsm/tsl`（57 个）、`inspector`（41 个）和 `loaders`（19 个）。自有扩展共 476 个，另有 20 个第三方依赖。Vulkan 的进度要结合 `docs/VALIDATION.md` 中的绘制、计算和像素验证记录来判断。
 
 ## 2. 一轮标准工作流
 

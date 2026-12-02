@@ -10,6 +10,7 @@
 #include "textures/Texture.h"
 #include "tsl/display/MotionBlur.h"
 #include "tsl/display/Shape.h"
+#include "tsl/display/boxBlur.h"
 #include "tsl/display/hashBlur.h"
 #include "tsl/display/lensDirt.h"
 #include "tsl/utils/GroundedSkybox.h"
@@ -269,6 +270,21 @@ JSValue displayEffect(const std::string& kind, const JSValue& mode) {
         module = nativeMotionBlurModule();
         args = {texture("source"), node("vec2", {.25, -.125})};
         if (mode.strictEquals("explicit")) args.push_back(node("int", {5}));
+    } else if (kind == "boxBlur") {
+        module = nativeBoxBlurModule();
+        args = {mode.strictEquals("converted") ? node("vec4", {.1, .2, .3, .5}) :
+            texture("source", mode.strictEquals("explicit") ? coord : JSValue{})};
+        auto options = JSValue::object();
+        if (mode.strictEquals("explicit")) {
+            own(options, "size", node("int", {2}));
+            own(options, "separation", node("int", {3}));
+        } else if (mode.strictEquals("premultiplied")) {
+            own(options, "premultipliedAlpha", true);
+        } else if (mode.strictEquals("zero")) {
+            own(options, "size", 0);
+            own(options, "separation", -2);
+        }
+        if (!options.keys().empty()) args.push_back(options);
     } else if (kind == "hashBlur") {
         module = nativeHashBlurModule();
         args = {mode.strictEquals("converted") ? node("vec4", {.1, .2, .3, .5}) :
@@ -301,15 +317,26 @@ JSValue displayEffect(const std::string& kind, const JSValue& mode) {
     auto out = JSValue::object();
     own(out, "invocation", invocation);
     own(out, "result", result);
-    if (kind == "motionBlur" || kind == "hashBlur") {
+    if (kind == "motionBlur" || kind == "hashBlur" || kind == "boxBlur") {
         const auto loop = find(result.get("nodes"), [](const JSValue& value) {
             return value.get("type").strictEquals("LoopNode");
         }, "Blur loop missing");
-        own(out, "body", stacked([&] {
+        const auto body = stacked([&] {
             auto index = JSValue::object();
             own(index, "i", node(kind == "hashBlur" ? "float" : "int", {3}));
             return invoke(loop.get("params").get("1").get("shaderNode"), "jsFunc")({index});
-        }));
+        });
+        own(out, "body", body);
+        if (kind == "boxBlur") {
+            const auto inner = find(body.get("nodes"), [](const JSValue& value) {
+                return value.get("type").strictEquals("LoopNode");
+            }, "Box blur inner loop missing");
+            own(out, "sample", stacked([&] {
+                auto index = JSValue::object();
+                own(index, "j", node("int", {-1}));
+                return invoke(inner.get("params").get("1").get("shaderNode"), "jsFunc")({index});
+            }));
+        }
     }
     return Graph(true)(out);
 }
@@ -320,7 +347,8 @@ JSValue evaluate(const JSValue& request) {
     if (kind.strictEquals("skybox")) return skybox(mode.strictEquals("small"));
     if (kind.strictEquals("raymarch")) return raymarch(mode.strictEquals("node"));
     if (kind.strictEquals("soft")) return soft(mode);
-    if (kind.strictEquals("circle") || kind.strictEquals("motionBlur") || kind.strictEquals("lensDirt") || kind.strictEquals("hashBlur"))
+    if (kind.strictEquals("circle") || kind.strictEquals("motionBlur") || kind.strictEquals("lensDirt") ||
+        kind.strictEquals("hashBlur") || kind.strictEquals("boxBlur"))
         return displayEffect(kind.toString(), mode);
     throw std::runtime_error("Unknown TSL addon scenario");
 }

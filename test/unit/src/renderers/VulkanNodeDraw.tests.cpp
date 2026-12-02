@@ -39,6 +39,7 @@
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
 #include "tsl/display/MotionBlur.h"
 #include "tsl/display/Shape.h"
+#include "tsl/display/boxBlur.h"
 #include "tsl/display/hashBlur.h"
 #include "tsl/display/lensDirt.h"
 #endif
@@ -352,6 +353,37 @@ void runDisplayAddons(bool validation) {
     options.set("premultipliedAlpha", true);
     const auto premultiplied = renderBlur({redBlue, radius, options});
     expectPixel(premultiplied, 24, 24, {255, 0, 128}, "Premultiplied hash blur excludes transparent blue", 1);
+
+    // One opaque red texel in a field of transparent blue is a known 2D impulse response.
+    std::vector<RGB> colors(15, blue);
+    std::vector<std::uint8_t> alpha(15, 0);
+    colors[7] = red;
+    alpha[7] = 255;
+    const auto impulse = texture(5, 3, colors, alpha);
+    const auto boxBlur = nativeBoxBlurBinding("boxBlur");
+    const auto renderBox = [&](const Args& args) {
+        const auto blurred = boxBlur.call({}, args);
+        return render(vec4.call({}, {blurred.get("rba"), 1}));
+    };
+    const auto box = renderBox({impulse});
+    expectPixel(box, 24, 24, {28, 227, 28}, "Default box blur averages nine texels", 1);
+    expectPixel(box, 14, 4, {28, 227, 28}, "Box blur includes the diagonal texel", 1);
+    expectPixel(box, 4, 24, {0, 255, 0}, "Texel two columns away falls outside the default kernel");
+    auto boxOptions = JSValue::object();
+    const auto integer = nativeTSLBaseBinding("int");
+    boxOptions.set("size", integer.call({}, {2}));
+    expectPixel(renderBox({impulse, boxOptions}), 24, 24, {10, 245, 10}, "Radius two averages 25 texels", 1);
+    boxOptions.set("size", integer.call({}, {1}));
+    boxOptions.set("separation", integer.call({}, {2}));
+    expectPixel(renderBox({impulse, boxOptions}), 4, 24, {28, 227, 28}, "Separation two reaches the central texel", 1);
+    boxOptions.set("separation", integer.call({}, {0}));
+    expectPixel(renderBox({impulse, boxOptions}), 14, 24, {28, 227, 28}, "Separation zero clamps to one", 1);
+    boxOptions.set("premultipliedAlpha", true);
+    const auto premultipliedBox = renderBox({impulse, boxOptions});
+    expectPixel(premultipliedBox, 24, 24, {255, 0, 28}, "Premultiplied box blur keeps the red contribution", 1);
+    expectPixel(premultipliedBox, 4, 24, black, "Premultiplied box blur handles zero total alpha");
+    boxOptions.set("size", 0);
+    expectPixel(renderBox({impulse, boxOptions}), 24, 24, {255, 0, 255}, "Zero radius samples only the central texel");
 
     // The top row of the quad samples row 1. The bottom row has no luminance.
     const auto luminance = texture(1, 2, {black, {128, 255, 64}});
