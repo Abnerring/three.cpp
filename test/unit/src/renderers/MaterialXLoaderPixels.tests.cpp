@@ -120,12 +120,16 @@ Image readTarget(WebGPURenderer& renderer, const JSValue& target) {
     return Image(bytes.begin(), bytes.end());
 }
 
-void checkArchivedTexture(WebGPURenderer& renderer, const JSValue& scene, const JSValue& camera, JSValue mesh) {
-    const auto fixture = std::filesystem::path(__FILE__).parent_path() / "fixtures/quadrants.mtlx.zip";
+JSValue archiveURL(const char* name) {
+    const auto fixture = std::filesystem::path(__FILE__).parent_path() / "fixtures" / name;
     std::ifstream file(fixture, std::ios::binary);
     if (!file) throw std::runtime_error("Could not open the MaterialX texture archive: " + fixture.string());
     const Image archive{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
-    const auto url = NativeBlobURL::create(Uint8Array(archive));
+    return NativeBlobURL::create(Uint8Array(archive));
+}
+
+void checkArchivedTexture(WebGPURenderer& renderer, const JSValue& scene, const JSValue& camera, JSValue mesh) {
+    const auto url = archiveURL("quadrants.mtlx.zip");
     LoadingManager manager;
     HDRLoader hdr(manager);
     manager.addHandler(createNativeRegExp("^blob:"), hdr.object());
@@ -150,6 +154,51 @@ void checkArchivedTexture(WebGPURenderer& renderer, const JSValue& scene, const 
     check(pixels, 9, 22, {255, 0, 0}, 1, "archived HDR lower left");
     check(pixels, 22, 22, {0, 255, 0}, 1, "archived HDR lower right");
     check(pixels, 1, 1, {0, 0, 0}, 0, "archived HDR exterior");
+    renderer.setRenderTarget(nullptr);
+    call(target, "dispose");
+}
+
+void checkArchivedRasterImages(WebGPURenderer& renderer, const JSValue& scene, const JSValue& camera, JSValue mesh) {
+    constexpr auto name = "raster-images.mtlx.zip";
+    const auto url = archiveURL(name);
+    LoadingManager manager;
+    // Serve the archive by its relative filename, just as in the browser reference.
+    // The embedded images keep the object URLs supplied by MaterialXLoader.
+    manager.setURLModifier(JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+        return args[0].strictEquals(captures[0]) ? captures[1] : args[0];
+    }, {name, url}));
+    MaterialXLoader loader(manager);
+    const auto result = awaitResult(loader.loadAsync(name));
+    NativeBlobURL::revoke(url);
+    if (result.get("log").length() != 0)
+        throw std::runtime_error("MaterialX PNG/JPEG load reported: " + result.get("log").toJSON().value().dump());
+    loader.dispose();
+
+    // Each alpha graph outputs the sampled alpha as gray, so even an opaque
+    // MeshBasicNodeMaterial exposes the decoder's alpha channel. JPEGColor uses
+    // the document's srgb_texture to lin_rec709 conversion.
+    struct MaterialSamples { const char* name; std::array<RGB, samples.size()> colors; int tolerance; };
+    constexpr MaterialSamples cases[] = {
+        {"PNGColor",  {{{215,65,145}, {57,131,221}, {69,160,131}, {170,35,95}, {45,195,120}}}, 1},
+        {"PNGAlpha",  {{{153,153,153}, {255,255,255}, {106,106,106}, {51,51,51}, {85,85,85}}}, 1},
+        {"JPEGColor", {{{11,34,142}, {173,111,11}, {37,90,35}, {156,10,25}, {14,116,41}}}, 2},
+        {"JPEGAlpha", {{{255,255,255}, {255,255,255}, {255,255,255}, {255,255,255}, {255,255,255}}}, 0}
+    };
+    const auto target = nativeRenderTargetConstructor().construct({extent, extent});
+    renderer.setRenderTarget(target);
+    for (const auto& entry : cases) {
+        const auto material = result.get("materials").get(entry.name);
+        if (!material.instanceOf(nativeMeshBasicNodeMaterialConstructor()))
+            throw std::runtime_error(std::string("Missing archived MaterialX material ") + entry.name);
+        mesh.set("material", material);
+        renderer.render(scene, camera);
+        const auto pixels = readTarget(renderer, target);
+        for (std::size_t i = 0; i < samples.size(); ++i) {
+            const auto [x,y] = samples[i];
+            check(pixels, x, y, entry.colors[i], entry.tolerance, entry.name);
+        }
+        check(pixels, 1, 1, {0, 0, 0}, 0, entry.name);
+    }
     renderer.setRenderTarget(nullptr);
     call(target, "dispose");
 }
@@ -180,6 +229,7 @@ void run(const std::filesystem::path& checkout, bool validation) {
     for (const auto& [x, y] : samples) check(basicPixels, x, y, {64, 128, 191}, 2, "nodegraph channel sum");
     check(basicPixels, 1, 1, pixel(background, 1, 1), 0, "nodegraph exterior");
     checkArchivedTexture(renderer, scene, camera, mesh);
+    checkArchivedRasterImages(renderer, scene, camera, mesh);
 
     // Without lighting the surface contributes black, so the two clear colors each
     // expose the 50% background contribution specified by the fixture.
@@ -227,7 +277,7 @@ void run(const std::filesystem::path& checkout, bool validation) {
     renderer.setRenderTarget(nullptr);
     call(target, "dispose");
     for (const auto& message : renderer.vulkanBackend().getValidationMessages()) throw std::runtime_error(message);
-    std::cout << "MaterialXLoader Vulkan pixels match node colors, archived HDR samples, opacity and ambient lighting.\n";
+    std::cout << "MaterialXLoader Vulkan pixels match node colors, archived HDR, PNG and JPEG samples, opacity and ambient lighting.\n";
 }
 }
 

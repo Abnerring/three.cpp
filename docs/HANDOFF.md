@@ -1,3 +1,9 @@
+# 2026-12-03 PNG/JPEG 纹理进入两条 Vulkan 渲染路径
+
+ImageLoader 和 ImageBitmapLoader 默认原生解码 PNG/JPEG。TextureLoader 在回调中嵌套加载时保留各次调用的纹理。MaterialXLoader 从归档加载 PNG/JPEG 后，可以释放归档再绘制材质。现代和传统 Vulkan 的像素对照及复测页面见 docs/VALIDATION.md。
+
+当前解码为同步实现，ICC 色彩转换和 ImageBitmap 缩放仍待补齐。下一步验证带纹理的物理材质在有方向的光源下的颜色和法线响应。本阶段改善已有模块的行为，官方扩展仍有 266 个缺少对应文件。
+
 # 2026-12-03 RGBShiftNode 的逐通道取样
 
 - RGBShiftNode 构造器和 rgbShift 工厂已移植。setup 捕获初始纹理和 UV，节点执行时读取 amount 和 angle。固定版差分和 Windows Vulkan 已核对红蓝通道沿相反方向偏移、绿色和透明度留在中心的行为。

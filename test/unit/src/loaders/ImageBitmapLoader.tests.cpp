@@ -2,14 +2,19 @@
 #include "core/JSValue.h"
 #include "loaders/Cache.h"
 #include "loaders/ImageBitmapLoader.h"
+#include "loaders/NativeImageDecoder.h"
+#include "loaders/NativeBlobURL.h"
+#include "NativeImageFixtures.h"
 #include <string>
 
 namespace {
 int decodeCount = 0;
 std::string lastOption;
+std::string lastColorConversion;
 JSValue record(const JSValue&, const std::vector<JSValue>& args, const std::vector<JSValue>&) {
     decodeCount += 1;
     lastOption = args.at(0).get("options").get("premultiplyAlpha").toString();
+    lastColorConversion = args.at(0).get("options").get("colorSpaceConversion").toString();
     auto bitmap = JSValue::object();
     bitmap.set("width", 2);
     bitmap.set("height", 3);
@@ -44,16 +49,74 @@ TEST_CASE("ImageBitmapLoader decodes once and serves the cache") {
     REQUIRE(lastOption == "none");
     auto replaced = JSValue::object();
     replaced.set("premultiplyAlpha", "premultiply");
+    replaced.set("colorSpaceConversion", "default");
     loader.setOptions(replaced);
     loader.load("second.png");       // a fresh url, so the decoder runs again with the new options
     REQUIRE(lastOption == "premultiply");
+    REQUIRE(lastColorConversion == "none");
+    REQUIRE(replaced.get("colorSpaceConversion").strictEquals("default"));
 }
 
 TEST_CASE("ImageBitmapLoader reports a failing decoder") {
     ImageBitmapLoader::setDecoder(JSValue::function(failing, {}, "failing", 1));
     ImageBitmapLoader loader;
     REQUIRE_THROWS_AS(loader.load("broken.png"), std::runtime_error);
-    // Without a decoder the loader refuses rather than pretending to decode.
+    // The default decoder reports a missing file.
     ImageBitmapLoader::setDecoder(JSValue());
     REQUIRE_THROWS_AS(loader.load("anything.png"), std::exception);
+}
+
+TEST_CASE("ImageBitmapLoader applies flipY and premultiplication to a PNG before caching", "[imagebitmaploader]") {
+    using namespace NativeImageFixtures;
+    NativeHost host;
+    ImageBitmapLoader loader;
+    const auto url = NativeBlobURL::create(pngBytes());
+    const auto straight = loader.load(url);
+    REQUIRE(straight.get("width").strictEquals(1));
+    REQUIRE(straight.get("height").strictEquals(2));
+    REQUIRE(straight.getInternalSlot(NativeImage::bitmapSlot).strictEquals(true));
+    REQUIRE(straight.getInternalSlot(NativeImage::premultipliedSlot).strictEquals(false));
+    REQUIRE(pixels(straight) == std::vector<std::uint8_t>{100,150,200,128, 80,60,40,0});
+    NativeBlobURL::revoke(url);
+    REQUIRE_THROWS_AS(loader.load(url), JSTypeError);
+
+    Cache.enabled = true;
+    auto options = JSValue::object();
+    options.set("imageOrientation", "flipY");
+    options.set("premultiplyAlpha", "premultiply");
+    loader.setOptions(options);
+    const auto converted = loader.load(pngURI);
+    REQUIRE(converted.getInternalSlot(NativeImage::premultipliedSlot).strictEquals(true));
+    REQUIRE(pixels(converted) == std::vector<std::uint8_t>{0,0,0,0, 50,75,100,128});
+    loader.setOptions(JSValue::object());
+    REQUIRE(loader.load(pngURI).strictEquals(converted));
+}
+
+TEST_CASE("ImageBitmapLoader accepts binary views from a configured image transport", "[imagebitmaploader]") {
+    using namespace NativeImageFixtures;
+    NativeHost host;
+    auto state = JSValue::object();
+    auto bytes = pngBytes();
+    Uint8Array storage(bytes.size() + 6);
+    storage.set(bytes, 3);
+    auto body = NativeArray_detail::wrap(storage.subarray(3, double(3 + bytes.size())));
+    FileLoader::setTransport(JSValue::function([](const JSValue&, const std::vector<JSValue>& args,
+                                                   const std::vector<JSValue>& captures) -> JSValue {
+        auto state = captures.at(0);
+        state.set("request", args.at(0));
+        auto response = JSValue::object();
+        response.set("status", 200);
+        response.set("body", captures.at(1));
+        return response;
+    }, {state, body}));
+    ImageBitmapLoader loader;
+    auto headers = JSValue::object();
+    headers.set("Accept", "image/png");
+    loader.setRequestHeader(headers).setCrossOrigin("use-credentials").setPath("https://example.invalid/");
+    auto image = loader.load("stripe.png");
+    const auto request = state.get("request");
+    REQUIRE(request.get("url").strictEquals("https://example.invalid/stripe.png"));
+    REQUIRE(request.get("headers").strictEquals(headers));
+    REQUIRE(request.get("credentials").strictEquals("include"));
+    REQUIRE(pixels(image) == std::vector<std::uint8_t>{100,150,200,128, 80,60,40,0});
 }

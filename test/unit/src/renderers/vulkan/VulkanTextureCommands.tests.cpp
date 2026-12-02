@@ -205,8 +205,8 @@ TEST_CASE("Vulkan texture upload reads native decoded image records", "[vulkan-t
         REQUIRE(upload.command.height == 2);
         REQUIRE(upload.command.unpack.alignment == 1);
         REQUIRE(upload.command.unpack.flipY);
-        REQUIRE(upload.command.unpack.premultiplyAlpha);
-        REQUIRE(numbers(upload.bytes) == std::vector<int>{1, 2, 3, 4, 5, 6, 7, 8});
+        REQUIRE_FALSE(upload.command.unpack.premultiplyAlpha);
+        REQUIRE(numbers(upload.bytes) == std::vector<int>{0, 0, 0, 4, 0, 0, 0, 8});
     }
     REQUIRE(call(fixture.gl, "getParameter", {0x0cf5}).strictEquals(8));
     REQUIRE(call(fixture.gl, "getError").strictEquals(0));

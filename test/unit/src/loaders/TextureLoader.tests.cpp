@@ -3,6 +3,7 @@
 #include "loaders/Cache.h"
 #include "loaders/ImageLoader.h"
 #include "loaders/TextureLoader.h"
+#include "textures/Texture.h"
 #include <string>
 #include <vector>
 
@@ -63,4 +64,37 @@ TEST_CASE("TextureLoader passes a decoder failure to onError and leaves the imag
     ImageLoader::setDecoder(JSValue{});
     Cache.enabled = false;
     Cache.clear();
+}
+
+TEST_CASE("Nested TextureLoader requests fill the texture returned to each caller", "[textureloader]") {
+    const auto state = JSValue::object();
+    const auto observer = [](JSValue state, const char* key) {
+        return JSValue::function([](const JSValue&, const Args& args, const Args& captured) -> JSValue {
+            auto state = captured[0];
+            state.set(captured[1], args.at(0));
+            return {};
+        }, {state, key});
+    };
+    const auto previousDecoder = ImageLoader::decoder();
+    struct RestoreDecoder { JSValue previous; ~RestoreDecoder() { ImageLoader::setDecoder(previous); } } restore{previousDecoder};
+    ImageLoader::setDecoder(JSValue::function([](const JSValue&, const Args& args, const Args& captured) -> JSValue {
+        const auto url = args.at(0).get("url");
+        if (url.strictEquals("outer-texture.png")) {
+            auto state = captured[0];
+            state.set("innerReturn", TextureLoader().load("inner-texture.png", captured[1]));
+        }
+        auto image = JSValue::object();
+        image.set("src", url);
+        return image;
+    }, {state, observer(state, "innerCallback")}));
+    const auto outer = TextureLoader().load("outer-texture.png", observer(state, "outerCallback"));
+    const auto inner = state.get("innerReturn");
+    REQUIRE(outer.instanceOf(nativeTextureConstructor()));
+    REQUIRE(outer.strictEquals(state.get("outerCallback")));
+    REQUIRE(inner.strictEquals(state.get("innerCallback")));
+    REQUIRE_FALSE(outer.strictEquals(inner));
+    REQUIRE(outer.get("image").get("src").strictEquals("outer-texture.png"));
+    REQUIRE(inner.get("image").get("src").strictEquals("inner-texture.png"));
+    REQUIRE(outer.get("source").get("version").strictEquals(1));
+    REQUIRE(inner.get("source").get("version").strictEquals(1));
 }

@@ -2,6 +2,7 @@
 #include "renderers/vulkan/VulkanBufferCommands.h"
 #include "core/NativeArray.h"
 #include "core/JSIterator.h"
+#include "loaders/NativeImageDecoder.h"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -335,6 +336,29 @@ JSValue storageCommand(const std::shared_ptr<State>& c,const Args& a,bool is3D){
     t->levels.clear();for(int i=0;i<levels;++i){const Level l{std::max(1,width>>i),std::max(1,height>>i),target==texture3D?std::max(1,depth>>i):depth,format};if(target==textureCube)for(auto f=firstFace;f<=lastFace;++f)t->levels[{f,i}]=l;else t->levels[{target,i}]=l;}
     t->immutable=true;++t->revision;return {};
 }
+void prepareImageSource(const JSValue& image, PixelStore& unpack, std::span<std::byte> pixels) {
+    if (image.getInternalSlot(NativeImage::bitmapSlot).toBoolean()) {
+        // ImageBitmap already carries the orientation and alpha representation chosen at decode.
+        unpack.flipY = false;
+        unpack.premultiplyAlpha = false;
+        return;
+    }
+    const bool sourcePremultiplied = image.getInternalSlot(NativeImage::premultipliedSlot).toBoolean();
+    const bool targetPremultiplied = unpack.premultiplyAlpha;
+    unpack.premultiplyAlpha = false;
+    if (sourcePremultiplied == targetPremultiplied) return;
+    for (std::size_t i = 0; i < pixels.size(); i += 4) {
+        const unsigned alpha = std::to_integer<unsigned>(pixels[i + 3]);
+        for (std::size_t c = 0; c < 3; ++c) {
+            const unsigned channel = std::to_integer<unsigned>(pixels[i + c]);
+            if (targetPremultiplied)
+                pixels[i + c] = std::byte((channel * alpha + 127) / 255);
+            else
+                pixels[i + c] = alpha ? std::byte(std::min(255u, (channel * 255 + alpha / 2) / alpha)) : std::byte{};
+        }
+    }
+}
+
 JSValue imageCommand(const std::shared_ptr<State>& c,const Args& a,bool is3D,bool sub){
     const std::size_t explicitCount=is3D?10:9;
     const bool imageSource = !is3D && a.size() == (sub ? 7u : 6u);
@@ -402,8 +426,7 @@ JSValue imageCommand(const std::shared_ptr<State>& c,const Args& a,bool is3D,boo
     std::vector<std::byte> bytes;
     auto unpack = c->unpack;
     if (imageSource) {
-        // Native image decoders return tightly packed RGBA8 rows. Flip and
-        // premultiply still apply when the storage converts the source pixels.
+        // Decoded image records contain tightly packed RGBA8 rows.
         unpack.alignment = 1;
         unpack.rowLength = 0;
         unpack.imageHeight = 0;
@@ -417,7 +440,9 @@ JSValue imageCommand(const std::shared_ptr<State>& c,const Args& a,bool is3D,boo
         if(source->type!=requiredType){c->error(invalidOperation);return {};}
         std::size_t first;if(!mulSize(std::size_t(sourceOffset),source->elementSize,first)||first>source->bytes){c->error(invalidOperation);return {};}
         const auto required=requiredBytes(unpack,width,height,depth,*pixelBytes);if(!required||*required>source->bytes-first){c->error(invalidOperation);return {};}
-        bytes=copyBytes(*source,first);}
+        bytes=copyBytes(*source,first);
+        if (imageSource) prepareImageSource(a[dataIndex], unpack, std::span(bytes).first(*required));
+    }
     revisionAvailable(*t);
     if(!sub){t->storage->allocate({target,internalFormat,level,1,width,height,depth,false});c->requireOpen();t->levels[{target,level}]={width,height,depth,internalFormat,type};++t->revision;}
     if(width==0||height==0||depth==0)return {};

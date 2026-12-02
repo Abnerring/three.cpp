@@ -102,6 +102,8 @@ add_library(threecpp
     src/extras/curves/EllipseCurve.cpp src/extras/curves/ArcCurve.cpp
     src/extras/curves/SplineCurve.cpp src/extras/curves/CatmullRomCurve3.cpp
 )
+include(cmake/NativeImages.cmake)
+threecpp_add_native_images(threecpp)
 target_sources(threecpp PRIVATE
     # Full native object-model source authorities and real prerequisite increments.
     src/core/JSFunction.cpp
@@ -656,9 +658,9 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/math/Octree.cpp
         examples/jsm/tsl/display/BleachBypass.cpp
         examples/jsm/tsl/display/DotScreenNode.cpp
+        examples/jsm/tsl/display/RGBShiftNode.cpp
         examples/jsm/tsl/display/MotionBlur.cpp
         examples/jsm/tsl/display/Sepia.cpp
-        examples/jsm/tsl/display/RGBShiftNode.cpp
         examples/jsm/tsl/display/Shape.cpp
         examples/jsm/tsl/display/boxBlur.cpp
         examples/jsm/tsl/display/hashBlur.cpp

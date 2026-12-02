@@ -5,8 +5,8 @@ JSValue nativeImageLoaderConstructor();
 
 // Port of src/loaders/ImageLoader.js at the pinned revision (see upstream.json).
 //
-// Upstream builds a DOM Image and sets its src; there is no DOM here. That host boundary is reduced
-// to one injectable module-level decoder, documented in docs/HANDOFF.md item 22: it receives
+// The default host decodes PNG and JPEG from files, data URIs, native object URLs or a FileLoader
+// transport. An optional module-level decoder overrides it and receives
 // {url, crossOrigin} and returns {width, height, data} where data is RGBA8 bytes, or throws.
 // Native object URLs also provide the encoded bytes in request.bytes. An
 // image record is the JS object {width, height, data, complete:true}, which is what the cache holds
@@ -18,7 +18,7 @@ JSValue nativeImageLoaderConstructor();
 // that crossOrigin is only set for urls that are not data URIs. onProgress is unsupported upstream
 // and is not consulted here either.
 //
-// The SVG path through document.createElementNS is not implemented and fails loudly.
+// Other image formats may be provided through setDecoder().
 class ImageLoader : public Loader {
   public:
     explicit ImageLoader(JSValue manager={});

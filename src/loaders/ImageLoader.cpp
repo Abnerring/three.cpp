@@ -2,6 +2,7 @@
 #include "loaders/Cache.h"
 #include "loaders/LoadingManager.h"
 #include "loaders/NativeBlobURL.h"
+#include "loaders/NativeImageDecoder.h"
 #include <map>
 #include <string>
 #include <vector>
@@ -71,8 +72,6 @@ JSValue ImageLoader::load(JSValue url,JSValue onLoad,JSValue onProgress,JSValue 
         return cached;
     }
     const auto decoder=decoderSlot();
-    if(decoder.isUndefined())
-        throw JSTypeError("THREE.ImageLoader: no decoder is configured; call ImageLoader::setDecoder before loading "+urlText);
     auto request=JSValue::object();
     request.set("url",url);
     const auto crossOrigin=self.get("crossOrigin");
@@ -81,9 +80,13 @@ JSValue ImageLoader::load(JSValue url,JSValue onLoad,JSValue onProgress,JSValue 
     JSValue created;
     try {
         if (NativeBlobURL::recognizes(urlText)) request.set("bytes", NativeBlobURL::read(url));
-        created=decoder.call(self,{request});
+        created=decoder.isUndefined() ? NativeImage::decode(self,request,false) : decoder.call(self,{request});
         created.set("complete",true);
     } catch(const std::exception& error) {
+        std::exception_ptr callbackFailure;
+        try {
+            if(!onError.isUndefined())onError.call(self,{JSValue(error.what())});
+        } catch (...) { callbackFailure=std::current_exception(); }
         Cache.remove(key);
         const auto waiting=pendingMap().find(urlText);
         if(waiting!=pendingMap().end()) {
@@ -93,7 +96,7 @@ JSValue ImageLoader::load(JSValue url,JSValue onLoad,JSValue onProgress,JSValue 
         }
         manager.itemError(url);
         manager.itemEnd(url);
-        if(!onError.isUndefined())onError.call(self,{JSValue(error.what())});
+        if(callbackFailure)std::rethrow_exception(callbackFailure);
         throw;
     }
     Cache.add(key,created);

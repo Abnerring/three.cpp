@@ -6,8 +6,11 @@
 #include "materials/MeshBasicMaterial.h"
 #include "objects/Mesh.h"
 #include "geometries/PlaneGeometry.h"
+#include "loaders/ImageBitmapLoader.h"
+#include "loaders/ImageLoader.h"
 #include "core/NativeArray.h"
 #include "core/JSJobs.h"
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <iostream>
@@ -79,6 +82,59 @@ void alphaAndPremultiply(bool enabled){
     auto premult=texture(bytes({255,0,0,128}));premult.set("premultiplyAlpha",true);w.material.set("map",premult);w.material.set("alphaMap",nullptr);w.material.set("alphaTest",0);w.material.set("transparent",false);w.material.set("needsUpdate",true);
     r.render(w.scene,w.view);expect(r,{128,0,0},"UNPACK_PREMULTIPLY_ALPHA_WEBGL transforms real uploaded bytes before opaque shading");validation(r);
 }
+void decodedImagePixelStore(bool enabled) {
+    // Two RGBA rows: (201,101,51,128) and (42,162,242,64). The upload bytes
+    // below were read from a WebGL2 framebuffer using the pinned loaders in Edge.
+    constexpr auto png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAYAAACZgbYn"
+                         "AAAAEklEQVR4nGM4mWrcwKC16JMDABNaA+C0XAVBAAAAAElFTkSuQmCC";
+    const auto image = ImageLoader().load(png);
+    ImageBitmapLoader loader;
+    const auto straightBitmap = loader.load(png);
+    auto options = JSValue::object();
+    options.set("imageOrientation", "flipY");
+    options.set("premultiplyAlpha", "premultiply");
+    loader.setOptions(options);
+    const auto flippedPremultipliedBitmap = loader.load(png);
+
+    using Rows = std::array<std::uint8_t, 8>;
+    constexpr Rows straight{201,101,51,128, 42,162,242,64};
+    constexpr Rows flipped{42,162,242,64, 201,101,51,128};
+    constexpr Rows premultiplied{101,51,26,128, 11,41,61,64};
+    constexpr Rows both{11,41,61,64, 101,51,26,128};
+    VulkanRenderer renderer({8, 8, enabled});
+    const auto gl = call(renderer.object(), "getContext");
+    const auto framebuffer = call(gl, "createFramebuffer");
+    call(gl, "bindFramebuffer", {0x8d40, framebuffer});
+    const auto verify = [&](const JSValue& source, bool flip, bool premultiply, const Rows& expected) {
+        call(gl, "pixelStorei", {0x9240, flip});
+        call(gl, "pixelStorei", {0x9241, premultiply});
+        for (const bool subImage : {false, true}) {
+            const auto texture = call(gl, "createTexture");
+            call(gl, "bindTexture", {0x0de1, texture});
+            if (subImage) {
+                call(gl, "texStorage2D", {0x0de1, 1, 0x8058, 1, 2});
+                call(gl, "texSubImage2D", {0x0de1, 0, 0, 0, 0x1908, 0x1401, source});
+            } else {
+                call(gl, "texImage2D", {0x0de1, 0, 0x8058, 0x1908, 0x1401, source});
+            }
+            call(gl, "framebufferTexture2D", {0x8d40, 0x8ce0, 0x0de1, texture, 0});
+            Uint8Array read(expected.size());
+            call(gl, "readPixels", {0, 0, 1, 2, 0x1908, 0x1401, NativeArray_detail::wrap(read)});
+            require(call(gl, "getError").strictEquals(0), "decoded image upload and readback succeed");
+            require(std::equal(expected.begin(), expected.end(), read.begin()), "uploaded RGBA rows match WebGL2");
+            call(gl, "deleteTexture", {texture});
+        }
+    };
+    verify(image, true, false, flipped);
+    verify(image, false, true, premultiplied);
+    for (const bool flags : {true, false}) {
+        verify(image, flags, flags, flags ? both : straight);
+        verify(straightBitmap, flags, flags, straight);
+        verify(flippedPremultipliedBitmap, flags, flags, both);
+    }
+    call(gl, "deleteFramebuffer", {framebuffer});
+    validation(renderer);
+}
 void generatedMipmaps(bool enabled){
     VulkanRenderer r({64,64,enabled});linear(r);auto t=texture(bytes({255,0,0,255,0,0,255,255,0,0,255,255,255,0,0,255}),2,2);
     t.set("generateMipmaps",true);t.set("minFilter",LinearMipmapLinearFilter);t.set("wrapS",RepeatWrapping);t.set("wrapT",RepeatWrapping);call(t.get("repeat"),"set",{128,128});World w(t);
@@ -117,7 +173,7 @@ void mutableOddMipGpu(bool enabled){
 }
 int main(int argc,char** argv){
     bool enabled=false;for(int i=1;i<argc;++i)if(std::string(argv[i])=="--validation")enabled=true;
-    try{versionAndDisposal(enabled);partialRowsAndFlip(enabled);formatsAndUnpack(enabled);alphaAndPremultiply(enabled);generatedMipmaps(enabled);recordedImageLifetime(enabled);mutableOddMipGpu(enabled);endJSJob();
+    try{versionAndDisposal(enabled);partialRowsAndFlip(enabled);formatsAndUnpack(enabled);alphaAndPremultiply(enabled);decodedImagePixelStore(enabled);generatedMipmaps(enabled);recordedImageLifetime(enabled);mutableOddMipGpu(enabled);endJSJob();
         std::cout<<"Vulkan managed textures: "<<assertions<<" assertions passed"<<'\n';return 0;
     }catch(const std::exception& error){std::cerr<<"Vulkan managed textures failure: "<<error.what()<<'\n';return 1;}
 }

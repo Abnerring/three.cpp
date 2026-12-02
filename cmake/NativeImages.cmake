@@ -1,0 +1,18 @@
+include(FetchContent)
+
+function(threecpp_add_native_images target)
+    set(THREECPP_STB_ARCHIVE "" CACHE FILEPATH "Local copy of the pinned stb archive for offline builds")
+    if(THREECPP_STB_ARCHIVE)
+        set(archive "${THREECPP_STB_ARCHIVE}")
+    else()
+        set(archive "https://codeload.github.com/nothings/stb/tar.gz/6b5799bae8a1fe3792691ef4b72ae26434c3e799")
+    endif()
+    if(POLICY CMP0135)
+        cmake_policy(SET CMP0135 NEW)
+    endif()
+    FetchContent_Declare(threecpp_stb URL "${archive}"
+        URL_HASH SHA256=87e9ecd2d2e0cb8fa35bf5a93ea6ca3999595ea4f0a4738ed1aac0a34cbd4da9)
+    FetchContent_MakeAvailable(threecpp_stb)
+    set_property(SOURCE src/loaders/NativeImageDecoder.cpp APPEND PROPERTY INCLUDE_DIRECTORIES "${threecpp_stb_SOURCE_DIR}")
+    target_sources(${target} PRIVATE src/loaders/NativeImageDecoder.cpp)
+endfunction()

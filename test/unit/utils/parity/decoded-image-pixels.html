@@ -1,0 +1,69 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>three.js decoded image pixel reference</title>
+<!-- Serve this page with the pinned three.js checkout as the HTTP root. -->
+<script type="importmap">
+{"imports":{"three":"/build/three.webgpu.js","three/webgpu":"/build/three.webgpu.js","three/tsl":"/build/three.tsl.js"}}
+</script>
+<pre id="result"></pre>
+<script type="module">
+import { FloatType, HalfFloatType, ImageBitmapLoader, LinearSRGBColorSpace, NearestFilter, Texture, TextureLoader, UnsignedByteType, Mesh, MeshBasicNodeMaterial, OrthographicCamera, PlaneGeometry,
+    RenderTarget, Scene, WebGPURenderer } from 'three/webgpu';
+import { texture, vec4 } from 'three/tsl';
+
+const output = document.querySelector('#result');
+try {
+    const renderer = new WebGPURenderer();
+    await renderer.init();
+    if (!renderer.backend.isWebGPUBackend) throw new Error('WebGPU backend required');
+    renderer.setSize(48, 48);
+    renderer.outputColorSpace = LinearSRGBColorSpace;
+    const scene = new Scene();
+    const camera = new OrthographicCamera(-1, 1, 1, -1, .1, 10);
+    camera.position.set(.1, 0, 3);
+    const material = new MeshBasicNodeMaterial();
+    const mesh = new Mesh(new PlaneGeometry(2, 2), material);
+    mesh.position.x = .1;
+    scene.add(mesh);
+    const target = new RenderTarget(48, 48);
+    renderer.setRenderTarget(target);
+    const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAYAAACZgbYnAAAAEklEQVR4nGP4UGETysAQNW0VABLAA5RnuCboAAAAAElFTkSuQmCC";
+    const results = [];
+    async function checkImage(map) {
+        map.magFilter = map.minFilter = NearestFilter;
+        map.needsUpdate = true;
+        material.fragmentNode = vec4(texture(map).rga, 1);
+        material.needsUpdate = true;
+        renderer.render(scene, camera);
+        const values = [];
+        for (const y of [8, 40]) {
+            const rgba = await renderer.readRenderTargetPixelsAsync(target, 24, y, 1, 1);
+            values.push(Array.from(rgba.slice(0, 3)));
+        }
+        results.push(values);
+    }
+    const photo = await new TextureLoader().loadAsync(png);
+    await checkImage(photo);
+    photo.premultiplyAlpha = true;
+    await checkImage(photo);
+    const bitmap = await new ImageBitmapLoader()
+        .setOptions({imageOrientation: 'flipY', premultiplyAlpha: 'premultiply'}).loadAsync(png);
+    for (const type of [UnsignedByteType, HalfFloatType, FloatType]) {
+        const map = new Texture(bitmap);
+        map.type = type;
+        map.flipY = false;
+        await checkImage(map);
+        map.flipY = true;
+        map.premultiplyAlpha = true;
+        await checkImage(map);
+        map.dispose();
+    }
+    bitmap.close();
+    photo.dispose();
+    target.dispose();
+    await renderer.dispose();
+    output.textContent = JSON.stringify(results);
+} catch (error) {
+    output.textContent = error.stack || String(error);
+}
+</script>

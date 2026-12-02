@@ -35,16 +35,19 @@
 #include "renderers/vulkan/VulkanNodeRender.h"
 #include "renderers/webgpu/WebGPURenderer.h"
 #include "scenes/Scene.h"
+#include "loaders/ImageBitmapLoader.h"
+#include "loaders/TextureLoader.h"
+#include "textures/Texture.h"
 #include "textures/DataTexture.h"
 #include "textures/DepthTexture.h"
 #include "textures/FramebufferTexture.h"
 #include "utils.h"
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
 #include "tsl/display/DotScreenNode.h"
+#include "tsl/display/RGBShiftNode.h"
 #include "tsl/display/MotionBlur.h"
 #include "tsl/display/Shape.h"
 #include "tsl/display/boxBlur.h"
-#include "tsl/display/RGBShiftNode.h"
 #include "tsl/display/hashBlur.h"
 #include "tsl/display/lensDirt.h"
 #endif
@@ -54,10 +57,10 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <numbers>
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <numbers>
 #include <thread>
 #include <vector>
 
@@ -361,9 +364,6 @@ void runDisplayAddons(bool validation) {
     expectPixel(rotated, 31, 29, {255, 255, 89}, "Rotated bright dot", 1);
     expectPixel(dotPixels({color, 0, 0}), 18, 32, {51, 51, 89}, "Zero scale leaves average input luminance", 1);
 
-    const auto band = texture(4, 1, {{90, 0, 0}, {0, 60, 0}, {0, 0, 30}, black});
-    const auto velocity = nativeTSLBaseBinding("vec2").call({}, {0.5, 0});
-    const auto samples = nativeTSLBaseBinding("int").call({}, {3});
     // rgb-shift-pixels.html samples a 3 x 3 texture with distinct R, G, B and alpha at every texel.
     std::vector<RGB> channelColors;
     std::vector<std::uint8_t> channelAlpha;
@@ -396,6 +396,9 @@ void runDisplayAddons(bool validation) {
     expectPixel(defaultShift, 38, 40, {90, 103, 165}, "RGB shift honors custom UV across the quad");
     expectPixel(renderShift({fixedUV(.85, .15), 0, 1}), 24, 24, {50, 102, 180}, "Zero RGB shift");
 
+    const auto band = texture(4, 1, {{90, 0, 0}, {0, 60, 0}, {0, 0, 30}, black});
+    const auto velocity = nativeTSLBaseBinding("vec2").call({}, {0.5, 0});
+    const auto samples = nativeTSLBaseBinding("int").call({}, {3});
     const auto motion = nativeMotionBlurBinding("motionBlur").call({}, {band, velocity, samples});
     const auto motionPixels = render(motion);
     // The initial sample plus the inclusive loop use offsets 0, 0, 0.25 and 0.5, divided by 3.
@@ -469,6 +472,43 @@ void runDisplayAddons(bool validation) {
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }
 #endif
+
+void runDecodedTextures(WebGPURenderer& renderer, const JSValue& camera) {
+    // The PNG has a top row of (240,120,60,85) and a bottom row of (0,90,150,170).
+    constexpr auto png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAYAAACZgbYnAAAAEklEQVR4nGP4UGETysAQNW0VABLAA5RnuCboAAAAAElFTkSuQmCC";
+    const auto checkImage = [&](JSValue map, RGB top, RGB bottom, const char* label) {
+        map.set("magFilter", NearestFilter);
+        map.set("minFilter", NearestFilter);
+        map.set("needsUpdate", true);
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        const auto sampled = nativeTextureNodeBinding("texture").call({}, {map});
+        material.set("fragmentNode", nativeTSLBaseBinding("vec4").call({}, {sampled.get("rga"), 1}));
+        renderer.render(textureScene(material), camera);
+        const auto pixels = renderer.vulkanBackend().readPixels();
+        expectPixel(pixels, 24, 8, top, label, 1);
+        expectPixel(pixels, 24, 40, bottom, label, 1);
+    };
+    auto photo = TextureLoader().load(png);
+    checkImage(photo, {240,120,85}, {0,90,170}, "TextureLoader PNG orientation and alpha");
+    photo.set("premultiplyAlpha", true);
+    checkImage(photo, {80,40,85}, {0,60,170}, "TextureLoader PNG premultiplied upload");
+
+    auto options = JSValue::object();
+    options.set("imageOrientation", "flipY");
+    options.set("premultiplyAlpha", "premultiply");
+    ImageBitmapLoader bitmap;
+    bitmap.setOptions(options);
+    const auto image = bitmap.load(png);
+    for (const auto type : {UnsignedByteType, HalfFloatType, FloatType}) {
+        auto map = nativeTextureConstructor().construct({image});
+        map.set("type", type);
+        map.set("flipY", false);
+        checkImage(map, {240,120,85}, {0,90,170}, "Premultiplied bitmap to straight texture");
+        map.set("flipY", true);
+        map.set("premultiplyAlpha", true);
+        checkImage(map, {0,60,170}, {80,40,85}, "Bitmap and texture transforms compose");
+    }
+}
 
 void runTextureMap(WebGPURenderer& renderer, const JSValue& camera) {
     const auto bytes = nativeGlobalBinding("Uint8Array").construct({16});
@@ -3168,6 +3208,7 @@ void run(bool validation) {
     runCustomSort(renderer, camera);
     runPositionNode(renderer, camera);
     runArrayCamera(renderer, camera);
+    runDecodedTextures(renderer, camera);
     runTextureMap(renderer, camera);
     runTextureLoad(renderer, camera);
     runSampledDataFormats(renderer, camera);

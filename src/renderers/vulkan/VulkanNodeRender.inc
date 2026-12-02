@@ -1376,11 +1376,57 @@ TextureUpload nodeDataUpload(const JSValue& image, const TextureConfig& config, 
     return {level, width, height, std::move(pixels)};
 }
 
+// WebGPU's copyExternalImageToTexture converts decoded RGBA into the requested
+// destination alpha representation. DataTexture uploads above copy the raw view.
+TextureUpload nodeExternalImageUpload(const JSValue& image, const TextureConfig& config,
+                                      std::uint32_t level, bool flipY, bool premultiply) {
+    const auto width = nodeTextureDimension(image.get("width"), maxTextureSize);
+    const auto height = nodeTextureDimension(image.get("height"), maxTextureSize);
+    if (level >= config.levels || width > std::max(1u, config.width >> level) ||
+        height > std::max(1u, config.height >> level))
+        throw std::out_of_range("Decoded image exceeds its allocated Vulkan mip level");
+    const auto rgba = NativeArray_detail::unwrap(image.get("data"));
+    const auto raw = std::visit([](const auto& view) -> Uint8Array {
+        using T = std::decay_t<decltype(view)>;
+        if constexpr (std::is_same_v<T, Uint8Array> || std::is_same_v<T, Uint8ClampedArray>)
+            return Uint8Array(view.buffer, double(std::size_t(view.byteOffset)), double(std::size_t(view.byteLength)));
+        else
+            throw JSTypeError("Decoded image must provide an RGBA8 pixel view");
+    }, rgba.storage());
+    if (raw.size() / 4 / width < height)
+        throw std::out_of_range("Decoded image pixel view is shorter than its dimensions");
+    const bool sourcePremultiplied = image.getInternalSlot(NativeImage::premultipliedSlot).strictEquals(true);
+    const auto pixelSize = config.components * config.componentBytes;
+    std::vector<std::byte> data(std::size_t(width) * height * pixelSize);
+    for (std::uint32_t y = 0; y < height; ++y) {
+        const auto sourceRow = std::size_t(flipY ? height - 1 - y : y) * width;
+        for (std::uint32_t x = 0; x < width; ++x) {
+            const auto source = (sourceRow + x) * 4;
+            const float alpha = float(raw[source + 3]) / 255.f;
+            auto dest = data.data() + (std::size_t(y) * width + x) * pixelSize;
+            for (std::uint32_t c = 0; c < config.components; ++c) {
+                float channel = float(raw[source + c]) / 255.f;
+                if (c < 3 && sourcePremultiplied != premultiply)
+                    channel = premultiply ? channel * alpha : alpha > 0 ? std::min(1.f, channel / alpha) : 0.f;
+                if (config.type == UnsignedByteType) {
+                    dest[c] = std::byte(std::lround(channel * 255.f));
+                } else if (config.type == HalfFloatType) {
+                    const auto half = textureHalfFloat(channel);
+                    std::memcpy(dest + c * sizeof(half), &half, sizeof(half));
+                } else {
+                    std::memcpy(dest + c * sizeof(channel), &channel, sizeof(channel));
+                }
+            }
+        }
+    }
+    return {level, width, height, std::move(data)};
+}
+
 TextureRef nodeDataTextureImage(const JSValue& texture, NodeDataTexture& entry) {
     const auto version = texture.get("version").toNumber();
     if (entry.image && entry.version == version) return entry.image;
     const auto image = texture.get("image");
-    if (version <= 0 || image.isUndefined() || image.get("complete").strictEquals(false)) {
+    if (version <= 0 || image.isNull() || image.isUndefined() || image.get("complete").strictEquals(false)) {
         if (!entry.image) {
             const auto config = managedTextureFormat(nodeColorTextureFormat(texture));
             auto& fallback = nodeDefaultImages[config.format];
@@ -1408,9 +1454,15 @@ TextureRef nodeDataTextureImage(const JSValue& texture, NodeDataTexture& entry) 
     std::vector<TextureUpload> uploads;
     if (ready) {
         const bool flipY = texture.get("flipY").strictEquals(true);
-        if (!mipCount) uploads.push_back(nodeDataUpload(image, config, 0, flipY));
+        const bool raw = texture.get("isDataTexture").strictEquals(true);
+        const bool premultiply = texture.get("premultiplyAlpha").strictEquals(true);
+        const auto upload = [&](const JSValue& source, std::uint32_t level) {
+            uploads.push_back(raw ? nodeDataUpload(source, config, level, flipY)
+                                  : nodeExternalImageUpload(source, config, level, flipY, premultiply));
+        };
+        if (!mipCount) upload(image, 0);
         for (std::uint32_t level = 0; level < mipCount; ++level)
-            uploads.push_back(nodeDataUpload(mipmaps.get(JSValue(double(level))), config, level, flipY));
+            upload(mipmaps.get(JSValue(double(level))), level);
     }
     if (entry.placeholder || ready || config.generateMipmaps) {
         const bool fullyWritten = std::ranges::all_of(uploads, [&](const auto& upload) {
@@ -1879,11 +1931,21 @@ TextureRef nodeTextureBinding(const JSValue& texture, VkDescriptorType kind,
     auto found = std::ranges::find_if(snapshots, [&](const auto& item) { return item.texture.strictEquals(texture); });
     if (found == snapshots.end()) {
         const bool storage = isNodeStorageTexture(texture);
-        if (!storage && (!texture.isObject() ||
-            (!texture.get("isDataTexture").strictEquals(true) && !texture.get("isRenderTargetTexture").strictEquals(true) &&
-             !texture.get("isFramebufferTexture").strictEquals(true) &&
-             !texture.get("isDepthTexture").strictEquals(true))))
-            throw std::invalid_argument("Vulkan node texture binding requires a managed data, render target, or storage texture");
+        if (!storage) {
+            if (!texture.isObject()) throw std::invalid_argument("Missing Vulkan node texture");
+            const bool managed = texture.get("isDataTexture").strictEquals(true) ||
+                texture.get("isRenderTargetTexture").strictEquals(true) ||
+                texture.get("isFramebufferTexture").strictEquals(true) || texture.get("isDepthTexture").strictEquals(true);
+            if (!managed) {
+                if (!texture.get("isTexture").strictEquals(true))
+                    throw std::invalid_argument("Vulkan sampling requires a Texture");
+                for (const auto flag : {"isCubeTexture", "isDataArrayTexture", "isData3DTexture", "isCompressedTexture",
+                                        "isExternalTexture", "isVideoTexture", "isHTMLTexture"}) {
+                    if (texture.get(flag).strictEquals(true))
+                        throw std::invalid_argument(std::string("Unsupported Vulkan node texture kind: ") + flag);
+                }
+            }
+        }
         snapshots.push_back({texture, nodeDataTexture(texture), {}, storage});
         found = std::prev(snapshots.end());
     }

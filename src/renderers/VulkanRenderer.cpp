@@ -83,6 +83,7 @@
 #include "objects/Sprite.h"
 #include "scenes/FogExp2.h"
 #include "scenes/Scene.h"
+#include "loaders/NativeImageDecoder.h"
 #include "textures/DataTexture.h"
 #include <bit>
 

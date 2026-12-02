@@ -2,12 +2,16 @@
 #include "core/JSValue.h"
 #include "loaders/Cache.h"
 #include "loaders/ImageLoader.h"
+#include "loaders/LoadingManager.h"
+#include "loaders/NativeImageDecoder.h"
+#include "NativeImageFixtures.h"
+#include <filesystem>
 #include <string>
 #include <vector>
 
 // The decoder stands in for the DOM Image. Each case checks what the pinned loader would expose: the
 // record handed to the callback, the cache hit that skips decoding, the failure path that reports to
-// onError and leaves the cache empty, and the loud failure when no decoder exists.
+// onError and leaves the cache empty.
 namespace {
 using Args = std::vector<JSValue>;
 int decodes = 0;
@@ -84,7 +88,7 @@ TEST_CASE("ImageLoader reports a decoder failure and leaves the cache empty", "[
     ImageLoader::setDecoder(JSValue{});
 }
 
-TEST_CASE("ImageLoader fails loudly without a decoder", "[imageloader]") {
+TEST_CASE("ImageLoader reports a missing file with the native decoder", "[imageloader]") {
     const auto realm = JSValue::object();
     static_cast<void>(realm);
     ImageLoader::setDecoder(JSValue{});
@@ -93,4 +97,58 @@ TEST_CASE("ImageLoader fails loudly without a decoder", "[imageloader]") {
     Cache.enabled = true;
     ImageLoader loader;
     REQUIRE_THROWS_AS(loader.load("nope.png"), JSTypeError);
+}
+
+TEST_CASE("ImageLoader decodes a PNG data URI into straight RGBA8 and caches its identity", "[imageloader]") {
+    using namespace NativeImageFixtures;
+    NativeHost host;
+    Cache.enabled = true;
+    ImageLoader loader;
+    auto state = JSValue::object();
+    auto loaded = JSValue::function([](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+        auto state = captures.at(0);
+        state.set("image", args.at(0));
+        return {};
+    }, {state});
+    const auto image = loader.load(pngURI, loaded);
+    REQUIRE(state.get("image").strictEquals(image));
+    REQUIRE(loader.load(pngURI).strictEquals(image));
+    REQUIRE(image.get("complete").strictEquals(true));
+    REQUIRE(image.get("width").strictEquals(1));
+    REQUIRE(image.get("height").strictEquals(2));
+    REQUIRE(image.getInternalSlot(NativeImage::bitmapSlot).strictEquals(false));
+    REQUIRE(pixels(image) == std::vector<std::uint8_t>{100,150,200,128, 80,60,40,0});
+}
+
+TEST_CASE("ImageLoader reads a local JPEG and honors its EXIF display orientation", "[imageloader]") {
+    using namespace NativeImageFixtures;
+    NativeHost host;
+    const auto path = std::filesystem::path(__FILE__).parent_path() / "fixtures/native-image-orientation.jpg";
+    const auto image = ImageLoader().load(path.generic_string());
+    // This 16x8 grayscale JPEG stores two vertical stripes. Orientation 6 rotates them clockwise.
+    REQUIRE(image.get("width").strictEquals(8));
+    REQUIRE(image.get("height").strictEquals(16));
+    const auto bytes = pixels(image);
+    REQUIRE(bytes.size() == 8 * 16 * 4);
+    REQUIRE(std::vector<std::uint8_t>(bytes.begin(), bytes.begin() + 4) == std::vector<std::uint8_t>{40,40,40,255});
+    REQUIRE(std::vector<std::uint8_t>(bytes.end() - 4, bytes.end()) == std::vector<std::uint8_t>{180,180,180,255});
+}
+
+TEST_CASE("ImageLoader reports corrupt bytes before the manager finishes and does not cache failure", "[imageloader]") {
+    NativeImageFixtures::NativeHost host;
+    Cache.enabled = true;
+    const auto events = JSValue::array();
+    auto mark = [&](const char* label) {
+        return JSValue::function([](const JSValue&, const Args&, const Args& captures) -> JSValue {
+            auto log = captures.at(0);
+            log.set(log.length(), captures.at(1));
+            return {};
+        }, {events, label});
+    };
+    LoadingManager manager(mark("done"), mark("progress"), mark("managerError"));
+    manager.onStart = mark("start");
+    const auto url = "data:image/png,%89PNG";
+    REQUIRE_THROWS_AS(ImageLoader(manager.object()).load(url, mark("unexpected"), {}, mark("error")), JSTypeError);
+    REQUIRE(events.get("join").call(events, {","}).strictEquals("start,error,managerError,progress,done"));
+    REQUIRE(Cache.get(std::string("image:") + url).isUndefined());
 }

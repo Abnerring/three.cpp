@@ -1,3 +1,11 @@
+# 2026-12-03 原生 PNG/JPEG 解码与 Vulkan 像素
+
+- 固定版 three.js 在 Edge WebGPU 上读取 MaterialX 归档中半透明 PNG 和不透明 JPEG 的像素。四种材质各取六个位置。Windows Vulkan 的 24 处对照覆盖方向、透明度、sRGB 转线性和中心插值，释放归档后仍可绘制。参考页为 test/unit/utils/parity/materialx-raster-pixels.html。
+- 现代路径经 TextureLoader 和 ImageBitmapLoader 加载两行不同颜色的 PNG，对照 16 处输出，覆盖字节、半浮点、浮点纹理以及翻转和预乘。完整 VulkanNodeDrawTests 通过。复测页面为 test/unit/utils/parity/decoded-image-pixels.html。
+- 传统路径将相同源分别交给 texImage2D 和 texSubImage2D。Windows Vulkan 的 16 次上传与 Edge WebGL2 逐字节相符，涵盖普通图片的翻转和预乘以及保留 ImageBitmap 解码选项。VulkanManagedTexturesTests 通过 117 条断言，纹理命令回归通过 32 个用例、524 条断言。参考页为 test/unit/utils/parity/webgl-decoded-image-pixels.html。
+- 加载器、纹理和 ObjectLoader 的选定回归通过 58 个用例、470 条断言，MaterialX/HDR 的选定扩展回归通过 32 个用例、567 条断言。独立解码测试通过 11 个用例、48 条断言，离线依赖包配置与编译通过。TextureLoader 和 TSL 扩展差分、固定版清单审计及五项审计自测通过。
+- 验证范围限于上述像素和用例。目前默认实现同步解码 PNG/JPEG，ICC 转换和位图缩放仍待实现。此阶段的 GPU 对照在 Windows 上完成。
+
 # 2026-12-03 RGBShift 节点图和像素
 
 - 固定版 TSL 扩展的 36 个差分场景通过。RGBShift 新增 7 个场景，比较了 279 个图对象，覆盖普通纹理、Pass、取样回调、转换成渲染纹理，以及在 setup 后替换纹理、UV、位移量或角度的结果。

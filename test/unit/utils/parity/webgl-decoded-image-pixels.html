@@ -1,0 +1,20 @@
+<!DOCTYPE html><meta charset="utf-8"><pre id="result"></pre><script type="module">
+import {ImageLoader, ImageBitmapLoader} from '/build/three.module.js';
+try {
+ const png='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAACCAYAAACZgbYnAAAAEklEQVR4nGM4mWrcwKC16JMDABNaA+C0XAVBAAAAAElFTkSuQmCC';
+ const gl=document.createElement('canvas').getContext('webgl2');
+ const lookup=(source,flip,premul,sub)=>{
+     const t=gl.createTexture(), f=gl.createFramebuffer();
+     gl.bindTexture(gl.TEXTURE_2D,t); gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,flip); gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL,premul);
+     if(sub) {gl.texStorage2D(gl.TEXTURE_2D,1,gl.RGBA8,1,2); gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,gl.RGBA,gl.UNSIGNED_BYTE,source);}
+     else gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA8,gl.RGBA,gl.UNSIGNED_BYTE,source);
+     gl.bindFramebuffer(gl.FRAMEBUFFER,f);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,t,0);
+     const p=new Uint8Array(8);gl.readPixels(0,0,1,2,gl.RGBA,gl.UNSIGNED_BYTE,p);if(gl.getError()!==0)throw Error('gl error');
+     gl.deleteFramebuffer(f);gl.deleteTexture(t);return Array.from(p);
+ };
+ const app=new ImageLoader(),bit=new ImageBitmapLoader();
+ const a=await app.loadAsync(png), b=await bit.setOptions({imageOrientation:'from-image',premultiplyAlpha:'none'}).loadAsync(png), c=await bit.setOptions({imageOrientation:'flipY',premultiplyAlpha:'premultiply'}).loadAsync(png);
+ const results=[];for(const source of [a,b,c]){ const group=[];for(const [flip,premul] of [[false,false],[true,true],[true,false],[false,true]])group.push([lookup(source,flip,premul,false),lookup(source,flip,premul,true)]);results.push(group);}
+ document.querySelector('#result').textContent=JSON.stringify(results);
+} catch(e){document.querySelector('#result').textContent=e.stack||String(e);}
+</script>

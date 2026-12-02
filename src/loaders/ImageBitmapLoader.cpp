@@ -3,6 +3,7 @@
 #include "loaders/Cache.h"
 #include "loaders/LoadingManager.h"
 #include "loaders/NativeBlobURL.h"
+#include "loaders/NativeImageDecoder.h"
 #include <stdexcept>
 
 namespace {
@@ -62,6 +63,7 @@ JSValue ImageBitmapLoader::setOptions(JSValue options) {
 JSValue ImageBitmapLoader::load(JSValue url,JSValue onLoad,JSValue onProgress,JSValue onError){
     static_cast<void>(onProgress);   // unsupported upstream, and not consulted here either
     JSValue self=object_;
+    if(url.isUndefined()) url="";
     const auto path=self.get("path");
     if(!path.isUndefined())url=JSValue(path.toString()+url.toString());
     auto manager=LoadingManager::fromObject(self.get("manager"));
@@ -76,23 +78,35 @@ JSValue ImageBitmapLoader::load(JSValue url,JSValue onLoad,JSValue onProgress,JS
         return cached;
     }
     const auto decoder=decoderSlot();
-    if(decoder.isUndefined())
-        throw JSTypeError("THREE.ImageBitmapLoader: no decoder is configured; call ImageBitmapLoader::setDecoder before loading "+urlText);
     auto request=JSValue::object();
     request.set("url",url);
-    request.set("options",self.get("options"));
+    // The pinned loader overrides colorSpaceConversion on a fresh options object.
+    auto options=JSValue::object();
+    const auto configured=self.get("options");
+    if(configured.isObject()) {
+        for(const auto& key:configured.ownPropertyKeys()) {
+            const auto descriptor=configured.getOwnPropertyDescriptor(key);
+            if(descriptor && descriptor->enumerable.value_or(false))options.set(key,configured.get(key));
+        }
+    }
+    options.set("colorSpaceConversion","none");
+    request.set("options",options);
     const auto crossOrigin=self.get("crossOrigin");
     if(!crossOrigin.isUndefined()&&urlText.rfind("data:",0)!=0)request.set("crossOrigin",crossOrigin);
     manager.itemStart(url);
     JSValue created;
     try {
         if (NativeBlobURL::recognizes(urlText)) request.set("bytes", NativeBlobURL::read(url));
-        created=decoder.call(self,{request});
+        created=decoder.isUndefined() ? NativeImage::decode(self,request,true) : decoder.call(self,{request});
     } catch(const std::exception& error) {
+        std::exception_ptr callbackFailure;
+        try {
+            if(!onError.isUndefined())onError.call(self,{JSValue(error.what())});
+        } catch (...) { callbackFailure=std::current_exception(); }
         Cache.remove(key);
         manager.itemError(url);
         manager.itemEnd(url);
-        if(!onError.isUndefined())onError.call(self,{JSValue(error.what())});
+        if(callbackFailure)std::rethrow_exception(callbackFailure);
         throw;
     }
     Cache.add(key,created);

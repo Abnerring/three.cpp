@@ -5,8 +5,9 @@
 // Port of src/loaders/ImageBitmapLoader.js at the pinned revision.
 //
 // Upstream fetches the url and hands the blob to createImageBitmap, behind a promise and an abort controller.
-// There is no fetch here, so that host boundary is reduced to one injectable decoder, the same shape the image
-// loader already uses: it receives {url, options, crossOrigin} and returns a bitmap record, or throws.
+// The default host decodes PNG/JPEG from files, data URIs, object URLs or a FileLoader transport,
+// applying imageOrientation:flipY and premultiplyAlpha:premultiply to the decoded bytes.
+// An optional decoder receives {url, options, crossOrigin} and returns a bitmap record, or throws.
 // Native object URLs also provide the encoded bytes in request.bytes. Because
 // the decoder answers immediately the loader is synchronous, where upstream resolves a promise.
 //
