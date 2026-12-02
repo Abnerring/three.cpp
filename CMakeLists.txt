@@ -676,6 +676,8 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/tsl/lighting/data/AmbientLightDataNode.cpp
         examples/jsm/tsl/lighting/data/DirectionalLightDataNode.cpp
         examples/jsm/tsl/lighting/data/HemisphereLightDataNode.cpp
+        examples/jsm/tsl/lighting/data/SpotLightDataNode.cpp
+        examples/jsm/tsl/lighting/data/PointLightDataNode.cpp
         examples/jsm/math/SimplexNoise.cpp
         examples/jsm/math/MeshSurfaceSampler.cpp
         examples/jsm/utils/CameraUtils.cpp

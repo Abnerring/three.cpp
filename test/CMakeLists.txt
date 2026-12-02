@@ -565,6 +565,8 @@ if(THREECPP_BUILD_ADDONS)
         unit/addons/tsl/AmbientLightDataNode.tests.cpp
         unit/addons/tsl/DirectionalLightDataNode.tests.cpp
         unit/addons/tsl/HemisphereLightDataNode.tests.cpp
+        unit/addons/tsl/SpotLightDataNode.tests.cpp
+        unit/addons/tsl/PointLightDataNode.tests.cpp
         unit/addons/helpers/OctreeHelper.tests.cpp
         unit/addons/loaders/3MFLoader.tests.cpp
         unit/addons/loaders/3MFMetadata.tests.cpp
