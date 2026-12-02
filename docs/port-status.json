@@ -256,9 +256,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 679,
+    "partial-unverified": 681,
     "vulkan-port-pending": 290,
-    "missing": 262,
+    "missing": 260,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -272,8 +272,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 262,
-        "partial-unverified": 214,
+        "missing": 260,
+        "partial-unverified": 216,
         "dependency-unverified": 20
       }
     }
@@ -619,7 +619,7 @@
       "path": "examples/jsm/textures",
       "upstreamFiles": 1,
       "moduleCount": 1,
-      "modulesWithCppFiles": 0,
+      "modulesWithCppFiles": 1,
       "verifiedComplete": 0
     },
     {
@@ -654,7 +654,7 @@
       "path": "examples/jsm/tsl/lighting/data",
       "upstreamFiles": 5,
       "moduleCount": 5,
-      "modulesWithCppFiles": 0,
+      "modulesWithCppFiles": 1,
       "verifiedComplete": 0
     },
     {
@@ -33146,11 +33146,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "c950761ec92ead57214389d294b174c03eab5207baa84e0a4cdbd8ec2f350023",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/textures/FlakesTexture.h",
+      "implementation": "examples/jsm/textures/FlakesTexture.cpp",
       "expectedHeader": "examples/jsm/textures/FlakesTexture.h",
       "expectedImplementation": "examples/jsm/textures/FlakesTexture.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -33159,7 +33159,9 @@
           "pointer": "/modules/1143"
         },
         "upstreamUnitTests": [],
-        "cppUnitTests": [],
+        "cppUnitTests": [
+          "test/unit/addons/textures/FlakesTexture.tests.cpp"
+        ],
         "reviewedImplementation": [],
         "differentialResults": [],
         "renderingResults": [],
@@ -34828,11 +34830,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "0c3afaa99e36393441d0e4c67321137aa4c389ba842380d3dfaa5ffeb35b3cfa",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/tsl/lighting/data/AmbientLightDataNode.h",
+      "implementation": "examples/jsm/tsl/lighting/data/AmbientLightDataNode.cpp",
       "expectedHeader": "examples/jsm/tsl/lighting/data/AmbientLightDataNode.h",
       "expectedImplementation": "examples/jsm/tsl/lighting/data/AmbientLightDataNode.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
