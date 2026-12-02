@@ -449,6 +449,7 @@ struct VulkanRenderer::Impl {
     }
     VkFormat depthFormat = VK_FORMAT_UNDEFINED;
     VkFormat packedNodeDepthFormat = VK_FORMAT_UNDEFINED;
+    bool nodeDepth32FloatSupported = false, nodeDepth32FloatStencil8Supported = false;
     VkFormat screenDepthFormat = VK_FORMAT_UNDEFINED;
     VkRenderPass renderPass = VK_NULL_HANDLE;
     std::map<std::vector<std::uint32_t>, VkRenderPass> targetRenderPasses;
@@ -543,6 +544,8 @@ struct VulkanRenderer::Impl {
         std::uint32_t initializedLayers = 0;
         bool screenColorInitialized = false;
         bool screenDepthInitialized = false;
+        std::uint32_t nodeScreenDepthFormat = 0;
+        std::uint32_t nodeScreenDepthSamples = 0;
         bool initialized = false;
         bool memoryTracked = false;
         std::uint32_t selectedFace = std::numeric_limits<std::uint32_t>::max();
@@ -1139,6 +1142,7 @@ struct VulkanRenderer::Impl {
     bool disposing = false;
     bool colorWrite = true;
     bool reversedDepth = false;
+    bool nodeReversedDepthBuffer = false;
     Color clearColor{0, 0, 0};
     HIGH_PRECISION clearAlpha = 1;
     Color activeClearColor{0, 0, 0};
@@ -1161,6 +1165,7 @@ struct VulkanRenderer::Impl {
 
     Impl() = default;
     void initialize(const VulkanRendererParameters& parameters) {
+        nodeReversedDepthBuffer = parameters.reversedDepthBuffer;
         if (parameters.width == 0 || parameters.height == 0)
             throw std::invalid_argument("Renderer dimensions must be positive");
         VkApplicationInfo application{VK_STRUCTURE_TYPE_APPLICATION_INFO};
@@ -1368,20 +1373,31 @@ struct VulkanRenderer::Impl {
         }
         if (depthFormat == VK_FORMAT_UNDEFINED)
             throw std::runtime_error("No supported Vulkan depth attachment format");
-        for (const auto format : {VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT}) {
+        const auto supportsNodeDepthFormat = [&](VkFormat format) {
             VkFormatProperties properties{};
             api.vkGetPhysicalDeviceFormatProperties(physicalDevice, format, &properties);
             constexpr VkFormatFeatureFlags required = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
                 VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
                 VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-            if ((properties.optimalTilingFeatures & required) == required) {
-                packedNodeDepthFormat = format;
-                break;
-            }
-        }
-        if (parameters.stencil && packedNodeDepthFormat == VK_FORMAT_UNDEFINED)
+            return (properties.optimalTilingFeatures & required) == required;
+        };
+        nodeDepth32FloatSupported = supportsNodeDepthFormat(VK_FORMAT_D32_SFLOAT);
+        nodeDepth32FloatStencil8Supported = supportsNodeDepthFormat(VK_FORMAT_D32_SFLOAT_S8_UINT);
+        if (supportsNodeDepthFormat(VK_FORMAT_D24_UNORM_S8_UINT))
+            packedNodeDepthFormat = VK_FORMAT_D24_UNORM_S8_UINT;
+        else if (nodeDepth32FloatStencil8Supported)
+            packedNodeDepthFormat = VK_FORMAT_D32_SFLOAT_S8_UINT;
+        if (parameters.reversedDepthBuffer) {
+            if (parameters.stencil && !nodeDepth32FloatStencil8Supported)
+                throw std::runtime_error("Reversed depth with stencil requires Vulkan D32_SFLOAT_S8_UINT");
+            if (!parameters.stencil && !nodeDepth32FloatSupported)
+                throw std::runtime_error("Reversed depth requires Vulkan D32_SFLOAT");
+            screenDepthFormat = parameters.stencil ? VK_FORMAT_D32_SFLOAT_S8_UINT : VK_FORMAT_D32_SFLOAT;
+        } else if (parameters.stencil && packedNodeDepthFormat == VK_FORMAT_UNDEFINED) {
             throw std::runtime_error("No supported Vulkan depth-stencil attachment format");
-        screenDepthFormat = parameters.stencil ? packedNodeDepthFormat : depthFormat;
+        } else {
+            screenDepthFormat = parameters.stencil ? packedNodeDepthFormat : depthFormat;
+        }
         VkCommandPoolCreateInfo poolCreate{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
         poolCreate.queueFamilyIndex = queueFamily;
         poolCreate.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -3725,8 +3741,14 @@ void VulkanNodeRender::draw(VulkanRenderer& renderer, const Draw& command, PassS
     renderer.impl->drawNodeGraphics(command, pass);
 }
 
-void VulkanNodeRender::setRenderTarget(VulkanRenderer& renderer, const JSValue& target, std::uint32_t face, std::uint32_t mip) {
-    renderer.impl->setNodeRenderTarget(target, face, mip);
+void VulkanNodeRender::setRenderTarget(VulkanRenderer& renderer, const JSValue& target, std::uint32_t face,
+                                      std::uint32_t mip, bool reversedDepth) {
+    renderer.impl->setNodeRenderTarget(target, face, mip, reversedDepth);
+}
+
+void VulkanNodeRender::updateScreenDepth(VulkanRenderer& renderer, bool stencil, bool reversedDepth,
+                                         std::uint32_t samples, bool copyingDepth) {
+    renderer.impl->updateNodeScreenDepth(stencil, reversedDepth, samples, copyingDepth);
 }
 
 void VulkanNodeRender::finish(VulkanRenderer& renderer, const JSValue& target, const PassState& pass,
@@ -3747,6 +3769,10 @@ void VulkanNodeRender::clear(VulkanRenderer& renderer, const JSValue& target, bo
 
 bool VulkanNodeRender::defaultStencil(const VulkanRenderer& renderer) {
     return renderer.impl->depthStencilAspects(renderer.impl->screenDepthFormat) & VK_IMAGE_ASPECT_STENCIL_BIT;
+}
+
+bool VulkanNodeRender::defaultReversedDepth(const VulkanRenderer& renderer) {
+    return renderer.impl->nodeReversedDepthBuffer;
 }
 
 VulkanNodeRender::FramebufferCopy VulkanNodeRender::prepareFramebufferCopy(

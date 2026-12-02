@@ -58,8 +58,11 @@ struct VulkanNodeRender {
     };
 
     static void setRenderTarget(VulkanRenderer& renderer, const JSValue& target,
-                                std::uint32_t face = 0, std::uint32_t mip = 0);
+                                std::uint32_t face, std::uint32_t mip, bool reversedDepth);
+    static void updateScreenDepth(VulkanRenderer& renderer, bool stencil, bool reversedDepth,
+                                  std::uint32_t samples, bool copyingDepth);
     static bool defaultStencil(const VulkanRenderer& renderer);
+    static bool defaultReversedDepth(const VulkanRenderer& renderer);
     static void begin(VulkanRenderer& renderer, PassState& pass, bool color, bool depth, bool stencil,
                       const JSValue& mrt, const std::array<double, 4>& clearColor,
                       double clearDepth = 1, std::uint32_t clearStencil = 0);

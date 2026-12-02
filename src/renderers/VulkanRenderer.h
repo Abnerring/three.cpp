@@ -27,6 +27,7 @@ struct VulkanRendererParameters {
     // Optional Win32 HWND. The caller owns the window and its message loop.
     void* win32Window = nullptr;
     bool stencil = false;
+    bool reversedDepthBuffer = false;
 };
 
 struct VulkanRendererInfo {

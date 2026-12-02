@@ -126,6 +126,40 @@ void expectPixel(const std::vector<std::uint8_t>& pixels, std::uint32_t x, RGB e
     expectPixel(pixels, x, size / 2, expected, sample);
 }
 
+void runCustomSort(WebGPURenderer& renderer, const JSValue& camera) {
+    const auto scene = nativeSceneConstructor().construct();
+    const auto geometry = nativePlaneGeometryConstructor().construct({1, 1});
+    const auto vec4 = nativeTSLBase().get("vec4");
+    const auto first = vec4.call({}, {1, 0, 0, 1});
+    const auto second = vec4.call({}, {0, 1, 0, 1});
+    for (const bool transparent : {false, true}) {
+        for (const int order : {0, 1}) {
+            const auto mesh = quad(geometry, order ? second : first, transparent ? .6 : -.4, 0, order);
+            auto material = mesh.get("material");
+            material.set("depthTest", false);
+            material.set("depthWrite", false);
+            material.set("transparent", transparent);
+            call(scene, "add", {mesh});
+        }
+    }
+    const auto descending = JSValue::function(+[](const JSValue&, const Args& items, const Args&) -> JSValue {
+        return items.at(1).get("renderOrder").toNumber() - items.at(0).get("renderOrder").toNumber();
+    });
+    const auto expectOrder = [&](RGB opaque, RGB transparent) {
+        renderer.render(scene, camera);
+        const auto pixels = renderer.vulkanBackend().readPixels();
+        expectPixel(pixels, size / 4, opaque, "Opaque mesh drawn last");
+        expectPixel(pixels, size * 3 / 4, transparent, "Transparent mesh drawn last");
+    };
+    renderer.setOpaqueSort(descending);
+    expectOrder(red, green);
+    renderer.setOpaqueSort(nullptr);
+    renderer.setTransparentSort(descending);
+    expectOrder(green, red);
+    renderer.setTransparentSort(nullptr);
+    expectOrder(green, green);
+}
+
 void runPositionNode(WebGPURenderer& renderer, const JSValue& camera) {
     const auto scene = nativeSceneConstructor().construct();
     const auto tsl = nativeTSLBase();
@@ -1623,6 +1657,273 @@ void runDefaultFramebufferStencil(bool validation) {
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }
 
+void runReversedDepthComparisons(WebGPURenderer& renderer) {
+    auto subCamera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
+    subCamera.set("viewport", nativeVector4Constructor().construct({0, 0, size, size}));
+    call(subCamera.get("position"), "set", {.1, 0, 4});
+    call(subCamera, "updateMatrixWorld");
+    auto cameras = JSValue::array();
+    call(cameras, "push", {subCamera});
+    const auto arrayCamera = nativeArrayCameraConstructor().construct({cameras});
+
+    const auto vec4 = nativeTSLBase().get("vec4");
+    const auto scene = nativeSceneConstructor().construct();
+    const auto strip = nativePlaneGeometryConstructor().construct({2.0 / 3, 2});
+    const auto blueNode = vec4.call({}, {0, 0, 1, 1});
+    for (int column = 0; column < 3; ++column)
+        call(scene, "add", {quad(strip, blueNode, .1 + (column - 1) * 2.0 / 3, 2 - column, column)});
+
+    // At incoming depth .5 the three stored depths are .75, .5 and .25.
+    struct Row { int func; std::array<RGB, 3> expected; const char* name; };
+    const std::array rows{
+        Row{NeverDepth, {green, green, green}, "Reversed NeverDepth"},
+        Row{AlwaysDepth, {blue, blue, blue}, "Reversed AlwaysDepth"},
+        Row{LessDepth, {blue, blue, green}, "Reversed LessDepth"},
+        Row{LessEqualDepth, {blue, green, green}, "Reversed LessEqualDepth"},
+        Row{EqualDepth, {green, blue, green}, "Reversed EqualDepth"},
+        Row{NotEqualDepth, {blue, green, blue}, "Reversed NotEqualDepth"},
+        Row{GreaterDepth, {green, blue, blue}, "Reversed GreaterDepth"},
+        Row{GreaterEqualDepth, {green, green, blue}, "Reversed GreaterEqualDepth"}
+    };
+    const auto band = nativePlaneGeometryConstructor().construct({2, 2.0 / rows.size()});
+    const auto greenNode = vec4.call({}, {0, 1, 0, 1});
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const auto mesh = quad(band, greenNode, .1, 1, 3 + static_cast<int>(i));
+        mesh.get("position").set("y", 1 - (2.0 * i + 1) / rows.size());
+        mesh.get("material").set("depthFunc", rows[i].func);
+        mesh.get("material").set("depthWrite", false);
+        call(scene, "add", {mesh});
+    }
+
+    renderer.render(scene, arrayCamera);
+    require(arrayCamera.get("reversedDepth").strictEquals(true) && subCamera.get("reversedDepth").strictEquals(true),
+            "Reversed renderer must update both the array camera and its subcamera");
+    require(subCamera.get("projectionMatrix").get("elements").get("10").strictEquals(.25),
+            "Array subcamera must rebuild its reversed projection");
+    const auto pixels = renderer.vulkanBackend().readPixels();
+    for (std::size_t i = 0; i < rows.size(); ++i)
+        for (unsigned column = 0; column < 3; ++column)
+            expectPixel(pixels, (2 * column + 1) * size / 6, (2 * i + 1) * size / (2 * rows.size()),
+                        rows[i].expected[column], rows[i].name);
+
+    const auto writes = nativeSceneConstructor().construct();
+    const auto full = nativePlaneGeometryConstructor().construct({2, 2});
+    const auto half = nativePlaneGeometryConstructor().construct({1, 2});
+    const auto base = quad(full, blueNode, .1, 1, 0);
+    const auto writeWithoutTest = quad(half, blueNode, -.4, 0, 1);
+    auto writeMaterial = writeWithoutTest.get("material");
+    writeMaterial.set("depthTest", false);
+    writeMaterial.set("depthWrite", true);
+    writeMaterial.set("depthFunc", AlwaysDepth);
+    writeMaterial.set("colorWrite", false);
+    // .375 is closer than the unconditional writer's .25, but behind the base quad's .5.
+    const auto checkWrite = quad(full, greenNode, .1, .5, 2);
+    call(writes, "add", {base, writeWithoutTest, checkWrite});
+
+    const auto coplanar = nativePlaneGeometryConstructor().construct({1, 1});
+    const auto redNode = vec4.call({}, {1, 0, 0, 1});
+    for (const int units : {-16, 16}) {
+        const auto mesh = quad(coplanar, redNode, .6, 1, 3);
+        mesh.get("position").set("y", units < 0 ? .5 : -.5);
+        auto material = mesh.get("material");
+        material.set("depthFunc", LessDepth);
+        material.set("polygonOffset", true);
+        material.set("polygonOffsetUnits", units);
+        call(writes, "add", {mesh});
+    }
+
+    renderer.render(writes, arrayCamera);
+    const auto writePixels = renderer.vulkanBackend().readPixels();
+    expectPixel(writePixels, size / 4, green, "Disabling the depth test still permits an unconditional depth write");
+    expectPixel(writePixels, size * 3 / 4, size / 4, red, "Negative polygon offset brings a coplanar surface forward");
+    expectPixel(writePixels, size * 3 / 4, size * 3 / 4, blue, "Positive polygon offset pushes a coplanar surface back");
+}
+
+void runDepthModeChange(WebGPURenderer& renderer, const JSValue& camera, bool stencil) {
+    const int forwardType = stencil ? UnsignedInt248Type : UnsignedIntType;
+    const auto depthCopy = [&](int extent, int type) {
+        auto image = nativeDepthTextureConstructor().construct({extent, extent, type});
+        if (stencil) image.set("format", DepthStencilFormat);
+        return image;
+    };
+    auto options = JSValue::object();
+    options.set("stencilBuffer", stencil);
+    options.set("generateMipmaps", true);
+    options.set("mipmapsAutoUpdate", false);
+    const auto target = nativeRenderTargetConstructor().construct({16, 16, options});
+    renderer.setRenderTarget(target);
+    renderer.setClearDepth(.75);
+    const auto vec4 = nativeTSLBase().get("vec4");
+    const auto strip = nativePlaneGeometryConstructor().construct({.5, 2});
+    const auto comparisonScene = nativeSceneConstructor().construct();
+    auto cached = quad(strip, vec4.call({}, {1, 0, 0, 1}), -.65, 2, 0);
+    cached.get("material").set("depthFunc", LessDepth);
+    cached.get("material").set("depthWrite", false);
+    call(comparisonScene, "add", {cached});
+    renderer.render(comparisonScene, camera); // Warm the pipeline and leave the attachment at .25.
+
+    renderer.object().set("reversedDepthBuffer", false);
+    require(renderer.getClearDepth() == .75, "Changing depth mode must update the clear value immediately");
+    renderer.setRenderTarget(nullptr);
+    expectFramebufferCopyFormatMismatch(renderer, depthCopy(size, FloatType),
+        "The default depth copy must select the current format after a mode change");
+
+    const auto fresh = nativeRenderTargetConstructor().construct({16, 16, options});
+    const auto freshCopy = depthCopy(16, forwardType);
+    renderer.setRenderTarget(fresh);
+    renderer.setClearDepth(.875);
+    renderer.clear();
+    renderer.copyFramebufferToTexture(freshCopy);
+    renderer.setRenderTarget(target);
+    expectFramebufferCopyFormatMismatch(renderer, freshCopy, "The existing base mip must retain its float depth format");
+
+    const auto mipCopy = depthCopy(8, forwardType);
+    auto mesh = quad(nativePlaneGeometryConstructor().construct({2, 2}), vec4.call({}, {1, 1, 1, 1}), .1, 0, 0);
+    mesh.get("material").set("depthWrite", false);
+    mesh.set("onBeforeRender", JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+        call(args[0], "copyFramebufferToTexture", {captures[0]});
+        return {};
+    }, {mipCopy}));
+    const auto scene = nativeSceneConstructor().construct();
+    call(scene, "add", {mesh});
+    renderer.setClearDepth(.5);
+    renderer.setRenderTarget(target, 0, 1);
+    renderer.render(scene, camera);
+    // Outside the draw, common/Renderer updates the target at mip zero even with mip one selected.
+    const auto baseCopy = depthCopy(16, FloatType);
+    renderer.copyFramebufferToTexture(baseCopy);
+
+    auto sampleOptions = JSValue::object();
+    sampleOptions.set("depthBuffer", false);
+    const auto sampleTarget = nativeRenderTargetConstructor().construct({4, 4, sampleOptions});
+    const auto texel = nativeTSLBase().get("ivec2").call({}, {1, 1});
+    const auto load = nativeTextureNodeBinding("textureLoad");
+    const auto expectCopies = [&](const JSValue& a, const JSValue& b, const JSValue& c, RGB expected, const char* message) {
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        material.set("depthTest", false);
+        material.set("depthWrite", false);
+        material.set("fragmentNode", vec4.call({}, {load.call({}, {a, texel}), load.call({}, {b, texel}),
+                                                    load.call({}, {c, texel}), 1}));
+        renderer.setRenderTarget(sampleTarget);
+        renderer.render(textureScene(material), camera);
+        const auto pixel = await(renderer.readRenderTargetPixelsAsync(sampleTarget, 2, 2, 1, 1));
+        require(pixel.get("length").strictEquals(4), "Unexpected depth mode readback length");
+        for (std::size_t channel = 0; channel < expected.size(); ++channel)
+            require(std::abs(pixel.get(JSValue(channel)).toNumber() - expected[channel]) <= 1, message);
+    };
+    expectCopies(baseCopy, mipCopy, freshCopy, {64, 128, 223},
+        "Copies must retain the old base depth, read the new mip inside its draw, and preserve a rejected destination");
+
+    // WebGPUPipelineUtils uses the backend constructor parameter for both comparison and bias.
+    renderer.setRenderTarget(target);
+    renderer.setClearDepth(.5);
+    auto farStrip = quad(strip, vec4.call({}, {0, 1, 0, 1}), -.15, 0, 1);
+    farStrip.get("material").set("depthFunc", GreaterDepth);
+    call(comparisonScene, "add", {farStrip});
+    for (const int units : {-47, 47}) {
+        auto coplanar = quad(strip, vec4.call({}, {0, 0, 1, 1}), units < 0 ? .35 : .85, 1, 2);
+        auto material = coplanar.get("material");
+        material.set("depthFunc", LessDepth);
+        material.set("polygonOffset", true);
+        material.set("polygonOffsetUnits", units);
+        call(comparisonScene, "add", {coplanar});
+    }
+    renderer.render(comparisonScene, camera);
+    // The old and new comparisons pass at .75 and .25. The coplanar pair starts at the clear depth .5.
+    const auto row = await(renderer.readRenderTargetPixelsAsync(target, 0, 8, 16, 1));
+    require(row.get("length").strictEquals(16 * 4), "Unexpected depth comparison readback width");
+    const std::array expected{red, green, blue, black};
+    const std::array messages{"Cached comparison after depth mode change", "New comparison after depth mode change",
+                              "New negative depth bias after depth mode change", "New positive depth bias after depth mode change"};
+    for (std::size_t i = 0; i < expected.size(); ++i) {
+        const auto offset = (4 * i + 2) * 4;
+        for (std::size_t c = 0; c < expected[i].size(); ++c)
+            require(row.get(JSValue(offset + c)).strictEquals(expected[i][c]), messages[i]);
+    }
+
+    call(target, "setSize", {12, 12});
+    renderer.setRenderTarget(target);
+    renderer.setClearDepth(.375);
+    renderer.clear();
+    const auto resizedCopy = depthCopy(12, forwardType);
+    renderer.copyFramebufferToTexture(resizedCopy);
+    renderer.setRenderTarget(nullptr);
+    renderer.clear(false, false, false); // Bind the canvas before resizing it through the native backend.
+    renderer.vulkanBackend().setSize(24, 24);
+    renderer.setClearDepth(.625);
+    renderer.clear();
+    const auto screenCopy = depthCopy(24, forwardType);
+    renderer.copyFramebufferToTexture(screenCopy);
+    expectCopies(resizedCopy, screenCopy, baseCopy, {96, 159, 64},
+        "Resizing must allocate forward depth for both the default framebuffer and the old render target");
+}
+
+void runReversedDefaultDepth(bool validation, bool stencil) {
+    VulkanRendererParameters parameters{size, size, validation};
+    parameters.reversedDepthBuffer = true;
+    parameters.stencil = stencil;
+    WebGPURenderer renderer(parameters);
+    await(renderer.init());
+    auto& backend = renderer.vulkanBackend();
+    require(!validation || backend.getInfo().validationEnabled, "Khronos validation layer was not enabled");
+
+    auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
+    camera.set("coordinateSystem", WebGPUCoordinateSystem);
+    call(camera, "updateProjectionMatrix");
+    call(camera.get("position"), "set", {.1, 0, 4});
+    require(camera.get("projectionMatrix").get("elements").get("10").strictEquals(-.25),
+            "The camera must start with a forward WebGPU projection");
+    require(renderer.getClearDepth() == 0, "Default reversed clear depth must be zero");
+    renderer.setClearDepth(.875);
+    const auto vec4 = nativeTSLBase().get("vec4");
+    const auto scene = nativeSceneConstructor().construct();
+    const auto nearMesh = quad(nativePlaneGeometryConstructor().construct({1, 1}), vec4.call({}, {1, 0, 0, 1}), -.4, 2, 0);
+    const auto farMesh = quad(nativePlaneGeometryConstructor().construct({2, 1}), vec4.call({}, {0, 0, 1, 1}), .1, 0, 1);
+    call(scene, "add", {nearMesh, farMesh});
+    renderer.render(scene, camera);
+    const auto elements = camera.get("projectionMatrix").get("elements");
+    require(camera.get("reversedDepth").strictEquals(true) && elements.get("10").strictEquals(.25) &&
+            elements.get("14").strictEquals(1.25),
+            "Renderer must rebuild the camera's projection even when its coordinate system already matches");
+    const auto pixels = backend.readPixels();
+    expectPixel(pixels, size / 4, red, "Near geometry occludes a later far draw with reversed depth");
+    expectPixel(pixels, size * 3 / 4, blue, "Far geometry passes the reversed clear depth");
+
+    const auto depthCopy = [&](int type) {
+        auto texture = nativeDepthTextureConstructor().construct({size, size, type});
+        if (stencil) texture.set("format", DepthStencilFormat);
+        return texture;
+    };
+    const auto screenDepth = depthCopy(FloatType);
+    renderer.copyFramebufferToTexture(screenDepth);
+    expectFramebufferCopyFormatMismatch(renderer, depthCopy(stencil ? UnsignedInt248Type : UnsignedIntType),
+        "Reversed default depth must reject a forward integer depth format");
+
+    auto options = JSValue::object();
+    options.set("stencilBuffer", stencil);
+    const auto implicit = nativeRenderTargetConstructor().construct({size, size, options});
+    const auto targetDepth = depthCopy(FloatType);
+    renderer.setRenderTarget(implicit);
+    renderer.render(scene, camera);
+    renderer.copyFramebufferToTexture(targetDepth);
+    renderer.setRenderTarget(nullptr);
+
+    const auto texture = nativeTextureNodeBinding("texture");
+    auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+    material.set("depthTest", false);
+    material.set("depthWrite", false);
+    material.set("fragmentNode", vec4.call({}, {texture.call({}, {screenDepth}), texture.call({}, {targetDepth}), 1, 1}));
+    renderer.render(textureScene(material), camera);
+    const auto sampled = backend.readPixels();
+    expectPixel(sampled, size / 4, size / 2, {191, 191, 255}, "Copied near depth is .75 on screen and offscreen", 1);
+    expectPixel(sampled, size * 3 / 4, size / 2, {64, 64, 255}, "Copied far depth is .25 on screen and offscreen", 1);
+    expectPixel(sampled, size / 2, size / 8, {32, 32, 255}, "Copied unwritten depth is 1 minus .875", 1);
+
+    if (!stencil) runReversedDepthComparisons(renderer);
+    runDepthModeChange(renderer, camera, stencil);
+    for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
+}
+
 void runMultisampledRenderTargetStore(WebGPURenderer& renderer) {
     const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, 1, 5});
     call(camera.get("position"), "set", {.1, 0, 4});
@@ -2551,6 +2852,7 @@ void run(bool validation) {
     expectPixel(pixels, 7, red, "Moved first mesh only");
     expectPixel(pixels, 20, green, "Overlap with second mesh in front");
 
+    runCustomSort(renderer, camera);
     runPositionNode(renderer, camera);
     runArrayCamera(renderer, camera);
     runTextureMap(renderer, camera);
@@ -2594,7 +2896,20 @@ void run(bool validation) {
 
 int main(int argc, char** argv) {
     try {
-        run(argc > 1 && std::string_view(argv[1]) == "--validation");
+        bool validation = false;
+        bool reversedDepth = false;
+        for (int i = 1; i < argc; ++i) {
+            const auto option = std::string_view(argv[i]);
+            if (option == "--validation") validation = true;
+            else if (option == "--reversed-depth") reversedDepth = true;
+            else throw std::invalid_argument("Unknown node draw test option: " + std::string(option));
+        }
+        if (reversedDepth) {
+            for (const bool stencil : {false, true}) runReversedDefaultDepth(validation, stencil);
+            std::cout << "Native TSL Vulkan reversed depth scenarios passed\n";
+            return 0;
+        }
+        run(validation);
         std::cout << "Native TSL Vulkan draw scenarios passed\n";
         return 0;
     } catch (const std::exception& error) {

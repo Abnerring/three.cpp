@@ -1679,7 +1679,9 @@ if(THREECPP_BUILD_VULKAN)
         add_executable(VulkanNodeDrawTests unit/src/renderers/VulkanNodeDraw.tests.cpp)
         target_link_libraries(VulkanNodeDrawTests PRIVATE threecpp::vulkan)
         add_test(NAME threecpp.vulkan-node-draw COMMAND VulkanNodeDrawTests)
-        set_tests_properties(threecpp.vulkan-node-draw PROPERTIES LABELS "GPU;Vulkan" TIMEOUT 60)
+        add_test(NAME threecpp.vulkan-node-reversed-depth COMMAND VulkanNodeDrawTests --reversed-depth)
+        set_tests_properties(threecpp.vulkan-node-draw threecpp.vulkan-node-reversed-depth
+            PROPERTIES LABELS "GPU;Vulkan" TIMEOUT 300)
     endif()
     add_executable(VulkanBufferCommandsTests
         unit/three.source.unit.cpp unit/src/renderers/vulkan/VulkanBufferCommands.tests.cpp)

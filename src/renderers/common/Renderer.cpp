@@ -1,5 +1,6 @@
 #include "renderers/common/Renderer.h"
 
+#include "core/JSIterator.h"
 #include "core/JSPromise.h"
 #include "core/JSWeakMap.h"
 #include "core/NativeArray.h"
@@ -32,6 +33,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 
 namespace {
 using Args = std::vector<JSValue>;
@@ -50,8 +52,48 @@ void forEach(const JSValue& array, Function&& function) {
     for (double i = 0; i < count; ++i) function(array.get(JSValue(i)));
 }
 
-void projectObject(const JSValue& object, const JSValue& camera, const JSValue& list, const JSValue& frustum,
-                   const JSValue& projection, const JSValue& position, bool sort, JSValue groupOrder) {
+JSValue updateCamera(const JSValue& renderer, const Args& args, const Args&) {
+    auto camera = argument(args, 0);
+    const auto useXRCamera = argument(args, 1);
+    const auto xr = renderer.get("xr");
+    if (!xr.isObject() || xr.get("isPresenting").strictEquals(false) || useXRCamera.strictEquals(false)) {
+        const auto forSubCameras = [&](auto update) {
+            if (!camera.get("isArrayCamera").toBoolean()) return;
+            auto iterator = getJSIterator(camera.get("cameras"));
+            while (auto subCamera = stepJSIterator(iterator)) {
+                try { update(*subCamera); }
+                catch (...) { closeJSIterator(iterator, std::current_exception()); }
+            }
+        };
+        bool projectionMatrixNeedsUpdate = false;
+        if (renderer.get("reversedDepthBuffer").strictEquals(true) && !camera.get("reversedDepth").strictEquals(true)) {
+            camera.set("_reversedDepth", true);
+            forSubCameras([](JSValue subCamera) { subCamera.set("_reversedDepth", true); });
+            projectionMatrixNeedsUpdate = true;
+        }
+        const auto coordinates = renderer.get("coordinateSystem");
+        if (!camera.get("coordinateSystem").strictEquals(coordinates)) {
+            camera.set("coordinateSystem", coordinates);
+            forSubCameras([&](JSValue subCamera) { subCamera.set("coordinateSystem", coordinates); });
+            projectionMatrixNeedsUpdate = true;
+        }
+        if (projectionMatrixNeedsUpdate) {
+            call(camera, "updateProjectionMatrix");
+            forSubCameras([](const JSValue& subCamera) { call(subCamera, "updateProjectionMatrix"); });
+        }
+    }
+    if (camera.get("parent").isNull() && camera.get("matrixWorldAutoUpdate").strictEquals(true))
+        call(camera, "updateMatrixWorld");
+    if (useXRCamera.strictEquals(true) && xr.isObject() && xr.get("enabled").strictEquals(true) &&
+        xr.get("isPresenting").strictEquals(true)) {
+        if (xr.get("cameraAutoUpdate").strictEquals(true)) call(xr, "updateCamera", {camera});
+        return call(xr, "getCamera");
+    }
+    return camera;
+}
+
+void projectObject(const JSValue& renderer, const JSValue& object, const JSValue& camera, const JSValue& list,
+                   const JSValue& frustum, const JSValue& projection, const JSValue& position, JSValue groupOrder) {
     if (object.get("visible").strictEquals(false)) return;
     if (call(object.get("layers"), "test", {camera.get("layers")}).toBoolean()) {
         if (object.get("isGroup").toBoolean()) {
@@ -64,7 +106,7 @@ void projectObject(const JSValue& object, const JSValue& camera, const JSValue& 
                    (!object.get("frustumCulled").toBoolean() || call(object, "intersectsFrustum", {frustum}).toBoolean())) {
             const auto geometry = object.get("geometry");
             const auto material = object.get("material");
-            if (sort) {
+            if (renderer.get("sortObjects").strictEquals(true)) {
                 if (geometry.get("boundingSphere").isNull()) call(geometry, "computeBoundingSphere");
                 call(position, "copy", {geometry.get("boundingSphere").get("center")});
                 call(position, "applyMatrix4", {object.get("matrixWorld")});
@@ -80,7 +122,7 @@ void projectObject(const JSValue& object, const JSValue& camera, const JSValue& 
         }
     }
     forEach(object.get("children"), [&](const JSValue& child) {
-        projectObject(child, camera, list, frustum, projection, position, sort, groupOrder);
+        projectObject(renderer, child, camera, list, frustum, projection, position, groupOrder);
     });
 }
 
@@ -205,9 +247,13 @@ struct Renderer::State {
         return data;
     }
 
-    void bindTarget(const RenderTargetSelection& selection) {
+    void bindTarget(const JSValue& renderer, const RenderTargetSelection& selection, bool copyingScreenDepth = false) {
         const auto& target = selection.target;
-        VulkanNodeRender::setRenderTarget(*backend, target, selection.face, selection.mip);
+        const bool reversedDepth = renderer.get("reversedDepthBuffer").strictEquals(true);
+        VulkanNodeRender::setRenderTarget(*backend, target, selection.face, selection.mip, reversedDepth);
+        if (!target.isObject() && (renderer.get("depth").strictEquals(true) || renderer.get("stencil").strictEquals(true)))
+            VulkanNodeRender::updateScreenDepth(*backend, renderer.get("stencil").strictEquals(true),
+                reversedDepth, framebufferIndex(renderer.get("currentSamples")), copyingScreenDepth);
         if (!target.isObject()) return;
 
         auto data = getRenderTargetData(target);
@@ -298,7 +344,7 @@ struct Renderer::State {
             throw std::logic_error("THREE.Renderer: .clear() called before the backend is initialized. Use \"await renderer.init();\" before using this method.");
         const RenderTargetSelection selected{call(renderer, "getRenderTarget"), nullptr,
             framebufferIndex(call(renderer, "getActiveCubeFace")), framebufferIndex(call(renderer, "getActiveMipmapLevel"))};
-        bindTarget(selected);
+        bindTarget(renderer, selected);
         const bool offscreen = selected.target.isObject();
         const auto clearColor = clearColorValue(renderer);
         const auto clearDepth = call(renderer, "getClearDepth").toNumber();
@@ -332,9 +378,8 @@ struct Renderer::State {
         const auto current = currentRenderContext;
         const auto selected = call(renderer, "getRenderTarget");
         const RenderTargetSelection target = current ? current->target : RenderTargetSelection{
-            selected, call(renderer, "getMRT"), framebufferIndex(renderer.get("_activeCubeFace")),
-            framebufferIndex(renderer.get("_activeMipmapLevel"))};
-        bindTarget(target);
+            selected, call(renderer, "getMRT"), 0, 0};
+        bindTarget(renderer, target, texture.get("isDepthTexture").strictEquals(true));
         const auto samples = renderer.get("currentSamples").toNumber() >= 4 ? 4u : 1u;
         auto copy = VulkanNodeRender::prepareFramebufferCopy(*backend, texture, target.target, area, samples);
         if (current && current->drawing && current->views.layered) {
@@ -542,7 +587,7 @@ struct Renderer::State {
             };
             const auto submit = [&](std::uint32_t cameraIndex) {
                 command.viewport = views.viewport;
-                bindTarget(target);
+                bindTarget(renderer, target);
                 draw.submit(*backend, pass, cameraIndex);
                 countDraw();
             };
@@ -599,10 +644,6 @@ struct Renderer::State {
         if (renderer.get("_initialized").strictEquals(false))
             throw std::logic_error("THREE.Renderer: .render() called before the backend is initialized. Use \"await renderer.init();\" before rendering.");
         if (renderer.get("_isDeviceLost").strictEquals(true)) return {};
-        const bool arrayCamera = camera.get("isArrayCamera").toBoolean();
-        if (arrayCamera && camera.get("isMultiViewCamera").strictEquals(true))
-            throw std::logic_error("Vulkan ArrayCamera drawing does not yet support hardware multiview");
-
         struct Restore {
             State& state;
             RenderContext* renderContext;
@@ -623,6 +664,9 @@ struct Renderer::State {
         const auto depth = renderDepth++;
         const RenderTargetSelection target{call(renderer, "getRenderTarget"), call(renderer, "getMRT"),
             framebufferIndex(renderer.get("_activeCubeFace")), framebufferIndex(renderer.get("_activeMipmapLevel"))};
+        const auto xr = renderer.get("xr");
+        const bool useXRCamera = xr.isObject() && xr.get("isPresenting").strictEquals(true) &&
+            renderer.get("isOutputTarget").toBoolean();
         if (target.target.isObject() && target.target.get("depthBuffer").strictEquals(true)) {
             auto data = getRenderTargetData(target.target);
             if (!data.get("depthInitialized").strictEquals(true)) {
@@ -647,6 +691,12 @@ struct Renderer::State {
         ViewState views;
         RenderContext context{target, views};
         currentRenderContext = &context;
+        call(inspector, "beginRender", {timestamp, scene, camera, target.target});
+        if (scene.get("matrixWorldAutoUpdate").strictEquals(true)) call(scene, "updateMatrixWorld");
+        camera = call(renderer, "_updateCamera", {camera, useXRCamera});
+        const bool arrayCamera = camera.get("isArrayCamera").toBoolean();
+        if (arrayCamera && camera.get("isMultiViewCamera").strictEquals(true))
+            throw std::logic_error("Vulkan ArrayCamera drawing does not yet support hardware multiview");
         bool layeredDepth = false;
         double colorLayerCount = 1;
         if (arrayCamera) {
@@ -669,26 +719,6 @@ struct Renderer::State {
                 renderer.get("getPixelRatio").isCallable())
                 views.pixelRatio = call(renderer, "getPixelRatio").toNumber();
         }
-        call(inspector, "beginRender", {timestamp, scene, camera, target.target});
-        if (scene.get("matrixWorldAutoUpdate").strictEquals(true)) call(scene, "updateMatrixWorld");
-        const auto coordinates = renderer.get("coordinateSystem");
-        if (!camera.get("coordinateSystem").strictEquals(coordinates)) {
-            camera.set("coordinateSystem", coordinates);
-            if (arrayCamera) {
-                forEach(camera.get("cameras"), [&](JSValue subCamera) {
-                    subCamera.set("coordinateSystem", coordinates);
-                });
-            }
-            call(camera, "updateProjectionMatrix");
-            if (arrayCamera) {
-                forEach(camera.get("cameras"), [&](const JSValue& subCamera) {
-                    call(subCamera, "updateProjectionMatrix");
-                });
-            }
-        }
-        if (camera.get("parent").isNull() && camera.get("matrixWorldAutoUpdate").strictEquals(true))
-            call(camera, "updateMatrixWorld");
-
         if (fallbackScene.isUndefined()) fallbackScene = nativeSceneConstructor().construct();
         const auto sceneRef = scene.get("isScene").strictEquals(true) ? scene : fallbackScene;
         call(sceneRef, "onBeforeRender", {renderer, scene, camera, target.target});
@@ -696,18 +726,18 @@ struct Renderer::State {
         call(projection, "multiplyMatrices", {camera.get("projectionMatrix"), camera.get("matrixWorldInverse")});
         const auto frustum = arrayCamera ? nativeFrustumArrayConstructor().construct() : nativeFrustumConstructor().construct();
         if (arrayCamera) call(frustum, "setFromArrayCamera", {camera});
-        else call(frustum, "setFromProjectionMatrix", {projection, coordinates, camera.get("reversedDepth")});
+        else call(frustum, "setFromProjectionMatrix", {projection, camera.get("coordinateSystem"), camera.get("reversedDepth")});
         call(lists, "update", {JSValue(frame.frameId)});
         const auto list = call(lists, "get", {scene, camera, renderer.get("lighting")});
         call(list, "begin");
-        const auto sort = renderer.get("sortObjects").strictEquals(true);
-        projectObject(scene, camera, list, frustum, projection, nativeVector4Constructor().construct(), sort, 0);
+        projectObject(renderer, scene, camera, list, frustum, projection, nativeVector4Constructor().construct(), 0);
         call(list, "finish");
-        if (sort) call(list, "sort", {renderer.get("_opaqueSort"), renderer.get("_transparentSort")});
+        if (renderer.get("sortObjects").strictEquals(true))
+            call(list, "sort", {renderer.get("_opaqueSort"), renderer.get("_transparentSort")});
 
         const auto background = sceneRef.get("background");
         const bool backgroundColor = background.isObject() && background.get("isColor").strictEquals(true);
-        bindTarget(target);
+        bindTarget(renderer, target);
         const bool autoClear = renderer.get("autoClear").strictEquals(true) || backgroundColor;
         auto clearColor = clearColorValue(renderer);
         if (backgroundColor) {
@@ -762,7 +792,7 @@ struct Renderer::State {
                 drawList();
                 for (std::uint32_t layer = 0; layer < layerCount; ++layer) {
                     const RenderTargetSelection selection{target.target, target.mrt, layer, target.mip};
-                    bindTarget(selection);
+                    bindTarget(renderer, selection);
                     VulkanNodeRender::PassState layerPass;
                     beginPass(layerPass);
                     if (views.minDepth != 0 || views.maxDepth != 1) {
@@ -788,14 +818,14 @@ struct Renderer::State {
                     VulkanNodeRender::finish(*backend, target.target, layerPass, layer + 1 == layerCount);
                 }
             } catch (...) {
-                try { bindTarget(target); } catch (...) {}
+                try { bindTarget(renderer, target); } catch (...) {}
                 throw;
             }
-            bindTarget(target);
+            bindTarget(renderer, target);
         } else {
             beginPass(pass);
             drawList();
-            bindTarget(target);
+            bindTarget(renderer, target);
             VulkanNodeRender::finish(*backend, target.target, pass);
         }
         currentRenderContext = restore.renderContext;
@@ -1060,7 +1090,18 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     object_.set("_activeMipmapLevel", 0);
     object_.set("alpha", parameters.alpha);
     object_.set("stencil", backend ? VulkanNodeRender::defaultStencil(*backend) : parameters.stencil);
-    object_.set("reversedDepthBuffer", false);
+    object_.set("reversedDepthBuffer", backend ? VulkanNodeRender::defaultReversedDepth(*backend) : parameters.reversedDepthBuffer);
+    object_.set("_updateCamera", JSValue::function(updateCamera, {}, "_updateCamera", 2));
+    object_.set("_opaqueSort", nullptr);
+    object_.set("_transparentSort", nullptr);
+    for (const auto& [method, field] : {std::pair{"setOpaqueSort", "_opaqueSort"},
+                                       std::pair{"setTransparentSort", "_transparentSort"}}) {
+        object_.set(method, JSValue::function(+[](const JSValue& receiver, const Args& args, const Args& captures) -> JSValue {
+            auto target = receiver;
+            target.set(captures[0], argument(args, 0));
+            return {};
+        }, {field}, method, 1));
+    }
     object_.set("_clearDepth", 1);
     object_.set("_clearStencil", 0);
     object_.set("coordinateSystem", WebGPUCoordinateSystem);
@@ -1251,6 +1292,9 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
 Renderer::~Renderer() = default;
 
 JSValue Renderer::init() { return object_.get("init").call(object_); }
+
+void Renderer::setOpaqueSort(JSValue method) { call(object_, "setOpaqueSort", {method}); }
+void Renderer::setTransparentSort(JSValue method) { call(object_, "setTransparentSort", {method}); }
 
 JSValue Renderer::render(JSValue scene, JSValue camera) { return call(object_, "render", {scene, camera}); }
 

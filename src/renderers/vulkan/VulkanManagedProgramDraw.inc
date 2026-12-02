@@ -479,13 +479,14 @@ VkPipeline managedProgramPipeline(const ManagedProgramDrawSnapshot& draw, Manage
         throw std::logic_error("Managed Vulkan wide line rasterization is not implemented");
     VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
     raster.polygonMode = VK_POLYGON_MODE_FILL; raster.lineWidth = 1;
-    raster.depthBiasEnable = state.polygonOffset && mode >= 4;
+    raster.depthBiasEnable = state.polygonOffset && (draw.nodeCoordinates ? mode == 4 : mode >= 4);
     raster.depthBiasConstantFactor = float(state.polygonOffsetUnits);
     raster.depthBiasSlopeFactor = float(state.polygonOffsetFactor);
     VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
     const auto depthAspects = activeDepthStencilAttachments();
     const bool hasDepth = (depthAspects & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
-    depth.depthTestEnable = hasDepth && state.depthTest;
+    // WebGPU can write depth with an Always comparison when the material disables depth testing.
+    depth.depthTestEnable = hasDepth && (state.depthTest || (draw.nodeCoordinates && state.depthWrite));
     depth.depthWriteEnable = hasDepth && state.depthWrite;
     VkPipelineColorBlendAttachmentState blend{};
     VkPipelineColorBlendStateCreateInfo color{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
@@ -526,7 +527,13 @@ VkPipeline managedProgramPipeline(const ManagedProgramDrawSnapshot& draw, Manage
             backSide && !draw.nodeCoordinates ? VK_CULL_MODE_FRONT_BIT : VK_CULL_MODE_BACK_BIT;
         const bool clockwise = draw.frontFaceCW != (backSide && draw.nodeCoordinates);
         raster.frontFace = clockwise ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
-        depth.depthCompareOp = depthCompare(state.depthFunc, draw.reversed);
+        if (draw.nodeCoordinates && state.depthFunc < 0) {
+            if (hasDepth && (state.depthWrite || (draw.nodeStencil && draw.nodeStencil->depthFailOp != VK_STENCIL_OP_KEEP)))
+                throw std::invalid_argument("Node render pipeline requires a valid depth comparison");
+            depth.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+        } else {
+            depth.depthCompareOp = depthCompare(state.depthFunc, draw.reversed);
+        }
         if (draw.nodeStencil) {
             depth.stencilTestEnable = VK_TRUE;
             depth.front = depth.back = *draw.nodeStencil;
