@@ -44,6 +44,7 @@
 #include "tsl/display/MotionBlur.h"
 #include "tsl/display/Shape.h"
 #include "tsl/display/boxBlur.h"
+#include "tsl/display/RGBShiftNode.h"
 #include "tsl/display/hashBlur.h"
 #include "tsl/display/lensDirt.h"
 #endif
@@ -56,6 +57,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <numbers>
 #include <thread>
 #include <vector>
 
@@ -362,6 +364,38 @@ void runDisplayAddons(bool validation) {
     const auto band = texture(4, 1, {{90, 0, 0}, {0, 60, 0}, {0, 0, 30}, black});
     const auto velocity = nativeTSLBaseBinding("vec2").call({}, {0.5, 0});
     const auto samples = nativeTSLBaseBinding("int").call({}, {3});
+    // rgb-shift-pixels.html samples a 3 x 3 texture with distinct R, G, B and alpha at every texel.
+    std::vector<RGB> channelColors;
+    std::vector<std::uint8_t> channelAlpha;
+    for (int i = 0; i < 9; ++i) {
+        channelColors.push_back({static_cast<std::uint8_t>(10 + 20 * i), static_cast<std::uint8_t>(100 + i),
+                                 static_cast<std::uint8_t>(210 - 15 * i)});
+        channelAlpha.push_back(static_cast<std::uint8_t>(30 + 13 * i));
+    }
+    const auto grid = texture(3, 3, channelColors, channelAlpha);
+    const auto rgbShift = nativeRGBShiftNodeBinding("rgbShift");
+    const auto renderShift = [&](const Args& args, bool alpha = false) {
+        const auto shifted = rgbShift.call({}, args);
+        return render(vec4.call({}, {shifted.get(alpha ? "aaa" : "rgb"), 1}));
+    };
+    const Args horizontal{grid, 1.0 / 3, 0};
+    const auto horizontalPixels = renderShift(horizontal);
+    expectPixel(horizontalPixels, 24, 24, {110, 104, 165}, "Horizontal RGB shift");
+    expectPixel(horizontalPixels, 2, 24, {90, 103, 165}, "Horizontal RGB shift clamps left");
+    expectPixel(renderShift(horizontal, true), 2, 24, {69, 69, 69}, "RGB shift keeps center alpha");
+    const Args vertical{grid, 1.0 / 3, std::numbers::pi / 2};
+    const auto verticalPixels = renderShift(vertical);
+    expectPixel(verticalPixels, 24, 24, {150, 104, 195}, "Vertical RGB shift");
+    expectPixel(verticalPixels, 24, 2, {150, 107, 150}, "Vertical RGB shift clamps top");
+    expectPixel(renderShift(vertical, true), 24, 2, {121, 121, 121}, "Vertical shift keeps center alpha");
+    const auto fixedUV = [&](double x, double y) {
+        return call(grid, "sample", {nativeTSLBaseBinding("vec2").call({}, {x, y})});
+    };
+    const auto defaultShift = renderShift({fixedUV(.332, .5)});
+    expectPixel(defaultShift, 12, 8, {90, 103, 165}, "Default RGB shift crosses a texel boundary");
+    expectPixel(defaultShift, 38, 40, {90, 103, 165}, "RGB shift honors custom UV across the quad");
+    expectPixel(renderShift({fixedUV(.85, .15), 0, 1}), 24, 24, {50, 102, 180}, "Zero RGB shift");
+
     const auto motion = nativeMotionBlurBinding("motionBlur").call({}, {band, velocity, samples});
     const auto motionPixels = render(motion);
     // The initial sample plus the inclusive loop use offsets 0, 0, 0.25 and 0.5, divided by 3.

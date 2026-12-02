@@ -8,9 +8,11 @@
 #include "nodes/display/ScreenNode.h"
 #include "nodes/tsl/TSLBase.h"
 #include "nodes/tsl/TSLFunctionRuntime.h"
+#include "nodes/utils/SampleNode.h"
 #include "textures/Texture.h"
 #include "tsl/display/MotionBlur.h"
 #include "tsl/display/DotScreenNode.h"
+#include "tsl/display/RGBShiftNode.h"
 #include "tsl/display/Shape.h"
 #include "tsl/display/boxBlur.h"
 #include "tsl/display/hashBlur.h"
@@ -290,13 +292,68 @@ JSValue dotScreenEffect(const JSValue& mode) {
     return Graph(true)(output);
 }
 
+JSValue texture(const char* name, const JSValue& uv = {}) {
+    auto image = nativeTextureConstructor().construct();
+    image.set("name", name);
+    return nativeTextureNodeBinding("texture").call({}, {image, uv});
+}
+
+JSValue rgbShiftEffect(const JSValue& mode) {
+    const auto module = nativeRGBShiftNodeModule();
+    if (module.ownPropertyNames() != std::vector<std::string>{"default", "rgbShift"})
+        throw std::runtime_error("Unexpected RGBShiftNode exports");
+    const auto ctor = module.get("default"), factory = module.get("rgbShift");
+    const auto coord = node("vec2", {.125, .875});
+    auto original = texture("original", mode.strictEquals("default") ? JSValue{} : coord);
+    const auto amount = node("float", {-.25}), angle = node("float", {.375});
+    const auto calls = JSValue::array();
+    JSValue source = original;
+    if (mode.strictEquals("converted")) source = node("vec4", {.18, .39, .74, .61});
+    if (mode.strictEquals("pass")) {
+        source = JSValue::object();
+        own(source, "isPassNode", true);
+        own(source, "getTextureNode", JSValue::function([](const JSValue&, const Args&, const Args& captures) {
+            push(captures[0], "getTextureNode");
+            return captures[1];
+        }, {calls, original}, "", 0));
+    }
+    if (mode.strictEquals("sample")) {
+        const auto callback = JSValue::function([](const JSValue&, const Args& args, const Args& captures) {
+            push(captures[0], arg(args, 0));
+            return invoke(captures[1], "sample")({arg(args, 0)});
+        }, {calls, original}, "", 1);
+        source = nativeSampleNodeConstructor().construct({callback, coord});
+    }
+    JSValue effect;
+    if (mode.strictEquals("nodes")) effect = ctor.construct({source, amount, angle});
+    else if (mode.strictEquals("zero")) effect = factory.call({}, {source, 0, {}});
+    else effect = factory.call({}, {source});
+    const auto selected = effect.get("textureNode");
+    auto out = JSValue::object();
+    own(out, "classInfo", array({ctor.get("type"), ctor.get("length"), factory.get("length"), effect.instanceOf(ctor),
+        effect.instanceOf(nativeNodeConstructor()), effect.get("nodeType")}));
+    own(out, "identity", array({selected.sameValue(source), selected.sameValue(original),
+        ctor.construct({source}).get("textureNode").sameValue(source), effect.get("amount").sameValue(amount),
+        effect.get("angle").sameValue(angle)}));
+    own(out, "coord", coord);
+    own(out, "amount", effect.get("amount"));
+    own(out, "angle", effect.get("angle"));
+    own(out, "texture", selected);
+    const auto invocation = invoke(effect, "setup")();
+    if (mode.strictEquals("changed")) {
+        effect.set("textureNode", texture("replacement"));
+        original.set("uvNode", node("vec2", {.25, .5}));
+        effect.set("amount", amount);
+        effect.set("angle", angle);
+    }
+    own(out, "invocation", invocation);
+    own(out, "result", stacked([&] { return invoke(invocation.get("node").get("shaderNode"), "jsFunc")(); }));
+    own(out, "calls", calls);
+    return Graph(true)(out);
+}
+
 JSValue displayEffect(const std::string& kind, const JSValue& mode) {
     const auto coord = node("vec2", {.125, .875});
-    const auto texture = [](const char* name, const JSValue& uv = {}) {
-        auto image = nativeTextureConstructor().construct();
-        image.set("name", name);
-        return nativeTextureNodeBinding("texture").call({}, {image, uv});
-    };
     JSValue module;
     Args args;
     if (kind == "circle") {
@@ -385,6 +442,7 @@ JSValue evaluate(const JSValue& request) {
     if (kind.strictEquals("raymarch")) return raymarch(mode.strictEquals("node"));
     if (kind.strictEquals("soft")) return soft(mode);
     if (kind.strictEquals("dotScreen")) return dotScreenEffect(mode);
+    if (kind.strictEquals("rgbShift")) return rgbShiftEffect(mode);
     if (kind.strictEquals("circle") || kind.strictEquals("motionBlur") || kind.strictEquals("lensDirt") ||
         kind.strictEquals("hashBlur") || kind.strictEquals("boxBlur"))
         return displayEffect(kind.toString(), mode);

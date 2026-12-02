@@ -1,3 +1,8 @@
+# 2026-12-03 RGBShiftNode 的逐通道取样
+
+- RGBShiftNode 构造器和 rgbShift 工厂已移植。setup 捕获初始纹理和 UV，节点执行时读取 amount 和 angle。固定版差分和 Windows Vulkan 已核对红蓝通道沿相反方向偏移、绿色和透明度留在中心的行为。
+- 当前仍有 266 个官方扩展缺少对应文件。后续可用同一组固定坐标在其他平台复测。浏览器端参考页为 test/unit/utils/parity/rgb-shift-pixels.html。
+
 # 2026-12-03 DotScreen 节点及 Vulkan 像素对照
 
 - DotScreenNode 的类、工厂和两个延迟执行的着色器函数已移植到 C++。29 个 TSL 扩展差分场景通过，其中 4 个核对本节点。固定版 three.js 与 Windows Vulkan 的七处像素匹配，复测页面为 test/unit/utils/parity/dot-screen-pixels.html。

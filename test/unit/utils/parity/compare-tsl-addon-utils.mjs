@@ -21,6 +21,8 @@ const { softParticles } = await load('examples/jsm/tsl/utils/SoftParticles.js');
 const { Node, Texture } = await load('build/three.webgpu.js');
 const dots = await load('examples/jsm/tsl/display/DotScreenNode.js');
 assert.deepEqual(Object.keys(dots), ['default', 'dotScreen']);
+const shifts = await load('examples/jsm/tsl/display/RGBShiftNode.js');
+assert.deepEqual(Object.keys(shifts), ['default', 'rgbShift']);
 const displays = {};
 for (const [file, name] of [['Shape', 'circle'], ['MotionBlur', 'motionBlur'], ['lensDirt', 'lensDirt'], ['hashBlur', 'hashBlur'], ['boxBlur', 'boxBlur']]) {
     const module = await load('examples/jsm/tsl/display/' + file + '.js');
@@ -120,14 +122,53 @@ function dotScreenEffect(mode) {
     return graph(output, true);
 }
 
+function texture(name, uv) {
+    const image = new Texture();
+    image.name = name;
+    return tsl.texture(image, uv);
+}
+
+function rgbShiftEffect(mode) {
+    const {default: RGBShiftNode, rgbShift} = shifts;
+    const coord = tsl.vec2(.125, .875);
+    const original = texture('original', mode === 'default' ? undefined : coord);
+    const amount = tsl.float(-.25), angle = tsl.float(.375);
+    const calls = [];
+    let source = original;
+    if (mode === 'converted') source = tsl.vec4(.18, .39, .74, .61);
+    if (mode === 'pass') source = { isPassNode: true, getTextureNode() { calls.push('getTextureNode'); return original; } };
+    if (mode === 'sample') source = new tsl.SampleNode(uv => { calls.push(uv); return original.sample(uv); }, coord);
+    const effect = mode === 'nodes' ? new RGBShiftNode(source, amount, angle) :
+        mode === 'zero' ? rgbShift(source, 0, undefined) : rgbShift(source);
+    const selected = effect.textureNode;
+    const out = {
+        classInfo: [RGBShiftNode.type, RGBShiftNode.length, rgbShift.length, effect instanceof RGBShiftNode,
+            effect instanceof Node, effect.nodeType],
+        identity: [selected === source, selected === original, new RGBShiftNode(source).textureNode === source,
+            effect.amount === amount, effect.angle === angle],
+        coord, amount: effect.amount, angle: effect.angle, texture: selected
+    };
+    const invocation = effect.setup();
+    if (mode === 'changed') {
+        effect.textureNode = texture('replacement');
+        original.uvNode = tsl.vec2(.25, .5);
+        effect.amount = amount;
+        effect.angle = angle;
+    }
+    out.invocation = invocation;
+    out.result = stacked(() => invocation.node.shaderNode.jsFunc());
+    out.calls = calls;
+    if (mode === 'pass') assert.deepEqual(calls, ['getTextureNode']);
+    if (mode === 'sample') {
+        assert.equal(calls.length, 3);
+        assert.equal(calls[1], coord);
+    }
+    return graph(out, true);
+}
+
 function displayEffect(kind, mode) {
     const args = [];
     const coord = tsl.vec2(.125, .875);
-    function texture(name, uv) {
-        const image = new Texture();
-        image.name = name;
-        return tsl.texture(image, uv);
-    }
     if (kind === 'circle') {
         if (mode === 'partial') args.push(undefined, tsl.float(.25));
         if (mode === 'explicit') args.push(tsl.float(.8), tsl.float(0), coord);
@@ -217,6 +258,7 @@ function evaluate({ kind, mode }) {
         return graph({ result, reads, contrast });
     }
     case 'dotScreen': return dotScreenEffect(mode);
+    case 'rgbShift': return rgbShiftEffect(mode);
     case 'circle': case 'motionBlur': case 'lensDirt': case 'hashBlur': case 'boxBlur': return displayEffect(kind, mode);
     default: throw new Error('Unknown TSL addon scenario');
     }
@@ -230,6 +272,7 @@ const cases = [
     ...['default', 'explicit'].map(mode => ({ kind: 'motionBlur', mode })),
     ...['default', 'explicit', 'converted'].map(mode => ({ kind: 'lensDirt', mode })),
     ...['default', 'nodes', 'partial', 'changed'].map(mode => ({kind: 'dotScreen', mode})),
+    ...['default', 'nodes', 'zero', 'pass', 'sample', 'converted', 'changed'].map(mode => ({kind: 'rgbShift', mode})),
     ...['hashBlur', 'boxBlur'].flatMap(kind =>
         ['default', 'explicit', 'premultiplied', 'zero', 'converted'].map(mode => ({ kind, mode })))
 ];

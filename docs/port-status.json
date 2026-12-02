@@ -247,9 +247,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 674,
+    "partial-unverified": 675,
     "vulkan-port-pending": 290,
-    "missing": 267,
+    "missing": 266,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -263,8 +263,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 267,
-        "partial-unverified": 209,
+        "missing": 266,
+        "partial-unverified": 210,
         "dependency-unverified": 20
       }
     }
@@ -631,7 +631,7 @@
       "path": "examples/jsm/tsl/display",
       "upstreamFiles": 49,
       "moduleCount": 49,
-      "modulesWithCppFiles": 8,
+      "modulesWithCppFiles": 9,
       "verifiedComplete": 0
     },
     {
@@ -34063,11 +34063,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "8fb63f550eec8a2bfd4075c6b89daabd457264e408f3e3ab8a99baaec02333a3",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/tsl/display/RGBShiftNode.h",
+      "implementation": "examples/jsm/tsl/display/RGBShiftNode.cpp",
       "expectedHeader": "examples/jsm/tsl/display/RGBShiftNode.h",
       "expectedImplementation": "examples/jsm/tsl/display/RGBShiftNode.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {

@@ -1,0 +1,64 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>three.js RGBShiftNode pixel reference</title>
+<!-- Serve this page with the pinned three.js checkout as the HTTP root. -->
+<script type="importmap">
+{"imports":{"three":"/build/three.webgpu.js","three/webgpu":"/build/three.webgpu.js","three/tsl":"/build/three.tsl.js"}}
+</script>
+<pre id="result"></pre>
+<script type="module">
+import { DataTexture, NearestFilter, LinearSRGBColorSpace, Mesh, MeshBasicNodeMaterial, OrthographicCamera, PlaneGeometry,
+    RenderTarget, Scene, WebGPURenderer } from 'three/webgpu';
+import { texture, vec2, vec4 } from 'three/tsl';
+import { rgbShift } from '/examples/jsm/tsl/display/RGBShiftNode.js';
+
+const output = document.querySelector('#result');
+try {
+    const renderer = new WebGPURenderer();
+    await renderer.init();
+    if (!renderer.backend.isWebGPUBackend) throw new Error('WebGPU backend required');
+    renderer.setSize(48, 48);
+    renderer.outputColorSpace = LinearSRGBColorSpace;
+    const scene = new Scene();
+    const camera = new OrthographicCamera(-1, 1, 1, -1, .1, 10);
+    camera.position.set(.1, 0, 3);
+    const material = new MeshBasicNodeMaterial();
+    const mesh = new Mesh(new PlaneGeometry(2, 2), material);
+    mesh.position.x = .1;
+    scene.add(mesh);
+    const target = new RenderTarget(48, 48);
+    renderer.setRenderTarget(target);
+    const bytes = new Uint8Array(3 * 3 * 4);
+    for (let i = 0; i < 9; i++) bytes.set([10 + 20 * i, 100 + i, 210 - 15 * i, 30 + 13 * i], 4 * i);
+    const map = new DataTexture(bytes, 3, 3);
+    map.minFilter = map.magFilter = NearestFilter;
+    map.needsUpdate = true;
+    const results = [];
+    for (const [args, coords, points] of [
+        [[1/3, 0], null, [[24, 24], [2, 24]]],
+        [[1/3, Math.PI / 2], null, [[24, 24], [24, 2]]],
+        [[], [.332, .5], [[12, 8], [38, 40]]],
+        [[0, 1], [.85, .15], [[24, 24]]]
+    ]) {
+        const input = texture(map, coords ? vec2(...coords) : null);
+        const shifted = rgbShift(input, ...args);
+        const values = [];
+        for (const fragment of [vec4(shifted.rgb, 1), vec4(shifted.aaa, 1)]) {
+            material.fragmentNode = fragment;
+            material.needsUpdate = true;
+            renderer.render(scene, camera);
+            for (const [x, y] of points) {
+                const rgba = await renderer.readRenderTargetPixelsAsync(target, x, y, 1, 1);
+                values.push(Array.from(rgba.slice(0, 3)));
+            }
+        }
+        results.push(values);
+    }
+    map.dispose();
+    target.dispose();
+    await renderer.dispose();
+    output.textContent = JSON.stringify(results);
+} catch (error) {
+    output.textContent = error.stack || String(error);
+}
+</script>
