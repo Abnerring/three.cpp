@@ -10,6 +10,8 @@
 #include "catch.hpp"
 
 #include <memory>
+#include <string>
+#include <vector>
 
 TEST_CASE("DebugEnvironment builds the room, the light and three boxes") {
     DebugEnvironment environment;
@@ -81,4 +83,27 @@ TEST_CASE("DebugEnvironment disposes every shared resource once") {
     environment.dispose();
     REQUIRE(geometryEvents == 2);
     REQUIRE(materialEvents == 8);
+}
+
+TEST_CASE("DebugEnvironment disposes resources in JavaScript Set order") {
+    DebugEnvironment environment;
+    const auto room = std::dynamic_pointer_cast<Mesh>(environment.children[0]);
+    const auto first = std::dynamic_pointer_cast<Mesh>(environment.children[2]);
+    const auto second = std::dynamic_pointer_cast<Mesh>(environment.children[3]);
+    const auto third = std::dynamic_pointer_cast<Mesh>(environment.children[4]);
+    REQUIRE(room != nullptr);
+    REQUIRE(first != nullptr);
+    REQUIRE(second != nullptr);
+    REQUIRE(third != nullptr);
+
+    std::vector<std::string> disposed;
+    room->geometry->addEventListener("dispose", [&disposed](Event&) { disposed.emplace_back("geometry"); });
+    room->material->addEventListener("dispose", [&disposed](Event&) { disposed.emplace_back("room"); });
+    first->material->addEventListener("dispose", [&disposed](Event&) { disposed.emplace_back("red"); });
+    second->material->addEventListener("dispose", [&disposed](Event&) { disposed.emplace_back("green"); });
+    third->material->addEventListener("dispose", [&disposed](Event&) { disposed.emplace_back("blue"); });
+
+    environment.dispose();
+
+    REQUIRE(disposed == std::vector<std::string>{"geometry", "room", "red", "green", "blue"});
 }

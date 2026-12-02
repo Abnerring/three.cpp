@@ -8,8 +8,9 @@
 #include "math/Color.h"
 #include "objects/Mesh.h"
 
+#include <algorithm>
 #include <memory>
-#include <unordered_set>
+#include <variant>
 #include <vector>
 
 DebugEnvironment::DebugEnvironment() : Scene() {
@@ -51,22 +52,26 @@ DebugEnvironment::DebugEnvironment() : Scene() {
 }
 
 void DebugEnvironment::dispose() {
-    // const resources = new Set(); this.traverse( object => { if ( object.isMesh ) { ... } } )
-    std::unordered_set<BufferGeometry*> geometries;
-    std::unordered_set<Material*> materials;
-    std::vector<BufferGeometry*> geometryOrder;
-    std::vector<Material*> materialOrder;
+    // JavaScript uses one Set, so identity de-duplication and insertion order
+    // span both geometry and material resources.
+    using Resource = std::variant<BufferGeometry*, Material*>;
+    std::vector<Resource> resources;
+    const auto addResource = [&resources](auto* resource) {
+        if (resource == nullptr) return;
+        const Resource candidate{resource};
+        if (std::find(resources.begin(), resources.end(), candidate) == resources.end()) {
+            resources.push_back(candidate);
+        }
+    };
+
     traverse([&](Object3D& object) {
         if (!object.isMesh) return;
         const auto mesh = dynamic_cast<Mesh*>(&object);
         if (mesh == nullptr) return;
-        if (mesh->geometry && geometries.insert(mesh->geometry.get()).second) {
-            geometryOrder.push_back(mesh->geometry.get());
-        }
-        if (mesh->material && materials.insert(mesh->material.get()).second) {
-            materialOrder.push_back(mesh->material.get());
-        }
+        addResource(mesh->geometry.get());
+        addResource(mesh->material.get());
     });
-    for (auto* geometry : geometryOrder) geometry->dispose();
-    for (auto* material : materialOrder) material->dispose();
+    for (const auto& resource : resources) {
+        std::visit([](auto* value) { value->dispose(); }, resource);
+    }
 }
