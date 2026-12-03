@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "core/JSMap.h"
 #include "nodes/core/NodeUtils.h"
 #include "nodes/lighting/LightsNode.h"
 #include "nodes/lighting/LightingNodeRuntime.h"
@@ -32,10 +33,11 @@ bool isSpecialSpotLight(const JSValue& light) {
     return !light.get("map").isNull() || !light.get("colorNode").isUndefined();
 }
 
-bool isBatchable(const JSValue& light, const std::string& name) {
+bool isBatchable(const JSValue& light) {
     if (light.get("isNode").strictEquals(true)) return false;
     if (light.get("castShadow").strictEquals(true)) return false;
     if (isSpecialSpotLight(light)) return false;
+    const auto name = typeName(light);
     return std::find(std::begin(kLightTypes), std::end(kLightTypes), name) != std::end(kLightTypes);
 }
 
@@ -60,7 +62,7 @@ JSValue customCacheKey(const JSValue& self, const Args&, const Args&) {
     const auto baseKey = basePrototype.get("customCacheKey").call(self);
 
     std::vector<std::string> names;
-    for (const auto& name : self.get("_dataNodes").ownPropertyNames()) names.push_back(name);
+    each(JSMap(self.get("_dataNodes")).keys(), [&](const JSValue& name) { names.push_back(name.toString()); });
     std::sort(names.begin(), names.end());
 
     auto values = JSValue::array();
@@ -77,37 +79,34 @@ JSValue setupLightsNode(const JSValue& self, const Args& args, const Args&) {
     const auto builder = arg(args, 0);
     const auto parent = nativeLightsNodeConstructor().get("prototype").get("setupLightsNode");
     auto lightNodes = parent.call(self, {builder});
-    for (const auto& name : self.get("_dataNodes").ownPropertyNames()) {
-        lightNodes.set(lightNodes.length(), self.get("_dataNodes").get(name));
-    }
+    each(JSMap(self.get("_dataNodes")).values(), [&](const JSValue& node) { invoke(lightNodes, "push")({node}); });
     return lightNodes;
 }
 
 JSValue setLights(const JSValue& self, const Args& args, const Args&) {
-    const auto lights = arg(args, 0, JSValue::array());
+    const auto lights = arg(args, 0);
     auto builtinLights = self.get("_builtinLights");
     builtinLights.set("length", JSValue(0.0));
-    auto lightsByType = JSValue::object(nullptr);
+    JSMap lightsByType;
 
-    const auto count = lights.length();
-    for (unsigned i = 0; i < count; ++i) {
-        const auto light = lights.get(JSValue(static_cast<double>(i)));
-        const auto name = typeName(light);
-        if (!isBatchable(light, name)) {
+    each(lights, [&](const JSValue& light) {
+        if (!isBatchable(light)) {
             builtinLights.set(builtinLights.length(), light);
-            continue;
+            return;
         }
 
+        const auto name = typeName(light);
         auto typeLights = lightsByType.get(name);
         if (typeLights.isUndefined()) {
             typeLights = JSValue::array();
             lightsByType.set(name, typeLights);
         }
         typeLights.set(typeLights.length(), light);
-    }
+    });
 
-    auto dataNodes = self.get("_dataNodes");
-    for (const auto& name : lightsByType.ownPropertyNames()) {
+    JSMap dataNodes(self.get("_dataNodes"));
+    each(lightsByType.keys(), [&](const JSValue& key) {
+        const auto name = key.toString();
         if (!dataNodes.has(name)) {
             const auto constructor = dataNodeConstructor(name);
             if (name == "AmbientLight") {
@@ -121,13 +120,13 @@ JSValue setLights(const JSValue& self, const Args& args, const Args&) {
                 dataNodes.set(name, constructor.construct({self.get(maxProperty)}));
             }
         }
-    }
+    });
 
-    for (const auto& name : dataNodes.ownPropertyNames()) {
-        const auto typeLights = lightsByType.get(name);
+    each(dataNodes.entries(), [&](const JSValue& entry) {
+        const auto typeLights = lightsByType.get(entry.get("0"));
         const auto value = typeLights.isUndefined() ? JSValue::array() : typeLights;
-        invoke(dataNodes.get(name), "setLights")({value});
-    }
+        invoke(entry.get("1"), "setLights")({value});
+    });
 
     const auto parent = nativeLightsNodeConstructor().get("prototype").get("setLights");
     return parent.call(self, {lights});
@@ -138,8 +137,8 @@ JSValue getBuiltinLights(const JSValue& self, const Args&, const Args&) {
 }
 
 JSValue hasLights(const JSValue& self, const Args&, const Args&) {
-    return JSValue(self.get("_builtinLights").length() > 0 ||
-                   self.get("_dataNodes").ownPropertyNames().size() > 0);
+    return nativeLightsNodeConstructor().get("prototype").get("hasLights", self).toBoolean() ||
+           JSMap(self.get("_dataNodes")).size() > 0;
 }
 
 JSValue dynamicLightsFactory(const JSValue&, const Args& args, const Args& captures) {
@@ -165,7 +164,7 @@ JSValue nativeDynamicLightsNodeModule() {
 
     const auto base = nativeLightsNodeConstructor();
     const auto ctor = makeClass(
-        "DynamicLightsNode", 1, base,
+        "DynamicLightsNode", 0, base,
         +[](const JSValue& target, const Args& args, const Args& captures) -> JSValue {
             const auto options = arg(args, 0, JSValue::object());
             auto self = superConstruct(target, captures, {});
@@ -174,7 +173,7 @@ JSValue nativeDynamicLightsNodeModule() {
             maxCountFor(self, options, "maxSpotLights", 16.0);
             maxCountFor(self, options, "maxHemisphereLights", 4.0);
             self.set("_builtinLights", JSValue::array());
-            self.set("_dataNodes", JSValue::object(nullptr));
+            self.set("_dataNodes", createNativeMap());
             return self;
         },
         {}, "", "");

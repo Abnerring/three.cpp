@@ -30,8 +30,7 @@ void warnTooMany(const JSValue& lights, const JSValue& maxCount) {
 
 JSValue update(const JSValue& self, const Args&, const Args&) {
     const auto lights = self.get("_lights");
-    const auto count = std::min<std::size_t>(lights.length(),
-                                             static_cast<std::size_t>(self.get("maxCount").toNumber()));
+    const double count = std::min(self.get("maxCount").toNumber(), static_cast<double>(lights.length()));
     self.get("countNode").set("value", static_cast<double>(count));
 
     for (std::size_t i = 0; i < count; ++i) {
@@ -99,7 +98,7 @@ JSValue nativeHemisphereLightDataNodeModule() {
     nativeMathNodeModule();
     const auto base = nativeNodeConstructor();
     const auto ctor = LightingNodeRuntime::makeClass(
-        "HemisphereLightDataNode", 1, base,
+        "HemisphereLightDataNode", 0, base,
         +[](const JSValue& target, const Args& args, const Args& captures) -> JSValue {
             const auto maxCount = arg(args, 0, JSValue(4.0));
             auto self = UtilityNodeRuntime::superConstruct(target, captures, {});
@@ -108,7 +107,7 @@ JSValue nativeHemisphereLightDataNodeModule() {
             auto sky = JSValue::array();
             auto ground = JSValue::array();
             auto directions = JSValue::array();
-            const auto count = static_cast<std::size_t>(maxCount.toNumber());
+            const double count = maxCount.toNumber();
             for (std::size_t i = 0; i < count; ++i) {
                 sky.set(JSValue(static_cast<double>(i)), nativeColorConstructor().construct());
                 ground.set(JSValue(static_cast<double>(i)), nativeColorConstructor().construct());

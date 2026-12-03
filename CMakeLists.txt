@@ -668,6 +668,7 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/tsl/display/Shape.cpp
         examples/jsm/tsl/display/boxBlur.cpp
         examples/jsm/tsl/display/hashBlur.cpp
+        examples/jsm/tsl/display/depthAwareBlend.cpp
         examples/jsm/tsl/display/lensDirt.cpp
         examples/jsm/tsl/math/Bayer.cpp
         examples/jsm/tsl/math/curlNoise.cpp
@@ -685,6 +686,7 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/tsl/lighting/DynamicLightsNode.cpp
         examples/jsm/tsl/lighting/LightProbeGridNode.cpp
         examples/jsm/tsl/lighting/ClusteredLightsNode.cpp
+        examples/jsm/lighting/DynamicLighting.cpp
         examples/jsm/lighting/ClusteredLighting.cpp
         examples/jsm/math/SimplexNoise.cpp
         examples/jsm/math/MeshSurfaceSampler.cpp
@@ -717,6 +719,7 @@ if(THREECPP_BUILD_ADDONS)
     examples/jsm/helpers/RectAreaLightHelper.cpp
     examples/jsm/exporters/STLExporter.cpp
     examples/jsm/exporters/OBJExporter.cpp
+    examples/jsm/utils/GeometryCompressionUtils.cpp
     examples/jsm/utils/SceneUtils.cpp
         examples/jsm/capabilities/WebGL.cpp
         examples/jsm/capabilities/WebGPU.cpp

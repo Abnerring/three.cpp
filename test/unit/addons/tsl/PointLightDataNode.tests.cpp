@@ -24,6 +24,20 @@ JSValue pointLight() {
 
 }  // namespace
 
+TEST_CASE("Point light batches preserve the configured numeric capacity", "[point-light-data-node]") {
+    const auto capacity = GENERATE(-1.0, 1.5);
+    const auto node = nativePointLightDataNodeConstructor().construct({capacity});
+    REQUIRE(node.get("_colors").length() == (capacity < 0 ? 0 : 2));
+    auto lights = JSValue::array();
+    invoke(lights, "push")({pointLight(), pointLight()});
+    invoke(node, "setLights")({lights});
+    auto frame = JSValue::object(), camera = JSValue::object();
+    camera.set("matrixWorldInverse", nativeMatrix4Constructor().construct());
+    frame.set("camera", camera);
+    invoke(node, "update")({frame});
+    REQUIRE(node.get("countNode").get("value").strictEquals(capacity));
+}
+
 TEST_CASE("PointLightDataNode stores bounded color, position, cutoff, and decay", "[point-light-data-node]") {
     const auto constructor = nativePointLightDataNodeConstructor();
     REQUIRE(constructor.get("name").strictEquals("PointLightDataNode"));

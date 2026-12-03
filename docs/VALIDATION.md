@@ -1,3 +1,11 @@
+# 2026-12-03 动态光照、深度混合与几何压缩
+
+固定版 three.js 的 WebGPURenderer 与 Windows Vulkan 在同一网格上对照了七帧动态光照，覆盖点光、环境光、方向光、半球光和聚光灯。已有点光源从红变蓝后，两端均在下一帧从 RGB (64,64,0) 变为 (0,64,64)。前六帧完全一致，第七帧加入聚光灯后 WebGPU 的蓝色为 128，Vulkan 为 127。前四帧复用一个场景，后三帧复用第二个场景，以适应参考设备的片元 uniform buffer 数量限制。更改点光数量后批次身份和缓存键保持稳定，现代 Renderer 的 drawObject 仍逐次生成 WGSL 并用 Tint 编译顶点与片元着色器。还需验证只改灯光数据时沿用原着色器，首次加入新灯型时重新构建。
+
+depthAwareBlend 在真实深度边界两侧取五个样点。默认参数和显式零半径共十个样点的红、绿与透明度通道在两个后端间误差均不超过一个量化单位。动态光照与深度混合的 Vulkan 检查均开启 Khronos 同步验证。可复测的上游参考页分别为 test/unit/utils/parity/dynamic-lighting-pixels.html 和 test/unit/utils/parity/depth-aware-blend-pixels.html。Linux 和 macOS 的这两组像素仍待实测。
+
+几何压缩的 67 个固定版差分场景通过，覆盖四种法线编码、位置与 UV 量化、缺失属性、重复压缩、字符串分量和读取过程中变化的数组长度。修正最后两类输入后重建的几何专项通过 3 个用例、24 条断言。
+
 # 2026-12-03 SpecularHelpers 的片元输出
 
 固定版 WebGPURenderer 的十组 RGBA8 读回来自 `test/unit/utils/parity/specular-helpers-pixels.html`。两种表面分别以金属度 0.8 和 0 取样，覆盖 GGX 结构的反射方向、RGB 权重、方向概率密度、视线夹角余弦、粗糙度参数和 Fresnel 反射率。另两组像素覆盖环境方向、环境方向概率密度、多重重要性采样和高光主方向因子。Windows 上 `VulkanNodeDrawTests --specular-helpers --validation` 通过 Khronos 同步验证，每个 RGB 通道允许 1 个量化单位的误差。

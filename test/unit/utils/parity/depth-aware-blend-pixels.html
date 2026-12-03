@@ -1,0 +1,67 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>three.js depth-aware blend pixel reference</title>
+<script type="importmap">
+{"imports":{"three":"/build/three.webgpu.js","three/webgpu":"/build/three.webgpu.js","three/tsl":"/build/three.tsl.js"}}
+</script>
+<pre id="result"></pre>
+<script type="module">
+import { DataTexture, DepthTexture, FloatType, LinearSRGBColorSpace, Mesh, MeshBasicNodeMaterial, NearestFilter,
+    OrthographicCamera, PerspectiveCamera, PlaneGeometry, RenderTarget, Scene, WebGPURenderer } from 'three/webgpu';
+import { texture, vec3, vec4 } from 'three/tsl';
+import { depthAwareBlend } from '/examples/jsm/tsl/display/depthAwareBlend.js';
+
+try {
+    const renderer = new WebGPURenderer();
+    await renderer.init();
+    if (!renderer.backend.isWebGPUBackend) throw new Error('WebGPU backend required');
+    const device = renderer.backend.device;
+    device.pushErrorScope('validation');
+    renderer.setSize(48, 48);
+    renderer.outputColorSpace = LinearSRGBColorSpace;
+    const camera = new OrthographicCamera(-1, 1, 1, -1, .1, 10);
+    camera.position.z = 3;
+    const depthCamera = new PerspectiveCamera(60, 1, .1, 10);
+    const scene = new Scene();
+    const material = new MeshBasicNodeMaterial();
+    scene.add(new Mesh(new PlaneGeometry(2, 2), material));
+    const makeMap = pixel => {
+        const data = new Uint8Array(8 * 8 * 4);
+        for (let i = 0; i < 64; ++i) data.set(pixel(i % 8), 4 * i);
+        const map = new DataTexture(data, 8, 8);
+        map.minFilter = map.magFilter = NearestFilter;
+        map.needsUpdate = true;
+        return texture(map);
+    };
+    const base = makeMap(() => [20, 60, 100, 80]);
+    const effect = makeMap(x => [32 * x, 0, 0, 255]);
+    const image = new DepthTexture(8, 8, FloatType);
+    const depthScene = new Scene();
+    for (const [x, z] of [[-.5, 1.9], [.5, -5]]) {
+        const plane = new Mesh(new PlaneGeometry(1, 2), new MeshBasicNodeMaterial());
+        plane.position.set(x, 0, z);
+        depthScene.add(plane);
+    }
+    renderer.setRenderTarget(new RenderTarget(8, 8, {depthTexture: image}));
+    renderer.render(depthScene, camera);
+    const depth = texture(image);
+    renderer.setRenderTarget(new RenderTarget(48, 48));
+    const pixels = [];
+    for (const options of [undefined, {edgeRadius: 0, edgeStrength: 4, blendColor: vec3(.2,.7,.4)}]) {
+        const node = depthAwareBlend(base, effect, depth, depthCamera, options);
+        material.fragmentNode = vec4(node.r, node.g, node.a, 1);
+        material.needsUpdate = true;
+        renderer.render(scene, camera);
+        for (const x of [6, 17, 23, 26, 40]) {
+            const bytes = await renderer.readRenderTargetPixelsAsync(renderer.getRenderTarget(), x, 24, 1, 1);
+            pixels.push(Array.from(bytes.slice(0,3)));
+        }
+    }
+    const error = await device.popErrorScope();
+    if (error) throw new Error(error.message);
+    document.querySelector('#result').textContent = JSON.stringify(pixels);
+    await renderer.dispose();
+} catch (error) {
+    document.querySelector('#result').textContent = error.stack || String(error);
+}
+</script>

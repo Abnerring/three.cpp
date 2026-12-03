@@ -38,8 +38,7 @@ JSValue update(const JSValue& self, const Args& args, const Args&) {
     const auto frame = arg(args, 0);
     const auto camera = frame.get("camera");
     const auto lights = self.get("_lights");
-    const auto count = std::min<std::size_t>(lights.length(),
-                                             static_cast<std::size_t>(self.get("maxCount").toNumber()));
+    const double count = std::min(self.get("maxCount").toNumber(), static_cast<double>(lights.length()));
     self.get("countNode").set("value", static_cast<double>(count));
 
     const auto matrixWorldInverse = camera.get("matrixWorldInverse");
@@ -135,7 +134,7 @@ JSValue setup(const JSValue& self, const Args& args, const Args&) {
             const auto angleCos = invoke(lightDirection, "dot")({spotDirection});
             const auto spotAttenuation = smoothstep.call({}, {coneCos, penumbraCos, angleCos});
 
-            auto attenuationInputs = JSValue::object(nullptr);
+            auto attenuationInputs = JSValue::object();
             attenuationInputs.set("lightDistance", lightDistance);
             attenuationInputs.set("cutoffDistance", cutoffDistance);
             attenuationInputs.set("decayExponent", decayExponent);
@@ -187,7 +186,7 @@ JSValue nativeSpotLightDataNodeModule() {
     nativeMathNodeModule();
     const auto base = nativeNodeConstructor();
     const auto ctor = LightingNodeRuntime::makeClass(
-        "SpotLightDataNode", 1, base,
+        "SpotLightDataNode", 0, base,
         +[](const JSValue& target, const Args& args, const Args& captures) -> JSValue {
             const auto maxCount = arg(args, 0, JSValue(16.0));
             auto self = UtilityNodeRuntime::superConstruct(target, captures, {});
@@ -198,7 +197,7 @@ JSValue nativeSpotLightDataNodeModule() {
             auto positionsAndCutoff = JSValue::array();
             auto directionsAndDecay = JSValue::array();
             auto cones = JSValue::array();
-            const auto count = static_cast<std::size_t>(maxCount.toNumber());
+            const double count = maxCount.toNumber();
             for (std::size_t i = 0; i < count; ++i) {
                 colors.set(JSValue(static_cast<double>(i)), nativeColorConstructor().construct());
                 positionsAndCutoff.set(JSValue(static_cast<double>(i)), nativeVector4Constructor().construct());

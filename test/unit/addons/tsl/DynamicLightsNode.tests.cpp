@@ -1,6 +1,8 @@
 #include "catch.hpp"
 
 #include "core/JSValue.h"
+#include "core/JSMap.h"
+#include "lighting/DynamicLighting.h"
 #include "tsl/lighting/DynamicLightsNode.h"
 
 namespace {
@@ -20,6 +22,34 @@ JSValue light(const char* name) {
 }
 
 }  // namespace
+
+TEST_CASE("DynamicLighting copies options, caches render objects and shares only its quad fallback", "[dynamic-lights-node]") {
+    const auto ctor = nativeDynamicLightingConstructor();
+    REQUIRE(ctor.sameValue(nativeDynamicLightingBinding("default")));
+    REQUIRE(ctor.getPrototype().sameValue(nativeLightingConstructor()));
+    auto options = JSValue::object();
+    auto custom = JSValue::object();
+    options.set("maxPointLights", 2);
+    options.set("custom", custom);
+    DynamicLighting manager(options), other;
+    options.set("maxPointLights", 9);
+    const auto settings = manager.object().get("options");
+    REQUIRE(settings.get("custom").sameValue(custom));
+    REQUIRE(settings.get("maxPointLights").strictEquals(2));
+    REQUIRE(settings.get("maxDirectionalLights").strictEquals(8));
+    REQUIRE(settings.get("maxSpotLights").strictEquals(16));
+    REQUIRE(settings.get("maxHemisphereLights").strictEquals(4));
+    const auto mesh = JSValue::object(), otherMesh = JSValue::object();
+    const auto dynamic = manager.getNode(mesh);
+    REQUIRE(dynamic.get("maxPointLights").strictEquals(2));
+    REQUIRE(dynamic.sameValue(manager.getNode(mesh)));
+    REQUIRE_FALSE(dynamic.sameValue(manager.getNode(otherMesh)));
+    REQUIRE_FALSE(dynamic.sameValue(other.getNode(mesh)));
+    auto quad = JSValue::object();
+    quad.set("isQuadMesh", true);
+    REQUIRE(manager.getNode(quad).sameValue(other.getNode(quad)));
+    REQUIRE_FALSE(manager.getNode(quad).get("constructor").sameValue(dynamic.get("constructor")));
+}
 
 TEST_CASE("DynamicLightsNode batches supported analytic lights", "[dynamic-lights-node]") {
     const auto ctor = nativeDynamicLightsNodeConstructor();
@@ -41,9 +71,10 @@ TEST_CASE("DynamicLightsNode batches supported analytic lights", "[dynamic-light
 
     REQUIRE(node.get("setLights").call(node, {lights}).sameValue(node));
     REQUIRE(node.get("_builtinLights").get("length").strictEquals(1));
-    REQUIRE(node.get("_dataNodes").ownPropertyNames().size() == 2);
-    REQUIRE(node.get("_dataNodes").get("AmbientLight").get("_lights").get("length").strictEquals(1));
-    REQUIRE(node.get("_dataNodes").get("DirectionalLight").get("_lights").get("length").strictEquals(1));
+    const JSMap dataNodes(node.get("_dataNodes"));
+    REQUIRE(dataNodes.size() == 2);
+    REQUIRE(dataNodes.get("AmbientLight").get("_lights").get("length").strictEquals(1));
+    REQUIRE(dataNodes.get("DirectionalLight").get("_lights").get("length").strictEquals(1));
     REQUIRE(node.get("hasLights").toBoolean());
 }
 
@@ -60,7 +91,7 @@ TEST_CASE("DynamicLightsNode keeps special and shadowed lights on builtin path",
 
     node.get("setLights").call(node, {lights});
     REQUIRE(node.get("_builtinLights").get("length").strictEquals(2));
-    REQUIRE(node.get("_dataNodes").ownPropertyNames().empty());
+    REQUIRE(JSMap(node.get("_dataNodes")).size() == 0);
 }
 
 TEST_CASE("DynamicLightsNode factory and custom cache key are stable", "[dynamic-lights-node]") {

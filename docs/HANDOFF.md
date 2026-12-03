@@ -1,3 +1,9 @@
+# 2026-12-03 动态光照、深度混合与几何压缩
+
+新增 DynamicLighting、depthAwareBlend 和 GeometryCompressionUtils 三个自有扩展。DynamicLighting 沿用 renderer.lighting 入口。Windows Vulkan 与固定版 WebGPU 核对七帧动态光照和十个深度混合样点，覆盖跨帧改色、移除灯光、深度边界与显式零半径。两组 Vulkan 测试均通过 Khronos 同步验证。量化误差和 Linux、macOS 的验收范围见 docs/VALIDATION.md。
+
+GeometryCompressionUtils 提供四种法线编码、位置和 UV 量化，并在替换位置属性前缓存原始包围体。本批完整扩展测试通过 1,481 个用例、40,362 条断言。随后修复字符串分量与动态数组长度的处理，重建后的专项单测通过，固定版差分覆盖 67 个场景。固定版审计核对了 1,251 个模块，自有扩展还缺 245 个同路径文件。按过去 27 天的文件覆盖速度外推约 86 天，按上游源码行数外推约 180 天。两项估算均只覆盖缺文件的扩展。现代渲染路径的明确缺口之一是 drawObject 每次仍用 Tint 编译着色器，即使只改灯光颜色。
+
 # 2026-12-03 ClusteredLighting 应用入口与 Vulkan 分簇光照
 
 C++ 应用可将 ClusteredLighting 赋给 renderer.lighting。按场景缓存节点，在嵌套渲染结束时恢复灯光。移植中校正了深度排序、切片、容量和存储释放，WGSL 图形管线可绑定计算阶段写入的存储缓冲。修复了点光源衰减和 Lambert 漫反射接收具名参数的方式。

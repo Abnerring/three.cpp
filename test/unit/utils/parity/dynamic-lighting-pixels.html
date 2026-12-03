@@ -1,0 +1,77 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>three.js dynamic lighting pixels</title>
+<!-- Serve the pinned three.js checkout at the HTTP root. -->
+<script type="importmap">
+{"imports":{"three":"/build/three.webgpu.js","three/webgpu":"/build/three.webgpu.js","three/tsl":"/build/three.tsl.js"}}
+</script>
+<pre id="result"></pre>
+<script type="module">
+import { AmbientLight, DirectionalLight, HemisphereLight, LinearSRGBColorSpace, Mesh,
+    MeshLambertNodeMaterial, PerspectiveCamera, PlaneGeometry, PointLight, RenderTarget,
+    Scene, SpotLight, WebGPURenderer } from 'three/webgpu';
+import { DynamicLighting } from '/examples/jsm/lighting/DynamicLighting.js';
+
+try {
+    const renderer = new WebGPURenderer();
+    await renderer.init();
+    if (!renderer.backend.isWebGPUBackend) throw new Error('WebGPU backend required');
+    const device = renderer.backend.device;
+    device.pushErrorScope('validation');
+    const size = 49;
+    renderer.setSize(size, size);
+    renderer.outputColorSpace = LinearSRGBColorSpace;
+    const target = new RenderTarget(size, size);
+    renderer.setRenderTarget(target);
+    renderer.lighting = new DynamicLighting({ maxPointLights: 2 });
+    let scene = new Scene();
+    const camera = new PerspectiveCamera(70, 1, .1, 10);
+    const mesh = new Mesh(new PlaneGeometry(4, 4), new MeshLambertNodeMaterial());
+    mesh.position.z = -2;
+    scene.add(mesh);
+    const pixels = [];
+    const sample = async () => {
+        renderer.render(scene, camera);
+        const center = Math.floor(size / 2);
+        const rgba = await renderer.readRenderTargetPixelsAsync(target, center, center, 1, 1);
+        pixels.push(Array.from(rgba.slice(0, 3)));
+    };
+
+    const intensity = Math.PI / 4;
+    const red = new PointLight(0xff0000, intensity, 0, 0);
+    const green = new PointLight(0x00ff00, intensity, 0, 0);
+    red.position.z = green.position.z = -1;
+    scene.add(red);
+    await sample();
+    scene.add(green);
+    await sample();
+    red.color.setHex(0x0000ff);
+    await sample();
+    scene.remove(red, green);
+    await sample();
+
+    // The retained point batch would exceed the device's limit of 12 fragment uniform buffers.
+    scene = new Scene();
+    scene.add(mesh);
+    const ambient = new AmbientLight(0x0000ff, intensity);
+    const directional = new DirectionalLight(0xff0000, intensity);
+    directional.position.set(0, 0, 1);
+    scene.add(ambient, directional);
+    await sample();
+    const hemisphere = new HemisphereLight(0x00ff00, 0x000000, intensity);
+    hemisphere.position.set(0, 0, 1);
+    scene.add(hemisphere);
+    await sample();
+    const spot = new SpotLight(0x0000ff, intensity, 0, Math.PI / 4, .25, 0);
+    spot.position.set(0, 0, 1);
+    scene.add(spot);
+    await sample();
+
+    const error = await device.popErrorScope();
+    if (error) throw new Error(error.message);
+    document.querySelector('#result').textContent = JSON.stringify(pixels);
+    renderer.dispose();
+} catch (error) {
+    document.querySelector('#result').textContent = error.stack || String(error);
+}
+</script>

@@ -256,9 +256,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 693,
+    "partial-unverified": 696,
     "vulkan-port-pending": 290,
-    "missing": 248,
+    "missing": 245,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -272,8 +272,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 248,
-        "partial-unverified": 228,
+        "missing": 245,
+        "partial-unverified": 231,
         "dependency-unverified": 20
       }
     }
@@ -465,7 +465,7 @@
       "path": "examples/jsm/lighting",
       "upstreamFiles": 5,
       "moduleCount": 5,
-      "modulesWithCppFiles": 1,
+      "modulesWithCppFiles": 2,
       "verifiedComplete": 0
     },
     {
@@ -640,7 +640,7 @@
       "path": "examples/jsm/tsl/display",
       "upstreamFiles": 49,
       "moduleCount": 49,
-      "modulesWithCppFiles": 11,
+      "modulesWithCppFiles": 12,
       "verifiedComplete": 0
     },
     {
@@ -682,7 +682,7 @@
       "path": "examples/jsm/utils",
       "upstreamFiles": 17,
       "moduleCount": 17,
-      "modulesWithCppFiles": 8,
+      "modulesWithCppFiles": 9,
       "verifiedComplete": 0
     },
     {
@@ -26520,11 +26520,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "0a11268bd0418c01932ccbef950ea7f2bd27f66f14a083a4856e058819edb44c",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/lighting/DynamicLighting.h",
+      "implementation": "examples/jsm/lighting/DynamicLighting.cpp",
       "expectedHeader": "examples/jsm/lighting/DynamicLighting.h",
       "expectedImplementation": "examples/jsm/lighting/DynamicLighting.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -34616,11 +34616,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "6f2e04d272bbfd027b016ed9d5ec347fb944e60c963d138825a45359764603da",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/tsl/display/depthAwareBlend.h",
+      "implementation": "examples/jsm/tsl/display/depthAwareBlend.cpp",
       "expectedHeader": "examples/jsm/tsl/display/depthAwareBlend.h",
       "expectedImplementation": "examples/jsm/tsl/display/depthAwareBlend.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "partial-static",
       "verification": {
@@ -35384,11 +35384,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "32d22ae9788ee6685145d4bb1678a93225b2aeeeb32dfa5d18f13f2bd09f965e",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/utils/GeometryCompressionUtils.h",
+      "implementation": "examples/jsm/utils/GeometryCompressionUtils.cpp",
       "expectedHeader": "examples/jsm/utils/GeometryCompressionUtils.h",
       "expectedImplementation": "examples/jsm/utils/GeometryCompressionUtils.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -35397,7 +35397,9 @@
           "pointer": "/modules/1225"
         },
         "upstreamUnitTests": [],
-        "cppUnitTests": [],
+        "cppUnitTests": [
+          "test/unit/addons/utils/GeometryCompressionUtils.tests.cpp"
+        ],
         "reviewedImplementation": [],
         "differentialResults": [],
         "renderingResults": [],

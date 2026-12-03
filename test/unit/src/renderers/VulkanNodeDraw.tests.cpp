@@ -55,6 +55,7 @@
 #include "tsl/display/MotionBlur.h"
 #include "tsl/display/Shape.h"
 #include "tsl/display/boxBlur.h"
+#include "tsl/display/depthAwareBlend.h"
 #include "tsl/display/hashBlur.h"
 #include "tsl/display/lensDirt.h"
 #include "tsl/math/Bayer.h"
@@ -718,6 +719,42 @@ void runDisplayAddons(bool validation) {
 
     const auto vec3 = nativeTSLBaseBinding("vec3");
     const auto vec4 = nativeTSLBaseBinding("vec4");
+    {
+        auto depthImage = nativeDepthTextureConstructor().construct({8, 8, FloatType});
+        auto options = JSValue::object();
+        options.set("depthTexture", depthImage);
+        const auto depthScene = nativeSceneConstructor().construct();
+        const auto plane = nativePlaneGeometryConstructor().construct({1, 2});
+        // The camera and full-screen mesh are both translated by 0.1 in this fixture.
+        call(depthScene, "add", {quad(plane, vec4.call({}, {1, 1, 1, 1}), -.4, 1.9, 0),
+                                 quad(plane, vec4.call({}, {1, 1, 1, 1}), .6, -5, 0)});
+        const auto target = nativeRenderTargetConstructor().construct({8, 8, options});
+        renderer.setRenderTarget(target);
+        renderer.render(depthScene, camera);
+        renderer.setRenderTarget(nullptr);
+        const auto depth = nativeTextureNodeBinding("texture").call({}, {depthImage});
+        const auto depthCamera = nativePerspectiveCameraConstructor().construct({60, 1, .1, 10});
+        const auto base = texture(8, 8, std::vector<RGB>(64, {20,60,100}), std::vector<std::uint8_t>(64, 80));
+        std::vector<RGB> effectPixels;
+        for (int i = 0; i < 64; ++i) effectPixels.push_back({static_cast<std::uint8_t>(32 * (i % 8)), 0, 0});
+        const auto effect = texture(8, 8, effectPixels);
+        auto custom = JSValue::object();
+        custom.set("edgeRadius", 0);
+        custom.set("edgeStrength", 4);
+        custom.set("blendColor", vec3.call({}, {.2, .7, .4}));
+        // depth-aware-blend-pixels.html covers samples on both sides of the depth step.
+        const std::array<unsigned, 5> xs{6,17,23,26,40};
+        const std::array<RGB, 5> defaults{{{49,84,102},{79,109,124},{49,84,102},{197,207,212},{197,207,212}}};
+        const std::array<RGB, 5> zeroRadius{{{24,75,102},{28,90,124},{32,105,146},{36,119,168},{43,149,212}}};
+        for (const bool changeOptions : {false, true}) {
+            Args args{base, effect, depth, depthCamera};
+            if (changeOptions) args.push_back(custom);
+            const auto blend = nativeDepthAwareBlendBinding("depthAwareBlend").call({}, args);
+            const auto pixels = render(vec4.call({}, {blend.get("r"), blend.get("g"), blend.get("a"), 1}));
+            for (std::size_t i = 0; i < xs.size(); ++i)
+                expectPixel(pixels, xs[i], 24, changeOptions ? zeroRadius[i] : defaults[i], "Depth-aware blend", 1);
+        }
+    }
     const auto circle = nativeTSLShapeBinding("circle").call({}, {nativeTSLBaseBinding("float").call({}, {1})});
     const auto circlePixels = render(vec4.call({}, {vec3.call({}, {circle}), 1}));
     expectPixel(circlePixels, 24, 24, {255, 255, 255}, "Circle center");

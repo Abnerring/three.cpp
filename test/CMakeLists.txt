@@ -563,6 +563,8 @@ if(THREECPP_BUILD_ADDONS)
         unit/addons/capabilities/WebCapabilities.tests.cpp
         unit/addons/textures/FlakesTexture.tests.cpp
         unit/addons/tsl/Bayer.tests.cpp
+        unit/addons/tsl/DynamicLightsNode.tests.cpp
+        unit/addons/tsl/depthAwareBlend.tests.cpp
         unit/addons/tsl/AmbientLightDataNode.tests.cpp
         unit/addons/tsl/DirectionalLightDataNode.tests.cpp
         unit/addons/tsl/HemisphereLightDataNode.tests.cpp
@@ -849,6 +851,7 @@ if(THREECPP_BUILD_ADDONS)
         unit/addons/helpers/RectAreaLightHelper.tests.cpp
         unit/addons/exporters/STLExporter.tests.cpp
         unit/addons/exporters/OBJExporter.tests.cpp
+        unit/addons/utils/GeometryCompressionUtils.tests.cpp
         unit/addons/utils/SceneUtils.tests.cpp
         unit/addons/src/ThreeAggregators.tests.cpp
         unit/addons/src/NodeMaterials.tests.cpp
@@ -1383,6 +1386,15 @@ if(THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)
         COMMAND "${THREECPP_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/unit/utils/parity/compare-ast.mjs"
         "${THREEJS_SOURCE_DIR}" "$<TARGET_FILE:ThreeJsASTParityProbe>")
 endif()
+if(THREECPP_BUILD_ADDONS)
+    add_executable(ThreeJsGeometryCompressionParityProbe unit/utils/parity/GeometryCompressionParityProbe.cpp)
+    target_link_libraries(ThreeJsGeometryCompressionParityProbe PRIVATE threecpp::addons)
+    if(THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)
+        add_test(NAME threecpp.threejs-geometry-compression-parity
+            COMMAND "${THREECPP_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/unit/utils/parity/compare-geometry-compression.mjs"
+            "${THREEJS_SOURCE_DIR}" "$<TARGET_FILE:ThreeJsGeometryCompressionParityProbe>")
+    endif()
+endif()
 add_executable(ThreeJsSceneUtilsParityProbe unit/utils/parity/SceneUtilsParityProbe.cpp)
 target_link_libraries(ThreeJsSceneUtilsParityProbe PRIVATE threecpp::addons)
 if(THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)
@@ -1815,6 +1827,10 @@ if(THREECPP_BUILD_VULKAN)
             target_compile_definitions(VulkanNodeDrawTests PRIVATE THREECPP_TEST_DISPLAY_ADDONS)
             add_test(NAME threecpp.vulkan-tsl-display-addons COMMAND VulkanNodeDrawTests --display-addons)
             set_tests_properties(threecpp.vulkan-tsl-display-addons PROPERTIES LABELS "GPU;Vulkan" TIMEOUT 60)
+            add_executable(VulkanDynamicLightingTests unit/src/renderers/VulkanDynamicLighting.tests.cpp)
+            target_link_libraries(VulkanDynamicLightingTests PRIVATE threecpp::addons threecpp::vulkan)
+            add_test(NAME threecpp.vulkan-dynamic-lighting COMMAND VulkanDynamicLightingTests)
+            set_tests_properties(threecpp.vulkan-dynamic-lighting PROPERTIES LABELS "GPU;Vulkan" TIMEOUT 120)
             add_test(NAME threecpp.vulkan-clustered-lights COMMAND VulkanNodeDrawTests --clustered-lights)
             set_tests_properties(threecpp.vulkan-clustered-lights PROPERTIES LABELS "GPU;Vulkan" TIMEOUT 120)
             add_test(NAME threecpp.vulkan-specular-helpers COMMAND VulkanNodeDrawTests --specular-helpers)
