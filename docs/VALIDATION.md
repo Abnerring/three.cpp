@@ -1,3 +1,7 @@
+# 2026-12-03 SpecularHelpers 的片元输出
+
+固定版 WebGPURenderer 的十组 RGBA8 读回来自 `test/unit/utils/parity/specular-helpers-pixels.html`。两种表面分别以金属度 0.8 和 0 取样，覆盖 GGX 结构的反射方向、RGB 权重、方向概率密度、视线夹角余弦、粗糙度参数和 Fresnel 反射率。另两组像素覆盖环境方向、环境方向概率密度、多重重要性采样和高光主方向因子。Windows 上 `VulkanNodeDrawTests --specular-helpers --validation` 通过 Khronos 同步验证，每个 RGB 通道允许 1 个量化单位的误差。
+
 # 2026-12-03 SharpenNode 与嵌套渲染回调
 
 - 47 个固定上游 TSL 扩展场景通过。Sharpen 的 5 组场景覆盖默认和显式参数、输入转换及重复 setup。真实渲染在独立的半浮点目标中执行后处理，再回到外层目标。参考页为 test/unit/utils/parity/sharpen-pixels.html。

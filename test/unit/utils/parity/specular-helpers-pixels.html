@@ -1,0 +1,61 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>three.js specular sampling pixels</title>
+<!-- Serve the pinned three.js checkout at the HTTP root. -->
+<script type="importmap">
+{"imports":{"three":"/build/three.webgpu.js","three/webgpu":"/build/three.webgpu.js","three/tsl":"/build/three.tsl.js"}}
+</script>
+<pre id="result"></pre>
+<script type="module">
+import { LinearSRGBColorSpace, Mesh, MeshBasicNodeMaterial, OrthographicCamera, PlaneGeometry,
+    RenderTarget, Scene, WebGPURenderer } from 'three/webgpu';
+import { float, vec2, vec3, vec4 } from 'three/tsl';
+import { equirectDirPdf, equirectUvToDir, getSpecularDominantFactor, ggxReflectionSample,
+    misPowerHeuristic } from '/examples/jsm/tsl/utils/SpecularHelpers.js';
+
+try {
+    const renderer = new WebGPURenderer();
+    await renderer.init();
+    if (!renderer.backend.isWebGPUBackend) throw new Error('WebGPU backend required');
+    const device = renderer.backend.device;
+    device.pushErrorScope('validation');
+    renderer.setSize(48, 48);
+    renderer.outputColorSpace = LinearSRGBColorSpace;
+    const target = new RenderTarget(48, 48);
+    renderer.setRenderTarget(target);
+    const scene = new Scene();
+    const material = new MeshBasicNodeMaterial();
+    scene.add(new Mesh(new PlaneGeometry(2, 2), material));
+    const camera = new OrthographicCamera(-1, 1, 1, -1, .1, 10);
+    camera.position.z = 3;
+    const pixels = [];
+    const read = async rgb => {
+        material.fragmentNode = vec4(rgb, 1);
+        material.needsUpdate = true;
+        renderer.render(scene, camera);
+        const rgba = await renderer.readRenderTargetPixelsAsync(target, 24, 24, 1, 1);
+        pixels.push(Array.from(rgba.slice(0, 3)));
+    };
+    for (const [viewX, viewY, roughness, metalness, u, v] of [
+        [.6, .8, .65, .8, .125, .625], [-.8, .6, .37, 0, .75, .25]
+    ]) {
+        const sample = ggxReflectionSample(vec3(0, .8, .6), vec3(viewX, viewY, 0), float(roughness),
+            float(metalness), vec3(.15, .55, .85), vec4(u, v, 0, 0));
+        await read(sample.get('reflectDir').mul(.5).add(.5));
+        await read(sample.get('sampleWeight'));
+        const pdf = sample.get('pdf');
+        await read(vec3(pdf.div(pdf.add(1)), sample.get('NdotV'), sample.get('alpha')));
+        await read(sample.get('f0'));
+    }
+    const direction = equirectUvToDir(vec2(.625, .75));
+    await read(direction.mul(.5).add(.5));
+    await read(vec3(equirectDirPdf(direction), misPowerHeuristic(.25, .75),
+        getSpecularDominantFactor(.35, .8)));
+    const error = await device.popErrorScope();
+    if (error) throw new Error(error.message);
+    document.querySelector('#result').textContent = JSON.stringify(pixels);
+    await renderer.dispose();
+} catch (error) {
+    document.querySelector('#result').textContent = error.stack || String(error);
+}
+</script>

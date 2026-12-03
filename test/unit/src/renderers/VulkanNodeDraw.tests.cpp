@@ -58,6 +58,7 @@
 #include "tsl/display/hashBlur.h"
 #include "tsl/display/lensDirt.h"
 #include "tsl/math/Bayer.h"
+#include "tsl/utils/SpecularHelpers.h"
 #endif
 
 #include <array>
@@ -636,6 +637,53 @@ void runClusteredLights(bool validation) {
     renderer.render(litScene, camera);
     expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, black, "Lambert surface after removing its light");
     for (const auto& message : renderer.vulkanBackend().getValidationMessages()) throw std::runtime_error(message);
+}
+
+void runSpecularHelpers(bool validation) {
+    WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
+    await(renderer.init());
+    auto& backend = renderer.vulkanBackend();
+    require(!validation || backend.getInfo().validationEnabled, "Khronos validation layer was not enabled");
+    renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
+    backend.srgbOutput = false;
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+    call(camera.get("position"), "set", {.1, 0, 3});
+    const auto vec2 = nativeTSLBaseBinding("vec2"), vec3 = nativeTSLBaseBinding("vec3");
+    const auto vec4 = nativeTSLBaseBinding("vec4"), scalar = nativeTSLBaseBinding("float");
+    const auto unitRGB = [](const JSValue& direction) { return call(call(direction, "mul", {.5}), "add", {.5}); };
+    const auto check = [&](const JSValue& rgb, RGB expected, const char* label) {
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        material.set("fragmentNode", vec4.call({}, {rgb, 1}));
+        renderer.render(textureScene(material), camera);
+        expectPixel(backend.readPixels(), 24, 24, expected, label, 1);
+    };
+    // RGBA8 readbacks from the fixed three.js WebGPURenderer in specular-helpers-pixels.html.
+    struct Sample {
+        double viewX, viewY, roughness, metalness, u, v;
+        RGB direction, weight, terms, f0;
+    };
+    for (const Sample& s : {
+            Sample{.6, .8, .65, .8, .125, .625, {33,93,205}, {22,57,83}, {73,163,108}, {33,114,175}},
+            Sample{-.8, .6, .37, 0, .75, .25, {227,165,198}, {16,16,16}, {207,122,35}, {10,10,10}}}) {
+        const auto sample = nativeSpecularHelpersBinding("ggxReflectionSample").call({}, {
+            vec3.call({}, {0, .8, .6}), vec3.call({}, {s.viewX, s.viewY, 0}),
+            scalar.call({}, {s.roughness}), scalar.call({}, {s.metalness}),
+            vec3.call({}, {.15, .55, .85}), vec4.call({}, {s.u, s.v, 0, 0})});
+        const auto member = [&](const char* name) { return call(sample, "get", {name}); };
+        check(unitRGB(member("reflectDir")), s.direction, "GGX reflected direction");
+        check(member("sampleWeight"), s.weight, "GGX sample weight");
+        const auto pdf = member("pdf");
+        check(vec3.call({}, {call(pdf, "div", {call(pdf, "add", {1})}), member("NdotV"), member("alpha")}),
+              s.terms, "GGX direction PDF, view cosine and roughness");
+        check(member("f0"), s.f0, "GGX Fresnel reflectance");
+    }
+    const auto direction = nativeSpecularHelpersBinding("equirectUvToDir").call({}, {vec2.call({}, {.625, .75})});
+    check(unitRGB(direction), {191,218,191}, "Environment direction");
+    check(vec3.call({}, {nativeSpecularHelpersBinding("equirectDirPdf").call({}, {direction}),
+                         nativeSpecularHelpersBinding("misPowerHeuristic").call({}, {.25, .75}),
+                         nativeSpecularHelpersBinding("getSpecularDominantFactor").call({}, {.35, .8})}),
+          {18,25,161}, "Environment PDF, MIS weight and dominant factor");
+    for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }
 
 void runDisplayAddons(bool validation) {
@@ -3672,6 +3720,7 @@ int main(int argc, char** argv) {
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
         bool displayAddons = false;
         bool clusteredLights = false;
+        bool specularHelpers = false;
 #endif
         for (int i = 1; i < argc; ++i) {
             const auto option = std::string_view(argv[i]);
@@ -3682,10 +3731,16 @@ int main(int argc, char** argv) {
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
             else if (option == "--display-addons") displayAddons = true;
             else if (option == "--clustered-lights") clusteredLights = true;
+            else if (option == "--specular-helpers") specularHelpers = true;
 #endif
             else throw std::invalid_argument("Unknown node draw test option: " + std::string(option));
         }
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
+        if (specularHelpers) {
+            runSpecularHelpers(validation);
+            std::cout << "Specular helper GPU pixels passed\n";
+            return 0;
+        }
         if (clusteredLights) {
             runClusteredLights(validation);
             std::cout << "Clustered lights GPU storage and pixels passed\n";
