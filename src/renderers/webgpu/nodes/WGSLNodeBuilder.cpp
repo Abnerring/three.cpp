@@ -322,7 +322,7 @@ std::string structBinding(const std::string& name, const std::string& members, c
 
 std::string getBindings(const JSValue& builder, std::initializer_list<const char*> stages,
                         std::vector<WGSLComputeUniformBinding>& uniformBindings,
-                        std::vector<WGSLComputeStorageBinding>* storageBindings = nullptr,
+                        std::vector<WGSLComputeStorageBinding>& storageBindings,
                         std::vector<WGSLTextureBinding>* textureBindings = nullptr) {
     std::vector<std::pair<JSValue, std::string_view>> uniforms;
     for (const auto* stage : stages) {
@@ -343,6 +343,7 @@ std::string getBindings(const JSValue& builder, std::initializer_list<const char
     std::string declarations;
     std::vector<std::vector<std::string>> fieldNames;
     std::vector<std::string> textureNames;
+    std::vector<std::string> storageNames;
     std::vector<std::string> uniformArrayNames;
     for (const auto& [uniform, stage] : uniforms) {
         const auto node = uniform.get("node");
@@ -385,11 +386,12 @@ std::string getBindings(const JSValue& builder, std::initializer_list<const char
             declarations += bindingDeclaration(groupIndex, image) + " var " + name + " : " + type + ";\n";
             textureBindings->push_back({groupIndex, image, sampler, node, mipLevel, comparison});
         } else if (isStorage(inputType)) {
-            if (!storageBindings)
-                throw std::invalid_argument("WGSLNodeBuilder: storage bindings are not supported for graphics yet");
+            if (std::find(storageNames.begin(), storageNames.end(), name) != storageNames.end()) continue;
+            storageNames.push_back(name);
             const auto binding = group.nextBinding++;
             const auto attribute = node.get("value");
-            const auto readOnly = node.get("access").strictEquals("readOnly");
+            const bool readOnly = stage == "compute" ? node.get("access").strictEquals("readOnly")
+                : stage == "vertex" || !node.get("isAtomic").strictEquals(true);
             const auto access = std::string(readOnly ? "storage, read" : "storage, read_write");
             auto type = typeName(call(node, "getNodeType", {builder}).toString());
             if (isCustomStruct(uniform)) {
@@ -398,7 +400,7 @@ std::string getBindings(const JSValue& builder, std::initializer_list<const char
                 if (node.get("isAtomic").strictEquals(true)) type = "atomic<" + type + ">";
                 declarations += structBinding(name, "\tvalue : array< " + type + " >", access, groupIndex, binding);
             }
-            storageBindings->push_back({groupIndex, binding, attribute, readOnly});
+            storageBindings.push_back({groupIndex, binding, attribute, readOnly});
         } else if (inputType == "buffer" && node.get("isArrayBufferNode").strictEquals(true)) {
             if (std::find(uniformArrayNames.begin(), uniformArrayNames.end(), name) != uniformArrayNames.end()) continue;
             uniformArrayNames.push_back(name);
@@ -891,7 +893,7 @@ WGSLComputeProgram buildWGSLComputeProgram(const JSValue& computeNode, const JSV
         onNodeBuilderCreated.call({}, {builder, computeNode});
     call(builder, "build");
     builder.set("shaderStage", "compute");
-    const auto groups = getBindings(builder, {"compute"}, result.uniformBindings, &result.storageBindings,
+    const auto groups = getBindings(builder, {"compute"}, result.uniformBindings, result.storageBindings,
                                     &result.textureBindings);
     const auto& [x, y, z] = result.workgroupSize;
     const auto sx = std::to_string(x), sy = std::to_string(y), sz = std::to_string(z);
@@ -942,7 +944,7 @@ WGSLGraphicsProgram buildWGSLGraphicsProgram(const JSValue& object, const JSValu
     call(builder, "build");
 
     WGSLGraphicsProgram result{};
-    const auto bindings = getBindings(builder, {"fragment", "vertex"}, result.uniformBindings, nullptr,
+    const auto bindings = getBindings(builder, {"fragment", "vertex"}, result.uniformBindings, result.storageBindings,
                                       &result.textureBindings);
     const auto vertexInputs = getVertexInputs(builder, result.attributes);
     const auto varyings = getVaryings(builder);

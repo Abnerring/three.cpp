@@ -25,7 +25,7 @@
 #include "nodes/core/UniformNode.h"
 #include "nodes/display/RenderOutputNode.h"
 #include "nodes/display/ScreenNode.h"
-#include "nodes/lighting/LightsNode.h"
+#include "renderers/common/Lighting.h"
 #include "nodes/tsl/TSLBase.h"
 #include "nodes/tsl/TSLFunctionRuntime.h"
 #include "renderers/common/Animation.h"
@@ -718,6 +718,7 @@ struct Renderer::State {
         std::vector<VulkanNodeRender::Attribute> attributes;
         std::vector<std::vector<std::byte>> uniformData;
         std::vector<VulkanNodeRender::UniformBinding> uniforms;
+        std::vector<VulkanNodeRender::StorageBinding> storage;
         std::vector<std::pair<std::size_t, std::size_t>> cameraIndexes;
         std::vector<VulkanNodeRender::TextureBinding> textures;
         std::vector<JSValue> attachmentBlendModes;
@@ -730,6 +731,7 @@ struct Renderer::State {
             command.fragment = fragment;
             command.attributes = attributes;
             command.uniforms = uniforms;
+            command.storage = storage;
             command.textures = textures;
             command.attachmentBlendModes = attachmentBlendModes;
             VulkanNodeRender::draw(backend, command, pass);
@@ -1304,6 +1306,8 @@ struct Renderer::State {
             PreparedDraw draw;
             draw.vertex = std::move(vertex.spirv);
             draw.fragment = std::move(fragment.spirv);
+            for (const auto& binding : program.storageBindings)
+                draw.storage.push_back({binding.group, binding.binding, binding.attribute});
             for (const auto& attribute : program.attributes)
                 draw.attributes.push_back({attribute.location, attribute.name, attribute.attribute});
             const bool arrayCamera = camera.get("isArrayCamera").toBoolean();
@@ -1468,17 +1472,18 @@ struct Renderer::State {
         updateShadowMapType(renderer);
         if (!backend) throw std::logic_error("Renderer has no active backend");
         const auto buffer = useFrameBufferTarget ? call(renderer, "_getFrameBufferTarget") : JSValue(nullptr);
+        const auto lighting = renderer.get("lighting");
+        call(lighting, "beginRender", {scene});
         struct Restore {
             State& state;
             ActivePass* pass;
             JSValue renderId, renderer, material, camera, object, scene, compute;
             JSValue receiver, previousContext, previousRenderObjectFunction;
+            JSValue lighting, renderScene;
             bool active = true;
             void finish() {
                 if (!active) return;
                 active = false;
-                --state.renderDepth;
-                receiver.set("_callDepth", static_cast<double>(state.renderDepth) - 1);
                 state.currentPass = pass;
                 receiver.set("_currentRenderContext", previousContext);
                 receiver.set("_currentRenderObjectFunction", previousRenderObjectFunction);
@@ -1489,10 +1494,20 @@ struct Renderer::State {
                 state.frame.objectReference = object;
                 state.frame.scene = scene;
                 state.frame.compute = compute;
+                struct RestoreDepth {
+                    State& state;
+                    JSValue receiver;
+                    ~RestoreDepth() {
+                        --state.renderDepth;
+                        receiver.set("_callDepth", static_cast<double>(state.renderDepth) - 1);
+                    }
+                } depth{state, receiver};
+                call(lighting, "finishRender", {renderScene});
             }
-            ~Restore() { finish(); }
+            ~Restore() { if (active) { try { finish(); } catch (...) {} } }
         } restore{*this, currentPass, frame.renderId, frame.renderer, frame.material, frame.camera, frame.objectReference,
-                  frame.scene, frame.compute, renderer, renderer.get("_currentRenderContext"), renderer.get("_currentRenderObjectFunction")};
+                  frame.scene, frame.compute, renderer, renderer.get("_currentRenderContext"), renderer.get("_currentRenderObjectFunction"),
+                  lighting, scene};
         const auto depth = renderDepth++;
         renderer.set("_callDepth", depth);
         const auto explicitTarget = renderer.get("_renderTarget");
@@ -2038,12 +2053,7 @@ Renderer::Renderer(VulkanRendererParameters parameters, VulkanRenderer* backend,
     xr = nativeXRManagerConstructor().construct({object_, parameters.multiview});
     object_.set("xr", xr);
     object_.set("library", nativeNodeLibraryConstructor().construct());
-    auto lighting = JSValue::object();
-    lighting.set("enabled", true);
-    lighting.set("getNode", JSValue::function(+[](const JSValue&, const Args&, const Args&) -> JSValue {
-        return nativeLightsNodeConstructor().construct();
-    }));
-    object_.set("lighting", lighting);
+    object_.set("lighting", nativeLightingConstructor().construct());
     if (webgpu) object_.set("isWebGPURenderer", true);
     object_.set("contextNode", nativeContextNodeBinding("context").call());
     auto debug = JSValue::object();

@@ -4,6 +4,7 @@
 #include "materials/nodes/NodeMaterials.h"
 #include "objects/ClippingGroup.h"
 #include "renderers/common/BlendMode.h"
+#include "renderers/common/Lighting.h"
 #include "renderers/common/ReadbackBuffer.h"
 #include "renderers/common/StorageTexture.h"
 #ifdef THREECPP_HAS_VULKAN
@@ -21,7 +22,7 @@
 //   WebGPURenderer           -> Vulkan node compute
 //   WebGPUBackend            -> not ported yet
 //   WebGLBackend             -> not ported yet
-//   Lighting                 -> not ported yet
+//   Lighting                 -> renderers/common/Lighting.h
 //   BundleGroup              -> not ported yet
 //   QuadMesh                 -> not ported yet
 //   PMREMGenerator           -> not ported yet

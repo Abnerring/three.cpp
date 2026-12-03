@@ -74,7 +74,7 @@ JSValue brdfBlinnPhong() {
 }
 
 JSValue brdfLambert(const JSValue& diffuse) {
-    auto inputs = JSValue::object(nullptr);
+    auto inputs = JSValue::object();
     inputs.set("diffuseColor", diffuse);
     return nativeBRDFLambert().call({}, {inputs});
 }

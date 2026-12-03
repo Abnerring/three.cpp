@@ -4,6 +4,7 @@
 #include "materials/nodes/NodeMaterials.h"
 #include "objects/ClippingGroup.h"
 #include "renderers/common/BlendMode.h"
+#include "renderers/common/Lighting.h"
 #include "renderers/common/ReadbackBuffer.h"
 #include "renderers/common/Storage3DTexture.h"
 #include "renderers/common/StorageArrayTexture.h"
@@ -25,7 +26,7 @@
 //   Renderer                 -> common compute orchestration
 //   Backend                  -> not ported yet
 //   WebGLCapabilities        -> not ported yet
-//   Lighting                 -> not ported yet
+//   Lighting                 -> renderers/common/Lighting.h
 //   BundleGroup              -> not ported yet
 //   QuadMesh                 -> not ported yet
 //

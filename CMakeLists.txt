@@ -685,6 +685,7 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/tsl/lighting/DynamicLightsNode.cpp
         examples/jsm/tsl/lighting/LightProbeGridNode.cpp
         examples/jsm/tsl/lighting/ClusteredLightsNode.cpp
+        examples/jsm/lighting/ClusteredLighting.cpp
         examples/jsm/math/SimplexNoise.cpp
         examples/jsm/math/MeshSurfaceSampler.cpp
         examples/jsm/utils/CameraUtils.cpp
@@ -953,6 +954,7 @@ if(THREECPP_BUILD_TESTS)
 endif()
 
 target_sources(threecpp PRIVATE
+    src/renderers/common/Lighting.cpp
     src/renderers/common/RenderList.cpp
     src/renderers/common/RenderLists.cpp
 )

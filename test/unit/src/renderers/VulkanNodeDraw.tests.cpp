@@ -44,6 +44,11 @@
 #include "utils.h"
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
 #include "tsl/display/DotScreenNode.h"
+#include "cameras/PerspectiveCamera.h"
+#include "lights/PointLight.h"
+#include "lighting/ClusteredLighting.h"
+#include "materials/nodes/MeshLambertNodeMaterial.h"
+#include "tsl/lighting/ClusteredLightsNode.h"
 #include "tsl/display/RGBShiftNode.h"
 #include "tsl/display/SharpenNode.h"
 #include "tsl/display/SobelOperatorNode.h"
@@ -52,6 +57,7 @@
 #include "tsl/display/boxBlur.h"
 #include "tsl/display/hashBlur.h"
 #include "tsl/display/lensDirt.h"
+#include "tsl/math/Bayer.h"
 #endif
 
 #include <array>
@@ -135,7 +141,8 @@ void expectPixel(const std::vector<std::uint8_t>& pixels, std::uint32_t x, std::
     if (std::abs(int(actual[0]) - int(expected[0])) > tolerance ||
         std::abs(int(actual[1]) - int(expected[1])) > tolerance ||
         std::abs(int(actual[2]) - int(expected[2])) > tolerance) {
-        throw std::runtime_error(std::string(sample) + " expected RGB " + colorString(expected) +
+        throw std::runtime_error(std::string(sample) + " at (" + std::to_string(x) + ", " +
+                                 std::to_string(y) + ") expected RGB " + colorString(expected) +
                                  ", got " + colorString(actual));
     }
 }
@@ -503,6 +510,134 @@ JSValue textureScene(const JSValue& material) {
 }
 
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
+template<class Render>
+void checkBayerPixels(const Render& render) {
+    const auto vec3 = nativeTSLBaseBinding("vec3"), vec4 = nativeTSLBaseBinding("vec4");
+    const auto color = vec3.call({}, {.25, .5, .75});
+    const auto dither = nativeBayerBinding("bayerDither");
+    for (const int steps : {32, 4}) {
+        const auto result = steps == 32 ? dither.call({}, {color}) : dither.call({}, {color, steps});
+        const auto pixels = render(vec4.call({}, {result, 1}));
+        for (unsigned y = 0; y < size; ++y) {
+            for (unsigned x = 0; x < size; ++x) {
+                // Bayer.js uses a four-by-four screen-space pattern before quantization.
+                const unsigned cell = 17 * ((x % 4) + 1) * ((y % 4) + 1) % 16;
+                const double offset = (cell / 16.0 - .5) / steps;
+                const auto channel = [&](double base) {
+                    return static_cast<std::uint8_t>(std::lround((base + offset) * 255));
+                };
+                expectPixel(pixels, x, y, {channel(.25), channel(.5), channel(.75)}, "Bayer dither RGB", 1);
+            }
+        }
+    }
+
+    // Both coordinates exceed the 256 x 256 embedded image. Only the addon's
+    // 16-texel wrap can retrieve the intended tile, even on a robust GPU.
+    const auto coords = call(nativeScreenNodeBinding("screenCoordinate"), "add",
+        {nativeTSLBaseBinding("vec2").call({}, {261, 519})});
+    const auto pixels = render(nativeBayerBinding("bayer16").call({}, {coords}));
+    for (unsigned y = 0; y < size; ++y) {
+        for (unsigned x = 0; x < size; ++x) {
+            const unsigned column = (x + 261) % 16, row = 15 - ((y + 519) % 16);
+            // Each level of the pinned PNG's Bayer matrix has quadrant ranks
+            // [0,2;3,1]. ImageBitmapLoader flips its scanlines before upload.
+            constexpr unsigned quadrant[2][2] = {{0, 2}, {3, 1}};
+            std::uint8_t rank = 0;
+            for (unsigned bit = 0; bit < 4; ++bit) {
+                rank = static_cast<std::uint8_t>(4 * rank + quadrant[(row >> bit) & 1][(column >> bit) & 1]);
+            }
+            expectPixel(pixels, x, y, {rank, rank, rank}, "Bayer16 wrapped texel");
+        }
+    }
+}
+
+void runClusteredLights(bool validation) {
+    WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
+    await(renderer.init());
+    require(!validation || renderer.vulkanBackend().getInfo().validationEnabled,
+            "Khronos validation layer was not enabled");
+    renderer.setSize(size, size);
+    renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
+    renderer.vulkanBackend().srgbOutput = false;
+    const auto camera = nativePerspectiveCameraConstructor().construct({90, 1, 1, 9});
+    call(camera, "updateMatrixWorld");
+    const auto node = nativeClusteredLightsNodeConstructor().construct({8, 24, 2, 1});
+    auto lights = JSValue::array();
+    for (auto position : std::array<std::array<int, 3>, 4>{{
+             {-1, 1, -2}, {1, -1, -2}, {-1, 1, -2}, {-3, -3, -6}}}) {
+        const auto light = nativePointLightConstructor().construct({0xffffff, 1, .15});
+        call(light.get("position"), "set", {position[0], position[1], position[2]});
+        call(light, "updateMatrixWorld");
+        call(lights, "push", {light});
+    }
+    auto frame = JSValue::object();
+    frame.set("camera", camera);
+    frame.set("renderer", renderer.object());
+    call(node, "setLights", {lights});
+    call(node, "updateBefore", {frame});
+    const auto storage = node.get("_lightIndexes").get("value");
+    const auto read = [&] {
+        return nativeGlobalBinding("Int32Array").construct({await(renderer.getArrayBufferAsync(storage))});
+    };
+    const auto words = read();
+    require(words.get("length").strictEquals(32), "Eight clusters must each store one ivec4");
+    // One-based indices refer to lights sorted by increasing view-space z. Of
+    // the two lights in the first cluster only the first fits its one slot.
+    const std::array<int, 8> expected{2, 0, 0, 3, 0, 0, 1, 0};
+    for (unsigned i = 0; i < 32; ++i) {
+        const int expectedIndex = i % 4 == 0 ? expected[i / 4] : 0;
+        const auto actualIndex = words.get(JSValue(i));
+        if (!actualIndex.strictEquals(expectedIndex))
+            throw std::runtime_error("Cluster " + std::to_string(i / 4) + ", slot " + std::to_string(i % 4) +
+                                     " expected light index " + std::to_string(expectedIndex) + ", got " + actualIndex.toString());
+    }
+
+    // Red and green inspect fixed near and far slices. Blue uses the
+    // fragment's own depth (-2), selecting the first slice.
+    const auto count = [&](int slice) {
+        return call(node, "getClusterLightCount", {nativeTSLBaseBinding("int").call({}, {slice})});
+    };
+    const auto fragment = nativeTSLBaseBinding("vec4").call({}, {count(0), count(1), count(-1), 1});
+    const auto scene = nativeSceneConstructor().construct();
+    call(scene, "add", {quad(nativePlaneGeometryConstructor().construct({4.1, 4.1}), fragment, 0, -2, 0)});
+    renderer.render(scene, camera);
+    const auto pixels = renderer.vulkanBackend().readPixels();
+    expectPixel(pixels, 12, 12, magenta, "Near light in the top left tile");
+    expectPixel(pixels, 36, 12, black, "Empty top right tile");
+    expectPixel(pixels, 12, 36, green, "Far light in the bottom left tile");
+    expectPixel(pixels, 36, 36, magenta, "Near light in the bottom right tile");
+
+    call(node, "setLights", {JSValue::array()});
+    call(node, "updateBefore", {frame});
+    const auto cleared = read();
+    for (unsigned i = 0; i < 32; ++i)
+        require(cleared.get(JSValue(i)).strictEquals(0), "Removed lights left stale cluster indices");
+    call(node, "dispose");
+
+    ClusteredLighting manager(8, 24, 2, 4);
+    renderer.lighting = manager;
+    const auto litScene = nativeSceneConstructor().construct();
+    const auto geometry = nativePlaneGeometryConstructor().construct({4.1, 4.1});
+    const auto surface = nativeMeshConstructor().construct({geometry, nativeMeshLambertNodeMaterialConstructor().construct()});
+    call(surface.get("position"), "set", {0, 0, -2});
+    auto light = nativePointLightConstructor().construct({0xff0000, std::numbers::pi / 2, 0, 0});
+    call(light.get("position"), "set", {0, 0, -1});
+    call(litScene, "add", {surface, light});
+    const auto sceneNode = manager.getNode(litScene);
+    const auto previousLights = call(sceneNode, "getLights");
+    renderer.render(litScene, camera);
+    // White Lambert with no attenuation: (pi/2)/pi times the normal-light cosine.
+    expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, {127, 0, 0}, "Clustered point light on a Lambert surface", 1);
+    require(call(sceneNode, "getLights").sameValue(previousLights), "Renderer failed to restore the scene light selection");
+    light.set("distance", .5);
+    renderer.render(litScene, camera);
+    expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, black, "Clustered point light outside its radius");
+    call(litScene, "remove", {light});
+    renderer.render(litScene, camera);
+    expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, black, "Lambert surface after removing its light");
+    for (const auto& message : renderer.vulkanBackend().getValidationMessages()) throw std::runtime_error(message);
+}
+
 void runDisplayAddons(bool validation) {
     WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
     await(renderer.init());
@@ -518,6 +653,7 @@ void runDisplayAddons(bool validation) {
         renderer.render(textureScene(material), camera);
         return backend.readPixels();
     };
+    checkBayerPixels(render);
     const auto texture = [&](unsigned width, unsigned height, const std::vector<RGB>& colors,
                              const std::vector<std::uint8_t>& alpha = {}) {
         require(colors.size() == width * height, "Invalid display texture fixture");
@@ -3535,6 +3671,7 @@ int main(int argc, char** argv) {
         bool overrideMaterial = false;
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
         bool displayAddons = false;
+        bool clusteredLights = false;
 #endif
         for (int i = 1; i < argc; ++i) {
             const auto option = std::string_view(argv[i]);
@@ -3544,10 +3681,16 @@ int main(int argc, char** argv) {
             else if (option == "--override-material") overrideMaterial = true;
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
             else if (option == "--display-addons") displayAddons = true;
+            else if (option == "--clustered-lights") clusteredLights = true;
 #endif
             else throw std::invalid_argument("Unknown node draw test option: " + std::string(option));
         }
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
+        if (clusteredLights) {
+            runClusteredLights(validation);
+            std::cout << "Clustered lights GPU storage and pixels passed\n";
+            return 0;
+        }
         if (displayAddons) {
             runDisplayAddons(validation);
             std::cout << "Native TSL display addon pixels passed\n";

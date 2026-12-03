@@ -256,9 +256,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 690,
+    "partial-unverified": 693,
     "vulkan-port-pending": 290,
-    "missing": 251,
+    "missing": 248,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -272,8 +272,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 251,
-        "partial-unverified": 225,
+        "missing": 248,
+        "partial-unverified": 228,
         "dependency-unverified": 20
       }
     }
@@ -465,7 +465,7 @@
       "path": "examples/jsm/lighting",
       "upstreamFiles": 5,
       "moduleCount": 5,
-      "modulesWithCppFiles": 0,
+      "modulesWithCppFiles": 1,
       "verifiedComplete": 0
     },
     {
@@ -661,7 +661,7 @@
       "path": "examples/jsm/tsl/math",
       "upstreamFiles": 3,
       "moduleCount": 3,
-      "modulesWithCppFiles": 2,
+      "modulesWithCppFiles": 3,
       "verifiedComplete": 0
     },
     {
@@ -675,7 +675,7 @@
       "path": "examples/jsm/tsl/utils",
       "upstreamFiles": 6,
       "moduleCount": 6,
-      "modulesWithCppFiles": 4,
+      "modulesWithCppFiles": 5,
       "verifiedComplete": 0
     },
     {
@@ -997,7 +997,7 @@
       "path": "src/renderers/common",
       "upstreamFiles": 58,
       "moduleCount": 58,
-      "modulesWithCppFiles": 35,
+      "modulesWithCppFiles": 36,
       "verifiedComplete": 0
     },
     {
@@ -14768,8 +14768,8 @@
       "scope": "src",
       "kind": "core",
       "upstreamSha256": "5d8956a1452b913f80077712681cf382d973ae802b66513f529bc51ee9ec6764",
-      "header": null,
-      "implementation": null,
+      "header": "src/renderers/common/Lighting.h",
+      "implementation": "src/renderers/common/Lighting.cpp",
       "expectedHeader": "src/renderers/common/Lighting.h",
       "expectedImplementation": "src/renderers/common/Lighting.cpp",
       "status": "vulkan-port-pending",
@@ -26493,11 +26493,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "cf16ec4fd2476625ed7a0bb19e17636a8fed11d8fb0224f1652295bc19984d9a",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/lighting/ClusteredLighting.h",
+      "implementation": "examples/jsm/lighting/ClusteredLighting.cpp",
       "expectedHeader": "examples/jsm/lighting/ClusteredLighting.h",
       "expectedImplementation": "examples/jsm/lighting/ClusteredLighting.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {
@@ -34967,11 +34967,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "1bb38b5a4dfe63c9236be2edab4fd0592e62b54a6c590bddd53ff0a38319ac0b",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/tsl/math/Bayer.h",
+      "implementation": "examples/jsm/tsl/math/Bayer.cpp",
       "expectedHeader": "examples/jsm/tsl/math/Bayer.h",
       "expectedImplementation": "examples/jsm/tsl/math/Bayer.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "partial-static",
       "verification": {
@@ -35210,11 +35210,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "ed87718870d48b42983e7aa8ee4a633a2cebe09a15ac015e7ccbd3498d2328c0",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/tsl/utils/SpecularHelpers.h",
+      "implementation": "examples/jsm/tsl/utils/SpecularHelpers.cpp",
       "expectedHeader": "examples/jsm/tsl/utils/SpecularHelpers.h",
       "expectedImplementation": "examples/jsm/tsl/utils/SpecularHelpers.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "partial-static",
       "verification": {

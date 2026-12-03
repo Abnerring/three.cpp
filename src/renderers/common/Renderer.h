@@ -1,5 +1,6 @@
 #pragma once
 
+#include "core/JSMember.h"
 #include "renderers/VulkanRenderer.h"
 
 // Common renderer state and node orchestration. WebGPURenderer selects the
@@ -67,6 +68,7 @@ class Renderer {
     JSValue object() const { return object_; }
     JSValue info;
     JSValue xr;
+    JSMember lighting{&object_, "lighting"};
 
   protected:
     explicit Renderer(const VulkanRendererParameters& parameters, bool webgpu);

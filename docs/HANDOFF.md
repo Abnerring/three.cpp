@@ -1,3 +1,11 @@
+# 2026-12-03 ClusteredLighting 应用入口与 Vulkan 分簇光照
+
+C++ 应用可将 ClusteredLighting 赋给 renderer.lighting。按场景缓存节点，在嵌套渲染结束时恢复灯光。移植中校正了深度排序、切片、容量和存储释放，WGSL 图形管线可绑定计算阶段写入的存储缓冲。修复了点光源衰减和 Lambert 漫反射接收具名参数的方式。
+
+在 Windows Vulkan 开启 Khronos 同步验证后，分簇用例读回 8 个簇，核对近远切片、屏幕四个区域及移除灯光后的清空结果。通过公开的 ClusteredLighting 入口验证了 Lambert 表面受光、灯光半径不足及灯光被移除三种像素结果。Bayer 显示用例也通过同步验证。固定版 Toon/Phong 和 TSL 扩展节点图差分均通过。定向测试共 9 个用例、101 条断言。
+
+固定版审计覆盖 1,251 个模块，自有扩展还缺 248 个对应文件，已有文件的普通模块 693 个、Vulkan 映射 290 个和第三方依赖 20 个仍需验收。本轮数据和工期口径见 docs/NEXT-STEPS.md。Linux 和 macOS 的这些 GPU 用例仍待实测。
+
 # 2026-12-03 Bayer 与 SpecularHelpers
 
 已移植 Bayer 的两种抖动函数、原生位图解码与纹理复用，以及 SpecularHelpers 的 9 个函数、2 个常量和所需的 TSL 结构体。固定版 23 个节点图差分场景全部通过，包含 GGX 采样的六字段返回结构和分支。Windows Vulkan 已核对 Bayer 默认步数、自定义步数和整数坐标环绕取样的三幅 48 × 48 图像。完整扩展测试通过 1,472 个用例、40,274 条断言（含同批工作树中的分簇光照单元测试）。

@@ -32,7 +32,7 @@ JSValue directPointLight(const JSValue&, const Args& args, const Args&) {
     const auto lightDirection = invoke(lightVector, "normalize")();
     const auto lightDistance = invoke(lightVector, "length")();
 
-    auto attenuationInputs = JSValue::object(nullptr);
+    auto attenuationInputs = JSValue::object();
     attenuationInputs.set("lightDistance", lightDistance);
     attenuationInputs.set("cutoffDistance", inputs.get("cutoffDistance"));
     attenuationInputs.set("decayExponent", inputs.get("decayExponent"));

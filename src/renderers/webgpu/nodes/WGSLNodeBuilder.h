@@ -67,6 +67,7 @@ struct WGSLGraphicsProgram {
     std::string vertexSource;
     std::string fragmentSource;
     std::vector<WGSLVertexAttribute> attributes;
+    std::vector<WGSLComputeStorageBinding> storageBindings;
     std::vector<WGSLComputeUniformBinding> uniformBindings;
     std::vector<WGSLTextureBinding> textureBindings;
     JSValue updateNodes;
