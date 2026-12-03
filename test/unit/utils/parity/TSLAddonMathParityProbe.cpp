@@ -1,12 +1,16 @@
 #include "tsl/display/BleachBypass.h"
 #include "tsl/display/Sepia.h"
 #include "tsl/math/curlNoise.h"
+#include "tsl/math/Bayer.h"
 #include "tsl/math/voronoiNoise.h"
+#include "tsl/utils/SpecularHelpers.h"
 #include "nodes/core/StackNode.h"
 #include "nodes/tsl/TSLBase.h"
 #include "nodes/tsl/TSLFunctionRuntime.h"
+#include <algorithm>
 #include <iostream>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 using namespace TSLFunctionRuntime;
@@ -29,8 +33,29 @@ class Probe {
     std::vector<Shader> shaders;
     Args visited;
     Array objects;
+    bool expandSpecular = false;
     static JSValue vector(const char* type, const Args& args) {
         return nativeTSLBaseBinding(type).call({}, args);
+    }
+
+    static JSValue specularInputs(const std::string& name, const JSValue& layout) {
+        auto inputs = JSValue::array();
+        if (name == "ggxReflectionSample") {
+            for (const auto& node : Args{vector("vec3", {0, 0, 1}), vector("vec3", {.6, .8, 0}),
+                     vector("float", {.25}), vector("float", {.875}), vector("vec3", {.1, .5, .9}),
+                     vector("vec2", {.125, .625})})
+                invoke(inputs, "push")({node});
+        } else {
+            const auto parameters = layout.get("inputs");
+            for (unsigned i = 0; i < parameters.length(); ++i) {
+                const auto type = parameters.get(JSValue(i)).get("type").string();
+                Args values{.125 + .25 * i};
+                if (type == "vec2" || type == "vec3") values.emplace_back(.375);
+                if (type == "vec3") values.emplace_back(.625);
+                invoke(inputs, "push")({vector(type.c_str(), values)});
+            }
+        }
+        return inputs;
     }
 
     // Shared subexpressions occur throughout snoise. Serialize each object once.
@@ -67,10 +92,40 @@ class Probe {
         Object result;
         for (const auto* key : {"nodeType", "method", "op", "components", "convertTo", "readOnly", "node",
                                 "nodes", "aNode", "bNode", "cNode", "targetNode", "sourceNode", "value",
-                                "rawInputs", "shaderNode"}) {
+                                "rawInputs", "shaderNode", "scope", "uvNode", "sampler", "condNode",
+                                "ifNode", "elseNode"}) {
             if (!value.hasOwn(key)) continue;
             const auto field = value.get(key);
             if (!field.isUndefined()) result[key] = graph(field);
+        }
+        if (expandSpecular) {
+            if (value.get("isStructNode").toBoolean()) {
+                Array members;
+                const auto layout = value.get("structTypeNode").get("membersLayout");
+                for (unsigned i = 0; i < layout.length(); ++i) {
+                    const auto member = layout.get(JSValue(i));
+                    const auto name = member.get("name").string();
+                    members.emplace_back(Array{name, member.get("type").string(),
+                        member.get("atomic").toBoolean(), graph(value.get("values").get(name))});
+                }
+                result["members"] = std::move(members);
+            }
+            if (value.get("isShaderCallNodeInternal").toBoolean()) {
+                const auto shader = value.get("shaderNode");
+                if (std::none_of(shaders.begin(), shaders.end(), [&](const Shader& entry) {
+                        return entry.node.sameValue(shader);
+                    })) {
+                    StackScope nested;
+                    const auto output = shader.get("jsFunc").call({}, {value.get("rawInputs")});
+                    result["body"] = Array{graph(output), graph(nested.current.get("nodes"))};
+                }
+            }
+            const auto branch = value.get("ifNode");
+            if (value.hasOwn("ifNode") && branch.isObject() && branch.get("jsFunc").isCallable()) {
+                StackScope nested;
+                branch.get("jsFunc").call({});
+                result["branch"] = graph(nested.current.get("nodes"));
+            }
         }
         if (!value.hasOwn("params")) return result;
         const auto params = value.get("params");
@@ -91,9 +146,11 @@ class Probe {
   public:
     JsonValue run() {
         Array modules;
+        Object constants;
         const std::pair<const char*, JSValue(*)()> addonModules[] = {
             {"curlNoise", nativeCurlNoiseModule}, {"voronoiNoise", nativeVoronoiNoiseModule},
-            {"Sepia", nativeSepiaModule}, {"BleachBypass", nativeBleachBypassModule}
+            {"Sepia", nativeSepiaModule}, {"BleachBypass", nativeBleachBypassModule}, {"Bayer", nativeBayerModule},
+            {"SpecularHelpers", nativeSpecularHelpersModule}
         };
         for (const auto& [moduleName, load] : addonModules) {
             try {
@@ -101,7 +158,9 @@ class Probe {
                 Array keys;
                 for (const auto& name : module.ownPropertyNames()) {
                     keys.emplace_back(name);
-                    shaders.push_back({moduleName, name, module.get(name).get("shaderNode")});
+                    const auto value = module.get(name);
+                    if (value.type() == JSValue::Type::Number) constants[name] = value.toNumber();
+                    else shaders.push_back({moduleName, name, value.get("shaderNode")});
                 }
                 modules.emplace_back(keys);
             } catch (const std::exception& error) {
@@ -117,6 +176,7 @@ class Probe {
                 auto inputs = JSValue::array();
                 const auto input = name == "permute" || name == "sepia" || name == "bleach"
                     ? vector("vec4", {0.125, 0.25, 0.5, 0.75})
+                    : name == "bayer16" ? vector("vec2", {17.25, -4.75})
                     : name == "hash2d" || name == "voronoi2d" ? vector("vec2", {0.125, 0.25})
                     : vector("vec3", {0.125, 0.25, 0.5});
                 invoke(inputs, "push")({input});
@@ -125,7 +185,9 @@ class Probe {
                 const auto callback = shader.get("jsFunc");
                 const auto source = invoke(callback, "toString")().string();
                 const auto layout = shader.get("layout");
-                for (; trial < (name == "bleach" ? 2u : 1u); ++trial) {
+                expandSpecular = std::string_view(module) == "SpecularHelpers";
+                if (expandSpecular) inputs = specularInputs(name, layout);
+                for (; trial < (name == "bleach" || name == "bayerDither" ? 2u : 1u); ++trial) {
                     stage = "trial setup";
                     if (trial) invoke(inputs, "push")({vector("float", {0.25})});
                     StackScope stack;
@@ -145,7 +207,7 @@ class Probe {
                     std::to_string(trial) + " during " + stage + ": " + error.what());
             }
         }
-        return Object{{"modules", modules}, {"rows", rows}};
+        return Object{{"modules", modules}, {"constants", constants}, {"rows", rows}};
     }
 };
 }

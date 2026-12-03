@@ -1,6 +1,9 @@
 ﻿#pragma once
 #include <string>
 #include <vector>
+#include "core/JSValue.h"
+
+JSValue nativeStructTypeNodeConstructor();
 
 // Port of the layout arithmetic in src/nodes/core/StructTypeNode.js at the pinned revision. The
 // class works out how many four byte places a structure needs, which is not the sum of its

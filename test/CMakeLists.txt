@@ -562,6 +562,7 @@ if(THREECPP_BUILD_ADDONS)
         unit/addons/loaders/3DMLoader.tests.cpp
         unit/addons/capabilities/WebCapabilities.tests.cpp
         unit/addons/textures/FlakesTexture.tests.cpp
+        unit/addons/tsl/Bayer.tests.cpp
         unit/addons/tsl/AmbientLightDataNode.tests.cpp
         unit/addons/tsl/DirectionalLightDataNode.tests.cpp
         unit/addons/tsl/HemisphereLightDataNode.tests.cpp
@@ -570,6 +571,7 @@ if(THREECPP_BUILD_ADDONS)
         unit/addons/tsl/LightProbeGridNode.tests.cpp
         unit/addons/tsl/ClusteredLightsNode.tests.cpp
         unit/addons/tsl/RNoise.tests.cpp
+        unit/addons/tsl/SpecularHelpers.tests.cpp
         unit/addons/helpers/OctreeHelper.tests.cpp
         unit/addons/loaders/3MFLoader.tests.cpp
         unit/addons/loaders/3MFMetadata.tests.cpp

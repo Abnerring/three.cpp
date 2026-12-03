@@ -402,6 +402,7 @@ target_sources(threecpp PRIVATE
     src/nodes/core/InspectorNode.cpp
     src/nodes/core/InspectorNodeRuntime.cpp
     src/nodes/core/StructNode.cpp
+    src/nodes/core/StructNodeRuntime.cpp
     src/nodes/core/InputNode.cpp
     src/nodes/core/AttributeNode.cpp
     src/nodes/core/AttributeNodeRuntime.cpp
@@ -668,12 +669,14 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/tsl/display/boxBlur.cpp
         examples/jsm/tsl/display/hashBlur.cpp
         examples/jsm/tsl/display/lensDirt.cpp
+        examples/jsm/tsl/math/Bayer.cpp
         examples/jsm/tsl/math/curlNoise.cpp
         examples/jsm/tsl/math/voronoiNoise.cpp
         examples/jsm/tsl/utils/GroundedSkybox.cpp
         examples/jsm/tsl/utils/Raymarching.cpp
         examples/jsm/tsl/utils/RNoise.cpp
         examples/jsm/tsl/utils/SoftParticles.cpp
+        examples/jsm/tsl/utils/SpecularHelpers.cpp
         examples/jsm/tsl/lighting/data/AmbientLightDataNode.cpp
         examples/jsm/tsl/lighting/data/DirectionalLightDataNode.cpp
         examples/jsm/tsl/lighting/data/HemisphereLightDataNode.cpp

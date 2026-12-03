@@ -1,3 +1,7 @@
+# 2026-12-03 Bayer 与 SpecularHelpers
+
+已移植 Bayer 的两种抖动函数、原生位图解码与纹理复用，以及 SpecularHelpers 的 9 个函数、2 个常量和所需的 TSL 结构体。固定版 23 个节点图差分场景全部通过，包含 GGX 采样的六字段返回结构和分支。Windows Vulkan 已核对 Bayer 默认步数、自定义步数和整数坐标环绕取样的三幅 48 × 48 图像。完整扩展测试通过 1,472 个用例、40,274 条断言（含同批工作树中的分簇光照单元测试）。
+
 # 2026-12-03 ClusteredLightsNode 与 RNoise
 
 已补入 `examples/jsm/tsl/lighting/ClusteredLightsNode` 和 `examples/jsm/tsl/utils/RNoise` 的 C++20 实现，并在 `threecpp::addons` 注册源码与单测。`ClusteredLightsNode` 保留固定版的默认簇参数、点光源分类、灯光排序、深度切片范围、光源数据纹理更新、计算节点创建、缓存键和 `updateBefore` 调度。`RNoise` 保留 `bindAnalyticNoise` 的默认 seed、显式 seed、分辨率、节点函数源和四通道解析噪声公式。

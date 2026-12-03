@@ -1,6 +1,11 @@
 ﻿#pragma once
 #include <string>
 #include <vector>
+#include "core/JSValue.h"
+
+JSValue nativeStructNodeModule();
+JSValue nativeStructNodeConstructor();
+JSValue nativeStructFactory();
 
 // Port of the rules in src/nodes/core/StructNode.js at the pinned revision. The node builds a
 // value of a custom structure, and four of its rules do not follow from the example in its

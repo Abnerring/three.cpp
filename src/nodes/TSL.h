@@ -11,4 +11,5 @@
 
 #include "nodes/core/MRTNode.h"
 #include "nodes/core/OutputStructNode.h"
+#include "nodes/core/StructNode.h"
 #include "nodes/materialx/MaterialXNodes.h"
