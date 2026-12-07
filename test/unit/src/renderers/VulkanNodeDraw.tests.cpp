@@ -48,6 +48,8 @@
 #include "textures/FramebufferTexture.h"
 #include "utils.h"
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
+#include "nodes/accessors/UV.h"
+#include "tsl/display/ChromaticAberrationNode.h"
 #include "tsl/display/DotScreenNode.h"
 #include "cameras/PerspectiveCamera.h"
 #include "lights/PointLight.h"
@@ -1112,6 +1114,54 @@ void runDisplayAddons(bool validation) {
             expectPixel(defaultRadial, point.x, point.y, point.defaults, "Default radial blur", 1);
             expectPixel(weightedRadial, point.x, point.y, point.weighted, "Weighted radial blur toward a custom center", 1);
             expectPixel(premultipliedRadial, point.x, point.y, point.premultiplied, "Radial blur of premultiplied samples", 1);
+        }
+
+        const auto aberration = nativeChromaticAberrationNodeBinding("chromaticAberration");
+        const auto vec2 = nativeTSLBaseBinding("vec2");
+        const auto center = vec2.call({}, {.82, .3});
+        const auto scaledUV = call(nativeUVBinding("uv").call(), "mul", {vec2.call({}, {.72, .64})});
+        const auto customUV = call(scaledUV, "add", {vec2.call({}, {.18, .09})});
+        const auto customSource = call(source, "sample", {customUV});
+        const auto target = nativeRenderTargetConstructor().construct({size, size});
+        renderer.setRenderTarget(target);
+        const auto renderAberration = [&](const JSValue& input, double strength) {
+            auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+            material.set("blending", NoBlending);
+            material.set("fragmentNode", aberration.call({}, {input, strength, center, 2.75}));
+            renderer.render(textureScene(material), camera);
+            return await(renderer.readRenderTargetPixelsAsync(target, 0, 0, size, size));
+        };
+        const auto zeroStrength = renderAberration(source, 0);
+        const auto aberrated = renderAberration(source, 8);
+        const auto customAberrated = renderAberration(customSource, 8);
+        renderer.setRenderTarget(nullptr);
+
+        // Fixed three.js 11738a9d WebGPU readback, including alpha at the original UV.
+        using RGBA = std::array<std::uint8_t, 4>;
+        struct AberrationSample { unsigned x, y; RGBA zero, distorted, custom; };
+        constexpr std::array<AberrationSample, 4> samples{{
+            {18, 12, {124, 10, 42, 128}, {12, 10, 128, 128}, {124, 10, 16, 128}},
+            {18, 25, {16, 86, 28, 180}, {12, 86, 16, 180}, {16, 86, 16, 180}},
+            {34, 28, {96, 30, 16, 0}, {96, 30, 120, 0}, {96, 30, 120, 0}},
+            {29, 20, {40, 32, 128, 255}, {40, 32, 16, 255}, {40, 30, 16, 0}},
+        }};
+        const auto expectAberration = [&](const JSValue& pixels, const AberrationSample& sample, RGBA expected,
+                                         const char* label) {
+            const auto offset = (sample.y * size + sample.x) * 4;
+            for (unsigned channel = 0; channel < expected.size(); ++channel) {
+                const auto value = pixels.get(JSValue(offset + channel)).toNumber();
+                if (value != expected[channel]) {
+                    throw std::runtime_error(std::string(label) + " at (" + std::to_string(sample.x) + ", " +
+                                             std::to_string(sample.y) + "), channel " + std::to_string(channel) +
+                                             " expected " + std::to_string(expected[channel]) + ", got " +
+                                             std::to_string(value));
+                }
+            }
+        };
+        for (const auto& sample : samples) {
+            expectAberration(zeroStrength, sample, sample.zero, "Chromatic aberration at zero strength");
+            expectAberration(aberrated, sample, sample.distorted, "Chromatic aberration of red and blue");
+            expectAberration(customAberrated, sample, sample.custom, "Chromatic aberration with custom UV");
         }
     }
 

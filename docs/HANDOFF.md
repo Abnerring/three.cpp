@@ -1,3 +1,7 @@
+# 2026-12-08 TSL ChromaticAberrationNode
+
+色差节点的构造与节点求值已对齐固定版。使用显式中心的 Vulkan 像素回归及 59 个扩展差分场景通过，见 `docs/VALIDATION.md`。自有扩展还剩 238 个缺对应 C++ 文件。
+
 # 2026-12-08 现代 Vulkan 手动 mipmap 翻转
 
 DataTextureLoader 的手动 mipmap 已对齐固定版 WebGPU 的逐次翻转。局部更新保留第 0 级未覆盖的像素并按写入次数决定方向，同时保留未更新的高层 mip。固定版 WebGPU 和 Windows Vulkan 同步验证通过，见 docs/VALIDATION.md。

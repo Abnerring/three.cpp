@@ -18,11 +18,12 @@ const { StackNode } = tsl;
 const { getGroundProjectedNormal } = await load('examples/jsm/tsl/utils/GroundedSkybox.js');
 const { RaymarchingBox } = await load('examples/jsm/tsl/utils/Raymarching.js');
 const { softParticles } = await load('examples/jsm/tsl/utils/SoftParticles.js');
-const { Node, Texture } = await load('build/three.webgpu.js');
+const { Node, Texture, Vector2 } = await load('build/three.webgpu.js');
 const dots = await load('examples/jsm/tsl/display/DotScreenNode.js');
 assert.deepEqual(Object.keys(dots), ['default', 'dotScreen']);
 const shifts = await load('examples/jsm/tsl/display/RGBShiftNode.js');
 assert.deepEqual(Object.keys(shifts), ['default', 'rgbShift']);
+const aberrations = await load('examples/jsm/tsl/display/ChromaticAberrationNode.js');
 const sobelModule = await load('examples/jsm/tsl/display/SobelOperatorNode.js');
 assert.deepEqual(Object.keys(sobelModule), ['default', 'sobel']);
 const sharpenModule = await load('examples/jsm/tsl/display/SharpenNode.js');
@@ -132,6 +133,71 @@ function texture(name, uv) {
     const image = new Texture();
     image.name = name;
     return tsl.texture(image, uv);
+}
+
+function chromaticAberrationEffect(mode) {
+    const {default: ChromaticAberrationNode, chromaticAberration} = aberrations;
+    const coord = tsl.vec2(.125, .875);
+    const original = texture('original', mode === 'default' ? undefined : coord);
+    const strength = tsl.float(-.25), center = tsl.vec2(.3, .65), scale = tsl.float(1.75);
+    const calls = [];
+    let source = original;
+    if (mode === 'converted') source = tsl.vec4(.18, .39, .74, .61);
+    if (mode === 'pass') source = { isPassNode: true, getTextureNode() { calls.push('getTextureNode'); return original; } };
+    if (mode === 'sample' || mode === 'changed') source = new tsl.SampleNode(uv => { calls.push(uv); return original.sample(uv); }, coord);
+    const effect = mode === 'nodes' ? new ChromaticAberrationNode(source, strength, center, scale) :
+        mode === 'default' ? chromaticAberration(source) :
+        mode === 'values' ? chromaticAberration(source, 0, new Vector2(.25, .75), 0) :
+        chromaticAberration(source, undefined, center);
+    const selected = effect.textureNode;
+    const missing = new ChromaticAberrationNode(source);
+    const out = {
+        exports: Object.getOwnPropertyNames(aberrations),
+        classInfo: [ChromaticAberrationNode.type, ChromaticAberrationNode.length, chromaticAberration.length,
+            effect.setup.length, effect instanceof ChromaticAberrationNode, effect instanceof Node, effect.nodeType],
+        identity: [selected === source, selected === original, missing.textureNode === source,
+            effect.strengthNode === strength, effect.centerNode === center, effect.scaleNode === scale],
+        constructorOmissions: [missing.strengthNode, missing.centerNode, missing.scaleNode],
+        coord, parameters: [effect.strengthNode, effect.centerNode, effect.scaleNode], texture: selected
+    };
+    const invocation = effect.setup();
+    if (mode === 'changed') {
+        effect.textureNode = texture('replacement');
+        selected.uvNode = tsl.vec2(.25, .5);
+        effect.strengthNode = strength;
+        effect.centerNode = tsl.vec2(.4, .5);
+        effect.scaleNode = scale;
+    }
+    out.invocation = invocation;
+    const outer = invocation.node.shaderNode;
+    out.output = stacked(() => outer.jsFunc());
+    const apply = out.output.value.node;
+    const inner = apply.shaderNode;
+    try {
+        out.result = stacked(() => inner.jsFunc(apply.rawInputs));
+    } catch (error) {
+        if (mode !== 'default' || !(error instanceof TypeError)) throw error;
+        out.error = error.name;
+    }
+    if (mode === 'default') {
+        assert.equal(effect.centerNode, null);
+        assert.equal(out.error, 'TypeError');
+    }
+    if (mode === 'nodes') {
+        out.sources = [chromaticAberration, outer.jsFunc, inner.jsFunc]
+            .map(fn => fn.toString().replace(/\r?\n/g, '\r\n'));
+    }
+    out.calls = calls;
+    if (mode === 'pass') assert.deepEqual(calls, ['getTextureNode']);
+    if (mode === 'sample' || mode === 'changed') {
+        assert.equal(calls.length, 4);
+        assert.equal(calls[3], coord);
+    }
+    if (mode === 'changed') {
+        assert.equal(apply.rawInputs[0], coord);
+        assert.deepEqual(apply.rawInputs.slice(1), [effect.strengthNode, effect.centerNode, effect.scaleNode]);
+    }
+    return graph(out, true);
 }
 
 function rgbShiftEffect(mode) {
@@ -375,6 +441,7 @@ function evaluate({ kind, mode }) {
     }
     case 'dotScreen': return dotScreenEffect(mode);
     case 'rgbShift': return rgbShiftEffect(mode);
+    case 'chromaticAberration': return chromaticAberrationEffect(mode);
     case 'sobel': return sobelEffect(mode);
     case 'sharpen': return sharpenEffect(mode);
     case 'circle': case 'motionBlur': case 'lensDirt': case 'hashBlur': case 'boxBlur': case 'radialBlur': return displayEffect(kind, mode);
@@ -391,6 +458,8 @@ const cases = [
     ...['default', 'explicit', 'converted'].map(mode => ({ kind: 'lensDirt', mode })),
     ...['default', 'nodes', 'partial', 'changed'].map(mode => ({kind: 'dotScreen', mode})),
     ...['default', 'nodes', 'zero', 'pass', 'sample', 'converted', 'changed'].map(mode => ({kind: 'rgbShift', mode})),
+    ...['default', 'nodes', 'values', 'pass', 'sample', 'converted', 'changed']
+        .map(mode => ({kind: 'chromaticAberration', mode})),
     ...['default', 'explicit', 'pass', 'sample', 'converted', 'changed'].map(mode => ({kind: 'sobel', mode})),
     ...['default', 'nodes', 'zero', 'converted', 'changed'].map(mode => ({kind: 'sharpen', mode})),
     ...['hashBlur', 'boxBlur', 'radialBlur'].flatMap(kind =>

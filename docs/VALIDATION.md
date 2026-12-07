@@ -1,3 +1,9 @@
+# 2026-12-08 TSL ChromaticAberrationNode
+
+固定版 three.js `11738a9d55e50` 的扩展探针通过 59 个差分场景，其中 7 个覆盖色差节点。探针核对默认值、纹理转换、节点求值、采样顺序及自定义 UV。固定版省略 `center` 时传入 `null`，延迟求值会抛出 `TypeError`。
+
+Windows MSVC RelWithDebInfo 的 Vulkan 显示扩展套件通过 Khronos 同步验证。12 组 RGBA8 像素逐通道等于固定版 Edge WebGPU 的读回结果，覆盖零强度、红蓝分量偏移、自定义 UV 和原 UV 的 alpha。
+
 # 2026-12-08 现代 Vulkan 手动 mipmap 翻转
 
 固定版 three.js 11738a9d55e50 的 Edge WebGPU 回读覆盖上传矩形缩短宽度、高度及两者，缩短 mip 数组后保留高层，以及偶数次写入。每写入一个手动 mip 都会翻转整张第 0 级。奇数次写入翻转第 0 级的已有像素和本次上传数据，偶数次抵消。新写入的高层 mip 保持输入方向。

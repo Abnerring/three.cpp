@@ -1,4 +1,5 @@
 #include "animation/AnimationUtils.h"
+#include "math/Vector2.h"
 #include "nodes/accessors/Camera.h"
 #include "nodes/accessors/ModelNode.h"
 #include "nodes/accessors/Position.h"
@@ -13,6 +14,7 @@
 #include "textures/Texture.h"
 #include "tsl/display/MotionBlur.h"
 #include "tsl/display/DotScreenNode.h"
+#include "tsl/display/ChromaticAberrationNode.h"
 #include "tsl/display/RGBShiftNode.h"
 #include "tsl/display/SharpenNode.h"
 #include "tsl/display/SobelOperatorNode.h"
@@ -302,6 +304,82 @@ JSValue texture(const char* name, const JSValue& uv = {}) {
     auto image = nativeTextureConstructor().construct();
     image.set("name", name);
     return nativeTextureNodeBinding("texture").call({}, {image, uv});
+}
+
+JSValue chromaticAberrationEffect(const JSValue& mode) {
+    const auto exports = JSValue::array();
+    for (const auto& name : nativeChromaticAberrationNodeModule().ownPropertyNames()) push(exports, name);
+    const auto ctor = nativeChromaticAberrationNodeConstructor();
+    const auto factory = nativeChromaticAberrationNodeBinding("chromaticAberration");
+    const auto coord = node("vec2", {.125, .875});
+    const auto original = texture("original", mode.strictEquals("default") ? JSValue{} : coord);
+    const auto strength = node("float", {-.25});
+    const auto center = node("vec2", {.3, .65});
+    const auto scale = node("float", {1.75});
+    const auto calls = JSValue::array();
+    JSValue source = original;
+    if (mode.strictEquals("converted")) source = node("vec4", {.18, .39, .74, .61});
+    if (mode.strictEquals("pass")) {
+        source = JSValue::object();
+        own(source, "isPassNode", true);
+        own(source, "getTextureNode", JSValue::function([](const JSValue&, const Args&, const Args& captures) {
+            push(captures[0], "getTextureNode");
+            return captures[1];
+        }, {calls, original}, "getTextureNode", 0));
+    }
+    if (mode.strictEquals("sample") || mode.strictEquals("changed")) {
+        auto callback = JSValue::function([](const JSValue&, const Args& args, const Args& captures) {
+            push(captures[0], arg(args, 0));
+            return invoke(captures[1], "sample")({arg(args, 0)});
+        }, {calls, original}, "", 1);
+        source = nativeSampleNodeConstructor().construct({callback, coord});
+    }
+    JSValue effect;
+    if (mode.strictEquals("nodes")) effect = ctor.construct({source, strength, center, scale});
+    else if (mode.strictEquals("default")) effect = factory.call({}, {source});
+    else if (mode.strictEquals("values"))
+        effect = factory.call({}, {source, 0, nativeVector2Constructor().construct({.25, .75}), 0});
+    else effect = factory.call({}, {source, {}, center});
+
+    auto selected = effect.get("textureNode");
+    const auto missing = ctor.construct({source});
+    const auto out = JSValue::object();
+    own(out, "exports", exports);
+    own(out, "classInfo", array({ctor.get("type"), ctor.get("length"), factory.get("length"),
+        effect.get("setup").get("length"), effect.instanceOf(ctor), effect.instanceOf(nativeNodeConstructor()),
+        effect.get("nodeType")}));
+    own(out, "identity", array({selected.sameValue(source), selected.sameValue(original),
+        missing.get("textureNode").sameValue(source), effect.get("strengthNode").sameValue(strength),
+        effect.get("centerNode").sameValue(center), effect.get("scaleNode").sameValue(scale)}));
+    own(out, "constructorOmissions", array({missing.get("strengthNode"), missing.get("centerNode"), missing.get("scaleNode")}));
+    own(out, "coord", coord);
+    own(out, "parameters", array({effect.get("strengthNode"), effect.get("centerNode"), effect.get("scaleNode")}));
+    own(out, "texture", selected);
+    const auto invocation = invoke(effect, "setup")();
+    if (mode.strictEquals("changed")) {
+        effect.set("textureNode", texture("replacement"));
+        selected.set("uvNode", node("vec2", {.25, .5}));
+        effect.set("strengthNode", strength);
+        effect.set("centerNode", node("vec2", {.4, .5}));
+        effect.set("scaleNode", scale);
+    }
+    own(out, "invocation", invocation);
+    const auto outer = invocation.get("node").get("shaderNode");
+    const auto output = stacked([&] { return invoke(outer, "jsFunc")(); });
+    own(out, "output", output);
+    const auto apply = output.get("value").get("node");
+    const auto inner = apply.get("shaderNode");
+    try {
+        own(out, "result", stacked([&] { return invoke(inner, "jsFunc")({apply.get("rawInputs")}); }));
+    } catch (const JSTypeError&) {
+        if (!mode.strictEquals("default")) throw;
+        own(out, "error", "TypeError");
+    }
+    if (mode.strictEquals("nodes")) {
+        own(out, "sources", array({factory.toString(), outer.get("jsFunc").toString(), inner.get("jsFunc").toString()}));
+    }
+    own(out, "calls", calls);
+    return Graph(true)(out);
 }
 
 JSValue rgbShiftEffect(const JSValue& mode) {
@@ -617,6 +695,7 @@ JSValue evaluate(const JSValue& request) {
     if (kind.strictEquals("soft")) return soft(mode);
     if (kind.strictEquals("dotScreen")) return dotScreenEffect(mode);
     if (kind.strictEquals("rgbShift")) return rgbShiftEffect(mode);
+    if (kind.strictEquals("chromaticAberration")) return chromaticAberrationEffect(mode);
     if (kind.strictEquals("sobel")) return sobelEffect(mode);
     if (kind.strictEquals("sharpen")) return sharpenEffect(mode);
     if (kind.strictEquals("circle") || kind.strictEquals("motionBlur") || kind.strictEquals("lensDirt") ||
