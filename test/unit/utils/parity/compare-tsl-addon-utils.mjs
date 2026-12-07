@@ -28,7 +28,7 @@ assert.deepEqual(Object.keys(sobelModule), ['default', 'sobel']);
 const sharpenModule = await load('examples/jsm/tsl/display/SharpenNode.js');
 assert.deepEqual(Object.keys(sharpenModule), ['default', 'sharpen']);
 const displays = {};
-for (const [file, name] of [['Shape', 'circle'], ['MotionBlur', 'motionBlur'], ['lensDirt', 'lensDirt'], ['hashBlur', 'hashBlur'], ['boxBlur', 'boxBlur']]) {
+for (const [file, name] of [['Shape', 'circle'], ['MotionBlur', 'motionBlur'], ['lensDirt', 'lensDirt'], ['hashBlur', 'hashBlur'], ['boxBlur', 'boxBlur'], ['radialBlur', 'radialBlur']]) {
     const module = await load('examples/jsm/tsl/display/' + file + '.js');
     assert.deepEqual(Object.keys(module), [name]);
     displays[name] = module[name];
@@ -60,6 +60,7 @@ function graph(root, display = false, sampleMode = false) {
         if (value === null || typeof value !== 'object') return value;
         if (value.isDepthTexture) return '@depthTexture';
         if (display && value === tsl.screenSize) return '@screenSize';
+        if (display && value === tsl.screenCoordinate) return '@screenCoordinate';
         if (display && value.isTexture) return '@texture/' + value.name;
         if (display && value.isVector2) return [value.x, value.y];
         if (value.isVector3) return [value.x, value.y, value.z];
@@ -284,6 +285,12 @@ function displayEffect(kind, mode) {
         if (mode === 'explicit') args.push({ size: tsl.int(2), separation: tsl.int(3) });
         if (mode === 'premultiplied') args.push({ premultipliedAlpha: true });
         if (mode === 'zero') args.push({ size: 0, separation: -2 });
+    } else if (kind === 'radialBlur') {
+        args.push(mode === 'converted' ? tsl.vec4(.1, .2, .3, .5) : texture('source', mode === 'explicit' ? coord : undefined));
+        if (mode === 'explicit') args.push({ center: tsl.vec2(.25, .75), weight: tsl.float(.7), decay: tsl.float(.6),
+            count: tsl.int(5), exposure: tsl.float(1.25) });
+        if (mode === 'premultiplied') args.push({ count: 4, premultipliedAlpha: 1 });
+        if (mode === 'zero') args.push({ count: 0, weight: 0, exposure: 0 });
     } else if (kind === 'hashBlur') {
         args.push(mode === 'converted' ? tsl.vec4(.1, .2, .3, .5) : texture('source', mode === 'explicit' ? coord : undefined));
         if (mode === 'explicit') args.push(tsl.float(.375), { repeats: tsl.float(6) });
@@ -299,11 +306,16 @@ function displayEffect(kind, mode) {
     const invocation = fn(...args);
     const result = stacked(() => fn.shaderNode.jsFunc(args));
     const output = { invocation, result };
-    if (kind === 'motionBlur' || kind === 'hashBlur' || kind === 'boxBlur') {
+    if (kind === 'motionBlur' || kind === 'hashBlur' || kind === 'boxBlur' || kind === 'radialBlur') {
         const loop = find(result.nodes, value => value.type === 'LoopNode');
         assert(loop, kind + ' loop missing');
         output.body = stacked(() => loop.params[1].shaderNode.jsFunc({ i: kind === 'hashBlur' ? tsl.float(3) : tsl.int(3) }));
         assert(output.body.nodes.length > 0, kind + ' loop body missing');
+        if (kind === 'radialBlur') {
+            const noise = find(result.nodes, node => node.layout?.inputs?.[0]?.name === 'position');
+            assert(noise, 'Radial blur screen noise missing');
+            output.noise = stacked(() => noise.jsFunc([tsl.screenCoordinate]));
+        }
         if (kind === 'boxBlur') {
             const inner = find(output.body.nodes, value => value.type === 'LoopNode');
             assert(inner, 'box blur inner loop missing');
@@ -365,7 +377,7 @@ function evaluate({ kind, mode }) {
     case 'rgbShift': return rgbShiftEffect(mode);
     case 'sobel': return sobelEffect(mode);
     case 'sharpen': return sharpenEffect(mode);
-    case 'circle': case 'motionBlur': case 'lensDirt': case 'hashBlur': case 'boxBlur': return displayEffect(kind, mode);
+    case 'circle': case 'motionBlur': case 'lensDirt': case 'hashBlur': case 'boxBlur': case 'radialBlur': return displayEffect(kind, mode);
     default: throw new Error('Unknown TSL addon scenario');
     }
 }
@@ -381,7 +393,7 @@ const cases = [
     ...['default', 'nodes', 'zero', 'pass', 'sample', 'converted', 'changed'].map(mode => ({kind: 'rgbShift', mode})),
     ...['default', 'explicit', 'pass', 'sample', 'converted', 'changed'].map(mode => ({kind: 'sobel', mode})),
     ...['default', 'nodes', 'zero', 'converted', 'changed'].map(mode => ({kind: 'sharpen', mode})),
-    ...['hashBlur', 'boxBlur'].flatMap(kind =>
+    ...['hashBlur', 'boxBlur', 'radialBlur'].flatMap(kind =>
         ['default', 'explicit', 'premultiplied', 'zero', 'converted'].map(mode => ({ kind, mode })))
 ];
 function normalizeLayoutNames(graphs) {

@@ -184,15 +184,22 @@ JSValue getNormalFromDepthBody(const JSValue&, const Args& args, const Args&) {
         .call({}, {nativeMathNodeBinding("cross").call({}, {dpdx, dpdy})});
 }
 
-// interleavedGradientNoise = Fn( ( [ position ] ) => fract( float( 52.9829189 ).mul( fract( dot( position, vec2( 0.06711056, 0.00583715 ) ) ) ) ), { position: 'vec2', return: 'float' } )
+constexpr const char* interleavedGradientNoiseSource =
+    "( [ position ] ) => {\r\n\r\n"
+    "\treturn fract( float( 52.9829189 ).mul( fract( dot( position, vec2( 0.06711056, 0.00583715 ) ) ) ) );\r\n\r\n"
+    "}";
+
 JSValue interleavedGradientNoiseBody(const JSValue&, const Args& args, const Args&) {
     const auto params = takeParams(arg(args, 0), 1);
     const auto position = params.empty() ? JSValue{} : params[0];
-    const auto constants = v2(num(0.06711056), num(0.00583715));
+    const auto fract = nativeMathNodeBinding("fract");
+    // Evaluating the receiver of mul() adds its VarNode to the stack before the argument.
+    const auto scale = invoke(num(52.9829189), "mul");
+    const auto constants = v2(0.06711056, 0.00583715);
     const auto dotted = nativeMathNodeBinding("dot").call({}, {position, constants});
-    const auto inner = invoke(dotted, "fract")();
-    const auto scaled = invoke(num(52.9829189), "mul")({inner});
-    return invoke(scaled, "fract")();
+    const auto inner = fract.call({}, {dotted});
+    const auto scaled = scale({inner});
+    return fract.call({}, {scaled});
 }
 
 // vogelDiskSample = Fn( ( [ sampleIndex, samplesCount, phi ] ) => { ... }, { sampleIndex: 'int', samplesCount: 'int', phi: 'float', return: 'vec2' } )
@@ -235,7 +242,13 @@ JSValue nativePostProcessingUtilsModule() {
     own(bindings, "getScreenPosition", makeFn(getScreenPositionBody));
     own(bindings, "getScreenPositionFromClip", makeFn(getScreenPositionFromClipBody));
     own(bindings, "getNormalFromDepth", makeFn(getNormalFromDepthBody));
-    own(bindings, "interleavedGradientNoise", makeFn(interleavedGradientNoiseBody));
+    auto noiseLayout = JSValue::object();
+    own(noiseLayout, "position", "vec2");
+    own(noiseLayout, "return", "float");
+    auto noiseBody = JSValue::function(interleavedGradientNoiseBody, {}, "", 1);
+    noiseBody.setFunctionSourceText(interleavedGradientNoiseSource);
+    const auto noise = nativeTSLCoreBinding("Fn").call({}, {noiseBody, noiseLayout});
+    own(bindings, "interleavedGradientNoise", noise);
     own(bindings, "vogelDiskSample", makeFn(vogelDiskSampleBody));
 
     auto module = JSValue::object(nullptr);

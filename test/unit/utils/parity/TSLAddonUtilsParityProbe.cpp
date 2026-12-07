@@ -20,6 +20,7 @@
 #include "tsl/display/boxBlur.h"
 #include "tsl/display/hashBlur.h"
 #include "tsl/display/lensDirt.h"
+#include "tsl/display/radialBlur.h"
 #include "tsl/utils/GroundedSkybox.h"
 #include "tsl/utils/Raymarching.h"
 #include "tsl/utils/SoftParticles.h"
@@ -74,6 +75,7 @@ class Graph {
         if (!value.isObject()) return value;
         if (value.get("isDepthTexture").toBoolean()) return "@depthTexture";
         if (display && value.sameValue(nativeScreenNodeBinding("screenSize"))) return "@screenSize";
+        if (display && value.sameValue(nativeScreenNodeBinding("screenCoordinate"))) return "@screenCoordinate";
         if (display && value.get("isTexture").toBoolean()) return "@texture/" + value.get("name").toString();
         if (display && value.get("isVector2").toBoolean()) return array({value.get("x"), value.get("y")});
         if (value.get("isVector3").toBoolean()) return array({value.get("x"), value.get("y"), value.get("z")});
@@ -522,6 +524,26 @@ JSValue displayEffect(const std::string& kind, const JSValue& mode) {
             own(options, "separation", -2);
         }
         if (!options.keys().empty()) args.push_back(options);
+    } else if (kind == "radialBlur") {
+        module = nativeRadialBlurModule();
+        args = {mode.strictEquals("converted") ? node("vec4", {.1, .2, .3, .5}) :
+            texture("source", mode.strictEquals("explicit") ? coord : JSValue{})};
+        auto options = JSValue::object();
+        if (mode.strictEquals("explicit")) {
+            own(options, "center", node("vec2", {.25, .75}));
+            own(options, "weight", node("float", {.7}));
+            own(options, "decay", node("float", {.6}));
+            own(options, "count", node("int", {5}));
+            own(options, "exposure", node("float", {1.25}));
+        } else if (mode.strictEquals("premultiplied")) {
+            own(options, "count", 4);
+            own(options, "premultipliedAlpha", 1);
+        } else if (mode.strictEquals("zero")) {
+            own(options, "count", 0);
+            own(options, "weight", 0);
+            own(options, "exposure", 0);
+        }
+        if (!options.keys().empty()) args.push_back(options);
     } else if (kind == "hashBlur") {
         module = nativeHashBlurModule();
         args = {mode.strictEquals("converted") ? node("vec4", {.1, .2, .3, .5}) :
@@ -554,7 +576,7 @@ JSValue displayEffect(const std::string& kind, const JSValue& mode) {
     auto out = JSValue::object();
     own(out, "invocation", invocation);
     own(out, "result", result);
-    if (kind == "motionBlur" || kind == "hashBlur" || kind == "boxBlur") {
+    if (kind == "motionBlur" || kind == "hashBlur" || kind == "boxBlur" || kind == "radialBlur") {
         const auto loop = find(result.get("nodes"), [](const JSValue& value) {
             return value.get("type").strictEquals("LoopNode");
         }, "Blur loop missing");
@@ -564,6 +586,15 @@ JSValue displayEffect(const std::string& kind, const JSValue& mode) {
             return invoke(loop.get("params").get("1").get("shaderNode"), "jsFunc")({index});
         });
         own(out, "body", body);
+        if (kind == "radialBlur") {
+            const auto noise = find(result.get("nodes"), [](const JSValue& value) {
+                const auto layout = value.get("layout");
+                return layout.isObject() && layout.get("inputs").get("0").get("name").strictEquals("position");
+            }, "Radial blur screen noise missing");
+            own(out, "noise", stacked([&] {
+                return invoke(noise, "jsFunc")({array({nativeScreenNodeBinding("screenCoordinate")})});
+            }));
+        }
         if (kind == "boxBlur") {
             const auto inner = find(body.get("nodes"), [](const JSValue& value) {
                 return value.get("type").strictEquals("LoopNode");
@@ -589,7 +620,7 @@ JSValue evaluate(const JSValue& request) {
     if (kind.strictEquals("sobel")) return sobelEffect(mode);
     if (kind.strictEquals("sharpen")) return sharpenEffect(mode);
     if (kind.strictEquals("circle") || kind.strictEquals("motionBlur") || kind.strictEquals("lensDirt") ||
-        kind.strictEquals("hashBlur") || kind.strictEquals("boxBlur"))
+        kind.strictEquals("hashBlur") || kind.strictEquals("boxBlur") || kind.strictEquals("radialBlur"))
         return displayEffect(kind.toString(), mode);
     throw std::runtime_error("Unknown TSL addon scenario");
 }

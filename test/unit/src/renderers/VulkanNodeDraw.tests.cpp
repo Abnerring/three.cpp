@@ -64,6 +64,7 @@
 #include "tsl/display/depthAwareBlur.h"
 #include "tsl/display/hashBlur.h"
 #include "tsl/display/lensDirt.h"
+#include "tsl/display/radialBlur.h"
 #include "tsl/math/Bayer.h"
 #include "tsl/utils/SpecularHelpers.h"
 #endif
@@ -1077,6 +1078,42 @@ void runDisplayAddons(bool validation) {
     expectPixel(premultipliedBox, 4, 24, black, "Premultiplied box blur handles zero total alpha");
     boxOptions.set("size", 0);
     expectPixel(renderBox({impulse, boxOptions}), 24, 24, {255, 0, 255}, "Zero radius samples only the central texel");
+
+    {
+        const auto source = texture(4, 2, {{72, 24, 140}, {16, 86, 28}, {96, 30, 16}, {0, 80, 120},
+                                           {12, 110, 80}, {124, 10, 42}, {40, 32, 128}, {76, 116, 8}},
+                                    {255, 180, 0, 160, 0, 128, 255, 0});
+        const auto radialBlur = nativeRadialBlurBinding("radialBlur");
+        const auto renderRadial = [&](const Args& args) {
+            const auto blurred = radialBlur.call({}, args);
+            return render(vec4.call({}, {blurred.get("rba"), 1}));
+        };
+        const auto defaultRadial = renderRadial({source});
+        auto radialOptions = JSValue::object();
+        const auto floatNode = nativeTSLBaseBinding("float");
+        radialOptions.set("center", nativeTSLBaseBinding("vec2").call({}, {.82, .3}));
+        radialOptions.set("weight", floatNode.call({}, {.625}));
+        radialOptions.set("decay", floatNode.call({}, {.5}));
+        radialOptions.set("count", integer.call({}, {5}));
+        radialOptions.set("exposure", floatNode.call({}, {3}));
+        const auto weightedRadial = renderRadial({source, radialOptions});
+        radialOptions.set("premultipliedAlpha", true);
+        const auto premultipliedRadial = renderRadial({source, radialOptions});
+
+        // WebGPU readback from three.js 11738a9d. The blue readback channel stores the output alpha.
+        struct Sample { unsigned x, y; RGB defaults, weighted, premultiplied; };
+        constexpr std::array<Sample, 4> points{{
+            {8, 4, {110, 141, 116}, {43, 105, 130}, {30, 36, 130}},
+            {44, 4, {144, 74, 143}, {97, 20, 90}, {0, 18, 90}},
+            {3, 42, {127, 246, 255}, {81, 153, 255}, {49, 97, 255}},
+            {32, 42, {205, 35, 22}, {114, 40, 105}, {0, 32, 105}},
+        }};
+        for (const auto& point : points) {
+            expectPixel(defaultRadial, point.x, point.y, point.defaults, "Default radial blur", 1);
+            expectPixel(weightedRadial, point.x, point.y, point.weighted, "Weighted radial blur toward a custom center", 1);
+            expectPixel(premultipliedRadial, point.x, point.y, point.premultiplied, "Radial blur of premultiplied samples", 1);
+        }
+    }
 
     // The top row of the quad samples row 1. The bottom row has no luminance.
     const auto luminance = texture(1, 2, {black, {128, 255, 64}});

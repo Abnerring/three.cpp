@@ -266,9 +266,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 701,
+    "partial-unverified": 702,
     "vulkan-port-pending": 290,
-    "missing": 240,
+    "missing": 239,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -282,8 +282,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 240,
-        "partial-unverified": 236,
+        "missing": 239,
+        "partial-unverified": 237,
         "dependency-unverified": 20
       }
     }
@@ -650,7 +650,7 @@
       "path": "examples/jsm/tsl/display",
       "upstreamFiles": 49,
       "moduleCount": 49,
-      "modulesWithCppFiles": 13,
+      "modulesWithCppFiles": 14,
       "verifiedComplete": 0
     },
     {
@@ -34734,11 +34734,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "cdfd69067163ddeec934cf98b795475e715a30443390b8587029bad495e8483d",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/tsl/display/radialBlur.h",
+      "implementation": "examples/jsm/tsl/display/radialBlur.cpp",
       "expectedHeader": "examples/jsm/tsl/display/radialBlur.h",
       "expectedImplementation": "examples/jsm/tsl/display/radialBlur.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "partial-static",
       "verification": {

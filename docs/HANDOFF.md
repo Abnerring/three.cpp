@@ -1,3 +1,7 @@
+# 2026-12-08 TSL radialBlur
+
+扩展保留固定版的默认参数、采样坐标、权重衰减和透明度计算。核心 interleavedGradientNoise 已恢复 vec2 到 float 的函数布局和节点求值顺序。源码差分与 Windows Vulkan 像素用例均通过，见 docs/VALIDATION.md。自有扩展仍有 239 个缺对应 C++ 文件。
+
 # 2026-12-08 现代 Vulkan 纹理上传回调重入
 
 现代纹理上传的 `onUpdate` 可以在外层首次录制前重入原生渲染，覆盖跨目标绘制、清屏、回调抛错和同版本重试。外层恢复原生读写目标及矩形，公开目标由回调决定。固定版 Edge WebGPU 回读及 Windows Vulkan 同步验证见 `docs/VALIDATION.md`。

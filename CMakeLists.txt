@@ -670,6 +670,7 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/tsl/display/Shape.cpp
         examples/jsm/tsl/display/boxBlur.cpp
         examples/jsm/tsl/display/hashBlur.cpp
+        examples/jsm/tsl/display/radialBlur.cpp
         examples/jsm/tsl/display/depthAwareBlend.cpp
         examples/jsm/tsl/display/depthAwareBlur.cpp
         examples/jsm/tsl/display/lensDirt.cpp
