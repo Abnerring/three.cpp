@@ -209,6 +209,8 @@ struct NodeDataTexture {
     std::array<Sampler, 2> samplers;
     JSValue depthImage, multisampleDepthImage;
     std::optional<double> version;
+    // The color texture has been sampled but does not belong to a framebuffer yet.
+    std::optional<double> unattachedColorVersion;
     bool placeholder = true;
     bool initialized = false;
 
@@ -501,6 +503,12 @@ std::uint32_t nodeColorTextureFormat(const JSValue& texture) {
     throw std::invalid_argument("Unsupported Vulkan node color texture format or type");
 }
 
+std::uint32_t nodeColorTextureMipLevels(const JSValue& texture, std::uint32_t width, std::uint32_t height) {
+    const auto explicitLevels = nodeInputInteger(texture.get("mipmaps").get("length"), "render target mip count");
+    if (explicitLevels) return explicitLevels;
+    return texture.get("generateMipmaps").strictEquals(true) ? std::bit_width(std::max(width, height)) : 1u;
+}
+
 // The managed texture's logical format carries its component type. The native
 // attachment uses the exact VkFormat of the supplied image, including BGRA.
 static std::uint32_t nodeXRColorFormat(VkFormat format) {
@@ -695,7 +703,6 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
     mipLevels.reserve(count);
     colorShapes.reserve(count);
     const auto maxPlaneExtent = std::max(targetWidth, targetHeight);
-    const auto maxGeneratedLevels = std::uint32_t(std::bit_width(maxPlaneExtent));
     for (std::uint32_t i = 0; i < count; ++i) {
         auto texture = attachments.get(JSValue(i));
         if (!texture.isObject() || !texture.get("isRenderTargetTexture").strictEquals(true) ||
@@ -718,9 +725,7 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
         const bool arrayImage = array || (xrImage && xrImage->arrayLayers > 1);
         colorShapes.emplace_back(volume ? tex3D : cube ? texCube : arrayImage ? texArray : tex2D, layers);
         formats.push_back(xrImage ? nodeXRColorFormat(xrImage->format) : nodeColorTextureFormat(texture));
-        const auto explicitLevels = nodeInputInteger(texture.get("mipmaps").get("length"), "render target mip count");
-        const auto levels = explicitLevels ? explicitLevels :
-            texture.get("generateMipmaps").strictEquals(true) ? maxGeneratedLevels : 1u;
+        const auto levels = nodeColorTextureMipLevels(texture, targetWidth, targetHeight);
         const auto maxExtent = volume ? std::max(maxPlaneExtent, layers) : maxPlaneExtent;
         const auto maxLevels = std::uint32_t(std::bit_width(maxExtent));
         if ((xrImage && levels != 1) || levels > maxLevels || mip >= levels)
@@ -1093,9 +1098,10 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
             *current = std::move(next);
         }
         for (std::uint32_t i = 0; i < count; ++i) {
-            auto data = nodeDataTexture(textures[i]);
+            auto data = nodeDataTexture(textures[i], false);
             const auto storage = std::dynamic_pointer_cast<ManagedTextureStorage>(managedTextureCommands->storage(current->images[i]));
             data->image = storage->resource;
+            data->unattachedColorVersion.reset();
             data->placeholder = false;
         }
         if (hasDepthTexture && !reuseDepth) {
@@ -1507,9 +1513,9 @@ TextureUpload nodeExternalImageUpload(const JSValue& image, const TextureConfig&
     return {level, width, height, std::move(data)};
 }
 
-void invokeNodeTextureUpdate(const JSValue& texture, const JSValue& onUpdate) {
+void withNodeTextureUpdate(const auto& update) {
     if (!rendering || recording || computing || disposing) {
-        onUpdate.call(texture, {texture});
+        update();
         return;
     }
 
@@ -1549,7 +1555,7 @@ void invokeNodeTextureUpdate(const JSValue& texture, const JSValue& onUpdate) {
     };
     rendering = false;
     try {
-        onUpdate.call(texture, {texture});
+        update();
     } catch (...) {
         rendering = true;
         try { restore(); } catch (...) {} // Keep the exception from the callback.
@@ -1646,7 +1652,7 @@ TextureRef nodeDataTextureImage(const JSValue& texture, const std::shared_ptr<No
     }
     if (ready) texture.get("clearUpdateRanges").call(texture);
     const auto onUpdate = texture.get("onUpdate");
-    if (onUpdate.toBoolean()) invokeNodeTextureUpdate(texture, onUpdate);
+    if (onUpdate.toBoolean()) withNodeTextureUpdate([&] { onUpdate.call(texture, {texture}); });
     return finishUpdate(true);
 }
 
@@ -2131,6 +2137,39 @@ bool isNodeStorageTexture(const JSValue& texture) {
     return texture.isObject() && texture.get("isStorageTexture").strictEquals(true);
 }
 
+TextureRef nodeRenderTargetColorImage(const JSValue& texture, NodeDataTexture& entry) {
+    if (entry.image && !entry.unattachedColorVersion) return entry.image;
+    const auto version = texture.get("version").toNumber();
+    if (entry.image && entry.unattachedColorVersion == version) return entry.image;
+    const auto previousImage = entry.image;
+
+    const auto target = texture.get("renderTarget");
+    if (target.isObject() && target.get("isXRRenderTarget").strictEquals(true)) return {};
+    for (const auto kind : {"isCubeTexture", "isArrayTexture", "isDataArrayTexture", "isData3DTexture", "is3DTexture"})
+        if (texture.get(kind).strictEquals(true)) return {};
+
+    TextureConfig config;
+    withNodeTextureUpdate([&] {
+        const auto size = VulkanNodeRender::getTextureSize(texture);
+        config = managedTextureFormat(nodeColorTextureFormat(texture));
+        config.width = nodeTextureDimension(size.width, maxTextureSize);
+        config.height = nodeTextureDimension(size.height, maxTextureSize);
+        config.levels = nodeColorTextureMipLevels(texture, config.width, config.height);
+    });
+    // A texture property getter can initialize its render target during this update.
+    if (entry.image && entry.image != previousImage)
+        throw std::runtime_error("THREE.WebGPUTextureUtils: Texture already initialized.");
+    if (config.levels > std::bit_width(std::max(config.width, config.height)))
+        throw std::out_of_range("Vulkan node render target mip level exceeds the allocated texture chain");
+    config.mipFilter = config.levels > 1;
+    // Allocate only the selected texture. The first draw into its owner will
+    // publish the render target's actual attachment via the same cache entry.
+    entry.image = createManagedTextureResource(config, {}, {}, {}, {});
+    entry.unattachedColorVersion = texture.get("version").toNumber();
+    entry.placeholder = false;
+    return entry.image;
+}
+
 struct NodeTextureSnapshot {
     JSValue texture;
     std::shared_ptr<NodeDataTexture> entry;
@@ -2145,10 +2184,11 @@ TextureRef nodeTextureBinding(const JSValue& value, VkDescriptorType kind,
     if (found == snapshots.end()) {
         if (!texture.isObject()) throw std::invalid_argument("Missing Vulkan node texture");
         const bool storage = isNodeStorageTexture(texture);
-        const bool attachment = texture.get("isRenderTargetTexture").strictEquals(true) ||
-            texture.get("isFramebufferTexture").strictEquals(true) || texture.get("isDepthTexture").strictEquals(true);
+        const bool renderTargetColor = texture.get("isRenderTargetTexture").strictEquals(true);
+        const bool attachment = texture.get("isFramebufferTexture").strictEquals(true) ||
+            texture.get("isDepthTexture").strictEquals(true);
         if (!storage) {
-            const bool managed = texture.get("isDataTexture").strictEquals(true) || attachment;
+            const bool managed = texture.get("isDataTexture").strictEquals(true) || renderTargetColor || attachment;
             if (!managed) {
                 if (!texture.get("isTexture").strictEquals(true))
                     throw std::invalid_argument("Vulkan sampling requires a Texture");
@@ -2172,7 +2212,8 @@ TextureRef nodeTextureBinding(const JSValue& value, VkDescriptorType kind,
             } else if (texture.get("isRenderTargetTexture").strictEquals(true) ||
                        texture.get("isFramebufferTexture").strictEquals(true) ||
                        texture.get("isDepthTexture").strictEquals(true)) {
-                state.image = state.entry->image;
+                state.image = texture.get("isRenderTargetTexture").strictEquals(true) ?
+                    nodeRenderTargetColorImage(texture, *state.entry) : state.entry->image;
                 if (!state.image)
                     throw std::invalid_argument("The node render target texture has not been allocated");
                 if (state.image->xrImage)

@@ -22,6 +22,7 @@
 #include "nodes/accessors/StorageTextureNode.h"
 #include "nodes/accessors/Texture3DNode.h"
 #include "nodes/accessors/TextureNode.h"
+#include "nodes/accessors/TextureSizeNode.h"
 #include "nodes/functions/BSDF/DFGLUT.h"
 #include "nodes/core/AttributeNode.h"
 #include "nodes/core/IndexNode.h"
@@ -3738,6 +3739,190 @@ void runSharedTextureVersionUpdate(bool validation) {
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }
 
+void runColdRenderTargetTexture(bool validation) {
+    WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
+    renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
+    await(renderer.init());
+    auto& backend = renderer.vulkanBackend();
+    require(!validation || backend.getInfo().validationEnabled, "Khronos validation is inactive");
+
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+    call(camera.get("position"), "set", {0, 0, 3});
+    const auto geometry = nativePlaneGeometryConstructor().construct({2, 2});
+    const auto tsl = nativeTSLBase();
+    const auto vec4 = tsl.get("vec4");
+    const auto sceneFor = [&](const JSValue& fragment) {
+        auto scene = nativeSceneConstructor().construct();
+        call(scene, "add", {quad(geometry, fragment, 0, 0, 0)});
+        return scene;
+    };
+    auto options = JSValue::object();
+    options.set("depthBuffer", false);
+    const auto output = nativeRenderTargetConstructor().construct({16, 12, options});
+    renderer.setClearColor(JSValue(0x0000ff));
+    const auto expect = [&](const JSValue& scene, RGB color, const char* message) {
+        renderer.setRenderTarget(output);
+        renderer.render(scene, camera);
+        const auto bytes = await(renderer.readRenderTargetPixelsAsync(output, 7, 5, 1, 1));
+        require(bytes.get("length").strictEquals(4), "Unexpected render target readback length");
+        for (std::size_t channel = 0; channel < color.size(); ++channel)
+            require(bytes.get(JSValue(channel)).strictEquals(color[channel]), message);
+        require(bytes.get("3").strictEquals(255), message);
+    };
+    const auto sample = [&](const JSValue& map) {
+        return nativeTextureNodeBinding("texture").call({}, {map, tsl.get("vec2").call({}, {.5})});
+    };
+    const auto sampleColor = [&](const JSValue& map) {
+        const auto value = sample(map);
+        return sceneFor(vec4.call({}, {value.get("a"), value.get("g"), value.get("b"), 1}));
+    };
+    const auto tint = sceneFor(vec4.call({}, {0, 1, 0, 1}));
+    const auto target = nativeRenderTargetConstructor().construct({7, 5, options});
+    auto map = target.get("texture");
+    auto state = JSValue::object();
+    state.set("updates", 0);
+    map.set("onUpdate", JSValue::function(+[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+        auto state = captures[0];
+        state.set("updates", state.get("updates").toNumber() + 1);
+        return {};
+    }, {state}));
+    const auto version = map.get("version").toNumber();
+    const auto scene = sampleColor(map);
+    expect(scene, black, "First sampling must read zero color and alpha from the untouched render target");
+    expect(scene, black, "Repeated sampling must retain the untouched color image");
+    require(map.get("version").strictEquals(version), "Cold sampling must leave attachment version unchanged");
+    renderer.setRenderTarget(target);
+    renderer.render(tint, camera);
+    require(map.get("version").strictEquals(version + 1), "First bind for drawing must update the attachment version");
+    const RGB written{255, 255, 0};
+    expect(scene, written, "Sampling must see the first draw into the same logical render target texture");
+    call(map, "dispose");
+    expect(scene, written, "The color attachment is owned by the target and survives a texture dispose event");
+    call(target, "setSize", {11, 3});
+    expect(scene, black, "Target resize must retire previously written attachment storage");
+    require(map.get("version").strictEquals(version + 1), "Sampling after a target resize must preserve version");
+    require(state.get("updates").strictEquals(0), "Render target texture allocation does not call onUpdate");
+
+    const auto cold = nativeRenderTargetConstructor().construct({7, 5, options});
+    auto coldMap = cold.get("texture");
+    const auto coldSample = sample(coldMap);
+    const auto extent = nativeTextureSizeNodeBinding("textureSize").call({}, {coldSample});
+    const auto normalizedExtent = [&](const char* axis) {
+        return call(tsl.get("float").call({}, {extent.get(axis)}), "div", {255});
+    };
+    const auto dimensions = sceneFor(vec4.call({}, {coldSample.get("a"), normalizedExtent("x"), normalizedExtent("y"), 1}));
+    expect(dimensions, {0, 7, 5}, "Cold texture allocation must use the public image's explicit dimensions");
+    call(cold, "setSize", {11, 3});
+    expect(dimensions, {0, 7, 5}, "Before the first draw, a resize alone keeps the current attachment version");
+    coldMap.set("needsUpdate", true);
+    expect(dimensions, {0, 11, 3}, "An updated cold attachment must allocate its current image dimensions");
+
+    const auto markedTarget = nativeRenderTargetConstructor().construct({7, 5, options});
+    const auto markedMap = markedTarget.get("texture");
+    const auto markedScene = sampleColor(markedMap);
+    auto markedImage = markedMap.get("image");
+    auto sizeReads = JSValue::object();
+    sizeReads.set("count", 0);
+    JSPropertyDescriptor widthMarksUpdate;
+    widthMarksUpdate.getter = JSValue::function(
+        +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+            auto texture = captures[0];
+            auto reads = captures[1];
+            const auto count = reads.get("count").toNumber();
+            reads.set("count", count + 1);
+            if (count == 0) texture.set("needsUpdate", true);
+            return 7;
+        }, {markedMap, sizeReads});
+    markedImage.defineProperty("width", widthMarksUpdate);
+    const auto markedVersion = markedMap.get("version").toNumber();
+    expect(markedScene, black, "A cold texture size getter may mark the texture for update");
+    const auto firstReads = sizeReads.get("count");
+    require(firstReads.strictEquals(1) && markedMap.get("version").strictEquals(markedVersion + 1),
+            "The first sampling measures the cold image and observes the updated version");
+    expect(markedScene, black, "The updated version set by the size getter must remain cached");
+    require(sizeReads.get("count").strictEquals(firstReads), "The cached version skips a second size read");
+
+    const auto reentrantTarget = nativeRenderTargetConstructor().construct({7, 5, options});
+    const auto reentrantMap = reentrantTarget.get("texture");
+    const auto reentrantScene = sampleColor(reentrantMap);
+    auto reentrantImage = reentrantMap.get("image");
+    auto reentry = JSValue::object();
+    reentry.set("started", false);
+    JSPropertyDescriptor widthInitializesTarget;
+    widthInitializesTarget.getter = JSValue::function(
+        +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+            auto reentry = captures[0];
+            if (reentry.get("started").strictEquals(false)) {
+                reentry.set("started", true);
+                call(captures[1], "initRenderTarget", {captures[2]});
+            }
+            return 7;
+        }, {reentry, renderer.object(), reentrantTarget});
+    reentrantImage.defineProperty("width", widthInitializesTarget);
+    const auto reentrantVersion = reentrantMap.get("version").toNumber();
+    bool duplicateRejected = false;
+    try {
+        expect(reentrantScene, black, "The outer sample must not replace the image initialized by the getter");
+    } catch (const std::runtime_error& error) {
+        duplicateRejected = std::string_view(error.what()) == "THREE.WebGPUTextureUtils: Texture already initialized.";
+        if (!duplicateRejected) throw;
+    }
+    require(duplicateRejected && reentrantMap.get("version").strictEquals(reentrantVersion + 1),
+            "The inner allocation is committed before rejecting the outer initialization");
+    expect(reentrantScene, black, "Retrying the sample must reuse the inner allocation");
+    renderer.setRenderTarget(reentrantTarget);
+    renderer.render(tint, camera);
+    expect(reentrantScene, written, "Sampling must still read the attachment after drawing to the reentrant target");
+
+    const auto tinyTarget = nativeRenderTargetConstructor().construct({1, 1, options});
+    auto tinyMap = tinyTarget.get("texture");
+    auto excessLevels = JSValue::array();
+    excessLevels.set("length", 2);
+    tinyMap.set("mipmaps", excessLevels);
+    const auto tinyScene = sampleColor(tinyMap);
+    bool invalidMipCountRejected = false;
+    try {
+        expect(tinyScene, black, "A cold 1x1 texture cannot have two mip levels");
+    } catch (const std::out_of_range& error) {
+        invalidMipCountRejected = std::string_view(error.what()) ==
+            "Vulkan node render target mip level exceeds the allocated texture chain";
+        if (!invalidMipCountRejected) throw;
+    }
+    require(invalidMipCountRejected, "Cold sampling must reject excessive mip levels before allocating an image");
+    tinyMap.set("mipmaps", JSValue::array());
+    expect(tinyScene, black, "Correcting an invalid mip count must allow retrying the cold allocation");
+
+    options.set("count", 2);
+    const auto multi = nativeRenderTargetConstructor().construct({9, 5, options});
+    multi.get("texture").set("name", "output");
+    auto auxiliary = multi.get("textures").get("1");
+    auxiliary.set("name", "second");
+    const auto fromAuxiliary = sampleColor(auxiliary);
+    expect(fromAuxiliary, black, "Cold sampling can independently allocate the second color attachment");
+    auto outputs = JSValue::object();
+    outputs.set("output", nativePropertyNodeBinding("output"));
+    outputs.set("second", vec4.call({}, {0, 0, 1, 1}));
+    auto mrtMaterial = nativeMeshBasicNodeMaterialConstructor().construct();
+    mrtMaterial.set("colorNode", tsl.get("vec3").call({}, {0, 1, 0}));
+    const auto mrtScene = nativeSceneConstructor().construct();
+    call(mrtScene, "add", {nativeMeshConstructor().construct({geometry, mrtMaterial})});
+    renderer.setMRT(nativeMRTNodeBinding("mrt").call({}, {outputs})).setRenderTarget(multi);
+    renderer.render(mrtScene, camera);
+    renderer.setMRT(nullptr);
+    expect(fromAuxiliary, {255, 0, 255}, "Sampling must see the corresponding output after the first MRT draw");
+
+    options.set("count", 1);
+    options.set("samples", 4);
+    options.set("generateMipmaps", true);
+    const auto multisampled = nativeRenderTargetConstructor().construct({8, 4, options});
+    const auto sampledMSAA = sampleColor(multisampled.get("texture"));
+    expect(sampledMSAA, black, "Cold sampling must expose a single sample color image for a multisampled target");
+    renderer.setRenderTarget(multisampled);
+    renderer.render(tint, camera);
+    expect(sampledMSAA, written, "The first multisample draw must resolve to the color texture used by sampling");
+    for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
+}
+
 void runTextureUpdateReentry(bool validation) {
     WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
     auto runtime = renderer.object();
@@ -5473,6 +5658,7 @@ int main(int argc, char** argv) {
         bool textureImageReadiness = false;
         bool texturePartialMipFlipY = false;
         bool textureUpdateReentry = false;
+        bool coldRenderTargetTexture = false;
         bool sharedTextureVersionUpdate = false;
         bool deferredAutoClear = false;
         bool sharedVertexAttributes = false;
@@ -5494,6 +5680,7 @@ int main(int argc, char** argv) {
             else if (option == "--texture-image-readiness") textureImageReadiness = true;
             else if (option == "--texture-partial-mip-flip-y") texturePartialMipFlipY = true;
             else if (option == "--texture-update-reentry") textureUpdateReentry = true;
+            else if (option == "--cold-render-target-texture") coldRenderTargetTexture = true;
             else if (option == "--shared-texture-version-update") sharedTextureVersionUpdate = true;
             else if (option == "--deferred-auto-clear") deferredAutoClear = true;
             else if (option == "--shared-vertex-attributes") sharedVertexAttributes = true;
@@ -5546,6 +5733,11 @@ int main(int argc, char** argv) {
         if (sharedTextureVersionUpdate) {
             runSharedTextureVersionUpdate(validation);
             std::cout << "Shared texture version update Vulkan pixels passed\n";
+            return 0;
+        }
+        if (coldRenderTargetTexture) {
+            runColdRenderTargetTexture(validation);
+            std::cout << "Cold render target texture Vulkan pixels passed\n";
             return 0;
         }
         if (textureUpdateReentry) {
@@ -5602,6 +5794,7 @@ int main(int argc, char** argv) {
         runTextureImageReadiness(validation);
         runSharedTextureVersionUpdate(validation);
         runTextureUpdateReentry(validation);
+        runColdRenderTargetTexture(validation);
         runDeferredAutoClear(validation);
         runNestedSharedVertexAttribute(validation);
         run(validation);
