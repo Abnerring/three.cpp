@@ -31,19 +31,25 @@ writeEvidence('input', input);
 writeEvidence('expected', expected);
 const observations = input.reduce((count, fixture) => count + fixture.steps.length, 0);
 if (probe) {
-    const actual = JSON.parse(execFileSync(path.resolve(probe), [], {
-        input: JSON.stringify(input), encoding: 'utf8', maxBuffer: 16 * 1024 * 1024
-    }));
-    const differences = strictDifferences(expected, actual);
-    writeEvidence('actual', actual);
-    writeEvidence('differences', differences);
-    if (differences.length > 0) {
-        const details = differences.slice(0, 20).map(difference => {
-            const index = Number(/^\$\["(\d+)"\]/.exec(difference.path)?.[1]);
-            return { scenario: input[index]?.name, ...difference };
-        });
-        assert.fail(`OrbitControls differs at ${differences.length} paths:\n${JSON.stringify(details, null, 2)}`);
+    const cases = [
+        { camera: 'managed', args: [], suffix: '' },
+        { camera: 'typed', args: ['--typed-camera'], suffix: '-typed-camera' }
+    ];
+    for (const { camera, args, suffix } of cases) {
+        const actual = JSON.parse(execFileSync(path.resolve(probe), args, {
+            input: JSON.stringify(input), encoding: 'utf8', maxBuffer: 16 * 1024 * 1024
+        }));
+        const differences = strictDifferences(expected, actual);
+        writeEvidence(`actual${suffix}`, actual);
+        writeEvidence(`differences${suffix}`, differences);
+        if (differences.length > 0) {
+            const details = differences.slice(0, 20).map(difference => {
+                const index = Number(/^\$\["(\d+)"\]/.exec(difference.path)?.[1]);
+                return { scenario: input[index]?.name, ...difference };
+            });
+            assert.fail(`OrbitControls with a ${camera} camera differs at ${differences.length} paths:\n${JSON.stringify(details, null, 2)}`);
+        }
     }
 }
-console.log(`OrbitControls ${probe ? 'exact C++ parity' : 'upstream oracle replay'}: `
+console.log(`OrbitControls ${probe ? 'exact C++ parity with managed and typed cameras' : 'upstream oracle replay'}: `
     + `${input.length} scenarios, ${observations} actions (${process.version})`);

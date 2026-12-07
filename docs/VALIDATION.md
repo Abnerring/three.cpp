@@ -1,3 +1,9 @@
+# 2026-12-08 原生相机与 OrbitControls、MapControls
+
+`nativeObject(camera)` 现在把控制器用到的相机类型、投影参数和矩阵更新接到同一个原生透视或正交相机上。差分同时运行托管相机和原生相机，并核对位置、四元数和缩放是否写回原生对象。与固定版 three.js `11738a9d` 对照，MapControls 的 6 个场景、74 步操作和 OrbitControls 的 17 个场景、284 步操作均通过。
+
+Windows MSVC RelWithDebInfo 构建中的 10 项 CTest 全部通过，覆盖上述控制器、FlyControls、Win32 输入宿主、282 个类型桥接场景、桥接与宿主的生命周期，以及固定版源码审计。生命周期用例同时检查原生相机及其托管包装可回收。
+
 # 2026-12-08 MapControls
 
 固定版 three.js `11738a9d` 和原生 C++ 在 6 个场景、74 步操作中一致。覆盖透视与正交相机、倾斜的 `camera.up`、指针坐标换算、平移模式切换、射线未命中、触控和断开连接。Windows MSVC RelWithDebInfo 构建通过 10 项 CTest，覆盖 MapControls、OrbitControls、FlyControls、原生输入宿主、类型桥接、生命周期和固定版源码审计。OrbitControls 仍通过 17 个场景、284 步操作。

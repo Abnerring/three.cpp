@@ -3,6 +3,7 @@
 #include "extras/ControlsHost.h"
 #include "core/Object3D.h"
 #include "core/NativeObject.h"
+#include "cameras/OrthographicCamera.h"
 #include "cameras/PerspectiveCamera.h"
 #include "objects/Mesh.h"
 #include "objects/InstancedMesh.h"
@@ -98,7 +99,39 @@ void typedOwnerLifetime(){
  {auto object=std::make_shared<Object3D>();owner=object;auto wrapper=nativeObject(object);wrapper.set("cycle",wrapper);retained=wrapper.get("position");}
  retained.collectGarbage();if(owner.expired())throw std::logic_error("Retained native position lost typed Object3D owner");retained.set("x",3);{const auto object=owner.lock();if(object->position.x!=3)throw std::logic_error("Managed position lost native live backing");object->position.y=7;}if(!retained.get("y").strictEquals(7))throw std::logic_error("Native position change lost managed alias");retained={};JSValue::nativeSafepoint();if(!owner.expired())throw std::logic_error("Native controls owner retained after last managed/native root");
 }
-void lifetime(){typedOwnerLifetime();std::vector<std::string> observations;for(unsigned round=0;round<3;++round){JSWeakValue weakCtor,weakControl,weakCallback;{
+void typedCameraLifetime() {
+    for (const bool orthographic : {false, true}) {
+        JSWeakValue weakPrototype;
+        {
+            const auto heapRoot = JSValue::object();
+            std::weak_ptr<Camera> weakCamera;
+            JSWeakValue weakWrapper;
+            JSValue retainedElements;
+            {
+                std::shared_ptr<Camera> camera;
+                if (orthographic) camera = std::make_shared<OrthographicCamera>();
+                else camera = std::make_shared<PerspectiveCamera>();
+                const auto wrapper = nativeObject(camera);
+                weakCamera = camera;
+                weakWrapper = JSWeakValue(wrapper);
+                weakPrototype = JSWeakValue(wrapper.getPrototype());
+                retainedElements = wrapper.get("projectionMatrixInverse").get("elements");
+            }
+            heapRoot.collectGarbage();
+            if (weakCamera.expired() || weakWrapper.expired())
+                throw std::logic_error("Retained projection elements lost the typed camera");
+
+            retainedElements = {};
+            heapRoot.collectGarbage();
+            if (!weakCamera.expired() || !weakWrapper.expired())
+                throw std::logic_error("Typed camera survived after releasing its matrix elements");
+        }
+        JSValue::nativeSafepoint();
+        if (!weakPrototype.expired())
+            throw std::logic_error("Typed camera prototype survived its retired heap");
+    }
+}
+void lifetime(){typedOwnerLifetime();typedCameraLifetime();std::vector<std::string> observations;for(unsigned round=0;round<3;++round){JSWeakValue weakCtor,weakControl,weakCallback;{
  NativeControlsInput input;InputScope scope(input);input.setWindowSize(800,600);input.setSurfaceBounds(0,0,800,600);bindNativeControlsInput(input);const auto C=nativeFlyControlsConstructor();weakCtor=JSWeakValue(C);JSValue retained;
  {auto control=C.construct({typedObject(),input.surface()});control.set("cycle",control);weakControl=JSWeakValue(control);retained=control.get("_onKeyDown");weakCallback=JSWeakValue(retained);}
  C.collectGarbage();const bool aliveWhileConnected=!weakControl.expired();{auto control=*weakControl.lock();call(control,"dispose");}C.collectGarbage();const bool callbackKeepsReceiver=!weakControl.expired();retained={};C.collectGarbage();const bool released=weakControl.expired();if(!aliveWhileConnected||!callbackKeepsReceiver||!released||!weakCallback.expired())throw std::logic_error("Fly listener/bound callback ownership mismatch");auto row=JSValue::object();row.set("round",round);row.set("aliveWhileConnected",aliveWhileConnected);row.set("callbackKeepsReceiver",callbackKeepsReceiver);row.set("released",released);observations.push_back(row.toJSON()->dump());clearNativeControlsInput();

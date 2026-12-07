@@ -57,7 +57,7 @@ JSValue describeMapModule() {
 }
 }
 
-int main() {
+int main(int argc, char* argv[]) {
     using namespace controls_parity;
-    return runProbe({"MapControls", nativeMapControlsConstructor, describeMap, describeMapModule});
+    return runProbe({"MapControls", nativeMapControlsConstructor, describeMap, describeMapModule}, argc, argv);
 }

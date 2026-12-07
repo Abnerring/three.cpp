@@ -535,11 +535,43 @@ void sourceProtocols(JSValue target,const JSValue& source,std::initializer_list<
         target.defineProperty(name,*descriptor);
     }
 }
+JSValue updateObjectWorldMatrices(const JSValue& self, const Args& args, const Args& captures) {
+    const auto object = payload<Object3D>(self, objectTag);
+    if (!object) throw JSTypeError("World matrix update requires a native Object3D");
+    if (captures[0].strictEquals("updateMatrixWorld")) {
+        object->updateMatrixWorld(argument(args, 0).toBoolean());
+    } else {
+        object->updateWorldMatrix(argument(args, 0).toBoolean(), argument(args, 1).toBoolean(),
+                                  argument(args, 2).toBoolean());
+    }
+    return {};
+}
 JSValue objectControlsPrototype() {
     static thread_local JSWeakValue weak;
     return cachedModuleValue(weak,[] {
         auto prototype=JSValue::object();
-        sourceProtocols(prototype,nativeObject3DConstructor().get("prototype"),{"translateOnAxis","translateX","translateY","translateZ"});
+        sourceProtocols(prototype, nativeObject3DConstructor().get("prototype"),
+                        {"translateOnAxis", "translateX", "translateY", "translateZ", "lookAt"});
+        lightingMethod(prototype, "updateMatrixWorld", updateObjectWorldMatrices, objectTag, 1);
+        lightingMethod(prototype, "updateWorldMatrix", updateObjectWorldMatrices, objectTag, 2);
+        return prototype;
+    });
+}
+JSValue cameraControlsPrototype() {
+    static thread_local JSWeakValue weak;
+    return cachedModuleValue(weak, [] {
+        auto prototype = JSValue::object(objectControlsPrototype());
+        lightingMethod(prototype, "updateProjectionMatrix", +[](const JSValue& self, const Args&, const Args&) -> JSValue {
+            const auto object = payload<Object3D>(self, objectTag);
+            if (const auto perspective = std::dynamic_pointer_cast<PerspectiveCamera>(object)) {
+                perspective->updateProjectionMatrix();
+            } else if (const auto orthographic = std::dynamic_pointer_cast<OrthographicCamera>(object)) {
+                orthographic->updateProjectionMatrix();
+            } else {
+                throw JSTypeError("Projection matrix update requires a native perspective or orthographic camera");
+            }
+            return {};
+        }, objectTag, 0);
         return prototype;
     });
 }
@@ -648,8 +680,11 @@ JSValue mathPrototype(const char* tag,const char* components,const char* flag,bo
                     }
                 }
             }
-            if(std::string(tag)=="three.Vector3")sourceProtocols(p,nativeVector3Constructor().get("prototype"),{"add"});
-            if(std::string(tag)=="three.Quaternion")sourceProtocols(p,nativeQuaternionConstructor().get("prototype"),{"multiply","multiplyQuaternions"});
+            if (std::string(tag) == "three.Vector3")
+                sourceProtocols(p, nativeVector3Constructor().get("prototype"), {"add", "distanceTo", "distanceToSquared"});
+            if (std::string(tag) == "three.Quaternion")
+                sourceProtocols(p, nativeQuaternionConstructor().get("prototype"),
+                                {"multiply", "multiplyQuaternions", "premultiply", "setFromRotationMatrix"});
             return p;
         });
 }
@@ -1346,6 +1381,19 @@ JSValue nativeHarmonics(const std::shared_ptr<SphericalHarmonics3>& sh) {
         static auto hooks=[]{auto h=std::make_shared<JSHostObjectHooks>();h->nativeOwnership=+[](const JSValue& self){return std::vector<JSNativeOwnerNode>{{payload<SphericalHarmonics3>(self,"three.SphericalHarmonics3"),{},{}}};};return h;}();result.setHostHooks(hooks);
     }return result;
 }
+HIGH_PRECISION* cameraControlField(Object3D& object, const std::string& key) {
+    if (auto* perspective = dynamic_cast<PerspectiveCamera*>(&object)) {
+        if (key == "zoom") return &perspective->zoom;
+        if (key == "fov") return &perspective->fov;
+    } else if (auto* orthographic = dynamic_cast<OrthographicCamera*>(&object)) {
+        if (key == "zoom") return &orthographic->zoom;
+        if (key == "left") return &orthographic->left;
+        if (key == "right") return &orthographic->right;
+        if (key == "top") return &orthographic->top;
+        if (key == "bottom") return &orthographic->bottom;
+    }
+    return nullptr;
+}
 JSValue objectRead(const JSValue& self, const Args&, const Args& capture) {
     auto o = payload<Object3D>(self, objectTag);
     const auto& key = capture[0].string();
@@ -1391,11 +1439,21 @@ JSValue objectRead(const JSValue& self, const Args&, const Args& capture) {
             auto& matrix=key=="matrixWorldInverse"?camera->matrixWorldInverse:key=="projectionMatrix"?camera->projectionMatrix:camera->projectionMatrixInverse;
             auto value=nativeMatrix(std::shared_ptr<Matrix4>(camera,&matrix));value.setHostSlot("nativeObjectOwner",self);value.getHostSlot("elements").setHostSlot("nativeObjectOwner",self);return value;
         }
+        if (key == "isCamera") return camera->isCamera;
+        if (const auto field = cameraControlField(*camera, key)) return *field;
         if(key=="coordinateSystem")return camera->coordinateSystem;
         if(key=="reversedDepth")return camera->reversedDepth;
     }
-    if(const auto camera=std::dynamic_pointer_cast<PerspectiveCamera>(o)) {if(key=="near")return camera->near;if(key=="far")return camera->far;}
-    if(const auto camera=std::dynamic_pointer_cast<OrthographicCamera>(o)) {if(key=="near")return camera->near;if(key=="far")return camera->far;}
+    if (const auto camera = std::dynamic_pointer_cast<PerspectiveCamera>(o)) {
+        if (key == "isPerspectiveCamera") return camera->isPerspectiveCamera;
+        if (key == "near") return camera->near;
+        if (key == "far") return camera->far;
+    }
+    if (const auto camera = std::dynamic_pointer_cast<OrthographicCamera>(o)) {
+        if (key == "isOrthographicCamera") return camera->isOrthographicCamera;
+        if (key == "near") return camera->near;
+        if (key == "far") return camera->far;
+    }
     if (const auto lod = std::dynamic_pointer_cast<LOD>(o)) {
         if (key == "isLOD") return lod->isLOD;
         if (key == "autoUpdate") return lod->autoUpdate;
@@ -1505,6 +1563,10 @@ template <class T> void primitiveWrite(const JSValue& self,const std::shared_ptr
 JSValue objectWrite(const JSValue& self, const Args& args, const Args& capture) {
     auto o = payload<Object3D>(self, objectTag);
     const auto key = capture[0].string(); const auto value = argument(args, 0);
+    if (const auto field = cameraControlField(*o, key)) {
+        *field = value.toNumber();
+        return {};
+    }
     if(helperWrite(o,key,value))return {};
     if (key == "uuid") o->uuid = value.toString();
     else if (key == "name") o->name = value.toString();
@@ -2515,7 +2577,9 @@ JSValue nativeObject(const std::shared_ptr<Object3D>& object) {
     if (!object) return nullptr;
     auto result = JSValue::hostObject(object, object.get(), objectTag);
     if (initialize(result)) {
-        result.setPrototype(objectControlsPrototype());
+        const bool perspective = dynamic_cast<PerspectiveCamera*>(object.get()) != nullptr;
+        const bool orthographic = dynamic_cast<OrthographicCamera*>(object.get()) != nullptr;
+        result.setPrototype(perspective || orthographic ? cameraControlsPrototype() : objectControlsPrototype());
         static auto hooks = [] { auto h = std::make_shared<JSHostObjectHooks>(); h->trace = [](const JSValue& self) {
             std::vector<JSValue> result; std::unordered_set<const Object3D*> visited;
             traceNativeObject(self, payload<Object3D>(self, objectTag), result, visited); return result;
@@ -2523,8 +2587,16 @@ JSValue nativeObject(const std::shared_ptr<Object3D>& object) {
         for (const char* key : {"uuid", "name", "type", "visible", "matrixWorldNeedsUpdate", "matrixAutoUpdate", "matrixWorldAutoUpdate", "renderOrder", "castShadow", "layers", "children"}) accessor(result, key, objectRead, objectWrite);
         for (const char* key : {"id", "isObject3D", "isMesh", "isLight", "isBone", "isSkinnedMesh", "isInstancedMesh", "parent", "position", "scale", "up", "rotation", "quaternion", "animations"}) accessor(result, key, objectRead);
         for(const auto* key:{"matrix","matrixWorld"})accessor(result,key,objectRead);
-        if(std::dynamic_pointer_cast<Camera>(object))for(const auto* key:{"matrixWorldInverse","projectionMatrix","projectionMatrixInverse","coordinateSystem","reversedDepth"})accessor(result,key,objectRead);
-        if(std::dynamic_pointer_cast<PerspectiveCamera>(object)||std::dynamic_pointer_cast<OrthographicCamera>(object))for(const auto* key:{"near","far"})accessor(result,key,objectRead);
+        if (dynamic_cast<Camera*>(object.get()))
+            for (const auto* key : {"isCamera", "matrixWorldInverse", "projectionMatrix", "projectionMatrixInverse", "coordinateSystem", "reversedDepth"})
+                accessor(result, key, objectRead);
+        if (perspective) {
+            for (const auto* key : {"isPerspectiveCamera", "near", "far"}) accessor(result, key, objectRead);
+            for (const auto* key : {"zoom", "fov"}) accessor(result, key, objectRead, objectWrite);
+        } else if (orthographic) {
+            for (const auto* key : {"isOrthographicCamera", "near", "far"}) accessor(result, key, objectRead);
+            for (const auto* key : {"zoom", "left", "right", "top", "bottom"}) accessor(result, key, objectRead, objectWrite);
+        }
         const auto helperFields=[&](std::initializer_list<const char*> names){for(const auto* name:names)accessor(result,name,objectRead,objectWrite);};
         if(std::dynamic_pointer_cast<ArrowHelper>(object))helperFields({"line","cone"});
         if(std::dynamic_pointer_cast<BoxHelper>(object))helperFields({"object"});

@@ -1,3 +1,7 @@
+# 2026-12-08 原生相机与 OrbitControls、MapControls
+
+OrbitControls 和 MapControls 已能通过 `nativeObject(camera)` 直接操作原生透视或正交相机。控制器对位置、四元数和缩放的修改会写回相机。两种相机入口与固定版 three.js 的结果一致，覆盖 OrbitControls 的 17 个场景、284 步和 MapControls 的 6 个场景、74 步。Windows 通过同批 10 项 CTest，验证范围见 `docs/VALIDATION.md`。
+
 # 2026-12-08 MapControls
 
 新增 `examples/jsm/controls/MapControls`，复用 OrbitControls 的输入与更新逻辑。默认鼠标和触控映射、射线与相机平移平面的交点、屏幕空间回退均与固定版本对照通过。6 个场景、74 步操作以及同批 10 项 CTest 通过。直接传入类型化 C++ 相机的桥接缺口见 `docs/VALIDATION.md`。

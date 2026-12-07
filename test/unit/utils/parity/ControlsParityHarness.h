@@ -4,6 +4,7 @@
 #include "cameras/OrthographicCamera.h"
 #include "cameras/PerspectiveCamera.h"
 #include "core/JSPromise.h"
+#include "core/NativeObject.h"
 
 #include <cmath>
 #include <cstdint>
@@ -11,8 +12,10 @@
 #include <initializer_list>
 #include <iostream>
 #include <iterator>
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace controls_parity {
@@ -159,15 +162,41 @@ bool dispatch(const JSValue& target, const std::string& type, const JSValue& fie
     return event.get("defaultPrevented").toBoolean();
 }
 
-JSValue cameraFor(const JSValue& fixture) {
-    auto camera = fixture.get("camera").strictEquals("orthographic")
-        ? nativeOrthographicCameraConstructor().construct({-4, 4, 3, -3, 0.1, 1000})
-        : nativePerspectiveCameraConstructor().construct({50, 4.0 / 3.0, 0.1, 1000});
+struct FixtureCamera {
+    JSValue wrapper;
+    std::shared_ptr<Camera> typed;
+};
+
+FixtureCamera cameraFor(const JSValue& fixture, bool typedCamera) {
+    const bool orthographic = fixture.get("camera").strictEquals("orthographic");
+    FixtureCamera result;
+    auto& camera = result.wrapper;
+    if (typedCamera) {
+        if (orthographic) result.typed = std::make_shared<OrthographicCamera>(-4, 4, 3, -3, 0.1, 1000);
+        else result.typed = std::make_shared<PerspectiveCamera>(50, 4.0 / 3.0, 0.1, 1000);
+        camera = nativeObject(result.typed);
+        if (!camera.sameValue(nativeObject(result.typed)))
+            throw std::logic_error("Typed camera wrapper identity changed");
+        if (!camera.get("isCamera").strictEquals(true) ||
+            !camera.get(orthographic ? "isOrthographicCamera" : "isPerspectiveCamera").strictEquals(true))
+            throw std::logic_error("Typed camera flags do not match its class");
+        for (const auto* key : {"position", "up", "quaternion", "matrixWorld", "projectionMatrixInverse"}) {
+            const auto component = camera.get(key);
+            if (!component.isObject() || !component.sameValue(camera.get(key)))
+                throw std::logic_error(std::string("Typed camera component wrapper identity changed for ") + key);
+        }
+        const auto elements = camera.get("matrixWorld").get("elements");
+        if (!elements.isObject() || !elements.sameValue(camera.get("matrixWorld").get("elements")))
+            throw std::logic_error("Typed camera matrix elements wrapper identity changed");
+    } else {
+        camera = orthographic ? nativeOrthographicCameraConstructor().construct({-4, 4, 3, -3, 0.1, 1000})
+                              : nativePerspectiveCameraConstructor().construct({50, 4.0 / 3.0, 0.1, 1000});
+    }
     call(camera.get("position"), "set", fixture.has("position") ? arrayItems(fixture.get("position")) : Args{4, 3, 9});
     call(camera.get("up"), "set", fixture.has("up") ? arrayItems(fixture.get("up")) : Args{0, 1, 0});
     camera.set("zoom", fixture.has("zoom") ? fixture.get("zoom") : JSValue(1));
     call(camera, "updateProjectionMatrix");
-    return camera;
+    return result;
 }
 
 JSValue vectorComponents(const JSValue& vector, bool quaternion = false) {
@@ -176,13 +205,28 @@ JSValue vectorComponents(const JSValue& vector, bool quaternion = false) {
     return values;
 }
 
-JSValue snapshot(const JSValue& control, const JSValue& camera, const JSValue& targets, JSValue log,
+JSValue snapshot(const JSValue& control, const FixtureCamera& camera, const JSValue& targets, JSValue log,
                  const Probe& probe) {
+    const auto position = vectorComponents(camera.wrapper.get("position"));
+    const auto quaternion = vectorComponents(camera.wrapper.get("quaternion"), true);
+    const auto zoom = camera.wrapper.get("zoom");
+    if (camera.typed) {
+        const auto& backing = *camera.typed;
+        const auto typedQuaternion = backing.quaternion.toArray();
+        if (!position.get("0").sameValue(backing.position.x) || !position.get("1").sameValue(backing.position.y) ||
+            !position.get("2").sameValue(backing.position.z) || !quaternion.get("0").sameValue(typedQuaternion[0]) ||
+            !quaternion.get("1").sameValue(typedQuaternion[1]) || !quaternion.get("2").sameValue(typedQuaternion[2]) ||
+            !quaternion.get("3").sameValue(typedQuaternion[3]))
+            throw std::logic_error("Control did not update the typed camera pose");
+        const auto* perspective = dynamic_cast<const PerspectiveCamera*>(&backing);
+        const auto typedZoom = perspective ? perspective->zoom : static_cast<const OrthographicCamera&>(backing).zoom;
+        if (!zoom.sameValue(typedZoom)) throw std::logic_error("Control did not update the typed camera zoom");
+    }
     auto result = JSValue::object();
-    result.set("position", vectorComponents(camera.get("position")));
-    result.set("quaternion", vectorComponents(camera.get("quaternion"), true));
+    result.set("position", position);
+    result.set("quaternion", quaternion);
     result.set("target", vectorComponents(control.get("target")));
-    result.set("zoom", camera.get("zoom"));
+    result.set("zoom", zoom);
     result.set("polar", call(control, "getPolarAngle"));
     result.set("azimuth", call(control, "getAzimuthalAngle"));
     result.set("distance", call(control, "getDistance"));
@@ -225,7 +269,7 @@ JSValue runStep(JSValue control, const JSValue& targets, const JSValue& step) {
     throw std::invalid_argument("Unknown controls parity step: " + op);
 }
 
-JSValue runFixture(const JSValue& fixture, const Probe& probe) {
+JSValue runFixture(const JSValue& fixture, const Probe& probe, bool typedCamera) {
     auto log = JSValue::object();
     log.set("effects", array());
     const auto document = eventTarget(log, "document");
@@ -237,11 +281,13 @@ JSValue runFixture(const JSValue& fixture, const Probe& probe) {
     targets.set("alternate", surface(log, "alternate", document, root, fixture.get("alternate")));
     targets.set("keyboard", eventTarget(log, "keyboard"));
     targets.set("alternateKeyboard", eventTarget(log, "alternateKeyboard"));
-    const auto camera = cameraFor(fixture);
+    const auto camera = cameraFor(fixture, typedCamera);
     const auto element = fixture.get("connected").strictEquals(false) ? JSValue(nullptr) : targets.get("surface");
-    const auto control = probe.constructor().construct({camera, element});
+    const auto control = probe.constructor().construct({camera.wrapper, element});
+    if (!control.get("object").sameValue(camera.wrapper))
+        throw std::logic_error("Control changed camera identity");
     const bool syncCamera = fixture.get("syncCamera").strictEquals(true);
-    if (syncCamera) call(camera, "updateMatrixWorld");
+    if (syncCamera) call(camera.wrapper, "updateMatrixWorld");
     const auto listener = JSValue::function(
         +[](const JSValue& receiver, const Args& args, const Args& captures) -> JSValue {
             const auto& event = args.at(0);
@@ -259,7 +305,7 @@ JSValue runFixture(const JSValue& fixture, const Probe& probe) {
         try {
             auto observation = JSValue::object();
             observation.set("result", runStep(control, targets, fixtureSteps[i]));
-            if (syncCamera) call(camera, "updateMatrixWorld");
+            if (syncCamera) call(camera.wrapper, "updateMatrixWorld");
             observation.set("snapshot", snapshot(control, camera, targets, log, probe));
             append(steps, observation);
         } catch (...) {
@@ -289,13 +335,15 @@ void printError(const std::exception& error) {
 }
 }
 
-inline int runProbe(const Probe& probe) {
+inline int runProbe(const Probe& probe, int argc, char* argv[]) {
     try {
+        const bool typedCamera = argc == 2 && std::string_view(argv[1]) == "--typed-camera";
+        if (argc != 1 && !typedCamera) throw std::invalid_argument("Usage: probe [--typed-camera]");
         const auto input = Animation_detail::parseJSON(std::string(std::istreambuf_iterator<char>(std::cin), {}));
         auto output = array();
         for (const auto& fixture : arrayItems(input)) {
             try {
-                append(output, runFixture(fixture, probe));
+                append(output, runFixture(fixture, probe, typedCamera));
             } catch (...) {
                 std::throw_with_nested(std::runtime_error(probe.name + " fixture " + fixture.get("name").toString()));
             }
