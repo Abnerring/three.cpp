@@ -1,3 +1,7 @@
+# 2026-12-08 修复 ArrayBuffer 所有权回归用例
+
+核心测试使用真实的 `ArrayBuffer` 存储验证非受信控制块的所有权行为。此前用裸字节向量冒充存储，误读了分离状态。两个相邻用例的清理回调现在也能安全跨过提前失败的作用域。Windows 专项测试通过 21 个用例和 3,271 条断言，范围见 `docs/VALIDATION.md`。
+
 # 2026-12-08 OrbitControls 与原生输入
 
 `examples/jsm/controls/OrbitControls` 已接入 `threecpp::addons`，锁定版 three.js 的 17 个交互场景和 284 步差分全部通过。`NativeControlsInput` 补齐事件阶段、指针捕获和滚轮与触控状态。Win32 在最后一个鼠标按键释放时才结束捕获，并按扫描码提供物理键名。最终 Windows 构建通过 8 项控制器和输入宿主回归。物理设备及其他平台的验证范围见 `docs/VALIDATION.md`。

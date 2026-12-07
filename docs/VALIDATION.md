@@ -1,3 +1,9 @@
+# 2026-12-08 ArrayBuffer 所有权回归
+
+`ArrayBuffer` 引入可分离的存储后，一条所有权回归仍用裸字节向量冒充原生存储，构造视图时可能抛出 `ArrayBuffer is detached`。测试改用真实 `ArrayBuffer` 存储，并为同一地址创建独立控制块，继续验证重建、视图包装和回收时无法取得被动回收权限。两个相邻用例的删除器都改用共享计数和弱引用，避免在断言提前失败后引用已销毁的栈变量。
+
+Windows MSVC RelWithDebInfo 专项验证中，原先相继失败的两个用例通过 19 条断言。这份核心测试文件的 21 个用例通过 3,271 条断言，其中被动回收组的 8 个用例通过 3,204 条断言。完整 `threecpp.unit` 套件另行复验。
+
 # 2026-12-08 OrbitControls 与原生输入
 
 固定版 three.js `11738a9d` 与原生 C++ 的 OrbitControls 在 17 个场景、284 步操作中逐项一致，覆盖鼠标、键盘、触控、阻尼、自动旋转、光标缩放和连接清理。Windows MSVC RelWithDebInfo 最终构建通过 OrbitControls、FlyControls、TypedControlsBridge 和宿主所有权相关的 8 项 CTest，涵盖行为差分、生命周期和原生输入宿主。

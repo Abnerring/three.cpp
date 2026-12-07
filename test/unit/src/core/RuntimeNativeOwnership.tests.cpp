@@ -217,32 +217,81 @@ TEST_CASE("Passive capabilities follow genuine ArrayBuffer copies and keep an ex
     REQUIRE_FALSE(JSValue(1).hasPassiveNativeFinalizer());
 }
 
+namespace {
+struct FinalizerResult {
+    int deleted = 0;
+    std::size_t nested = 99;
+};
+}
+
 TEST_CASE("Custom ArrayBuffer control blocks stay untrusted through reconstruction and views", "[runtime-native][passive-gc]") {
-    auto witness=JSValue::object();int deleted=0;std::size_t nested=99;JSWeakValue weak;
+    auto witness = JSValue::object();
+    auto result = std::make_shared<FinalizerResult>();
+    JSWeakValue weak;
     {
-        auto bytes=std::shared_ptr<std::vector<std::byte>>(new std::vector<std::byte>(32),[&](auto* value){++deleted;nested=witness.collectGarbage();delete value;});
-        auto forged=JSValue::hostObject(bytes,bytes.get(),"three.ArrayBuffer");REQUIRE_FALSE(forged.hasPassiveNativeFinalizer());
-        auto reconstructed=arrayBuffer(forged),copy=reconstructed;
-        REQUIRE(nativeArrayBuffer(copy).sameValue(forged));REQUIRE_FALSE(forged.hasPassiveNativeFinalizer());
-        Float32Array values(copy);auto host=NativeArray_detail::wrap(InterpolantArray(values));weak=JSWeakValue(host);
-        REQUIRE_FALSE(host.hasPassiveNativeFinalizer());REQUIRE_FALSE(host.get("buffer").hasPassiveNativeFinalizer());
-        host.set("0",17);REQUIRE(host.get("0").number()==17);
-        const auto unwrapped=NativeArray_detail::unwrap(host);REQUIRE_FALSE(NativeArray_detail::wrap(unwrapped).hasPassiveNativeFinalizer());
+        const Float32Array source(8);
+        const auto ownership = nativeArrayOwnership(source);
+        REQUIRE_FALSE(ownership.nodes.empty());
+        auto storage = ownership.nodes.back().owner.lock();
+        REQUIRE(storage.get() == source.buffer.identity());
+        auto* identity = storage.get();
+        // Use real ArrayBuffer storage with a separate, untrusted control block.
+        auto customStorage = std::shared_ptr<void>(identity,
+            [storage = std::move(storage), result, weakWitness = JSWeakValue(witness)](void*) mutable {
+                ++result->deleted;
+                if (const auto live = weakWitness.lock()) result->nested = live->collectGarbage();
+                storage.reset();
+            });
+        auto forged = JSValue::hostObject(customStorage, identity, "three.ArrayBuffer");
+        REQUIRE_FALSE(forged.hasPassiveNativeFinalizer());
+        auto reconstructed = arrayBuffer(forged);
+        auto copy = reconstructed;
+        REQUIRE(nativeArrayBuffer(copy).sameValue(forged));
+        REQUIRE_FALSE(forged.hasPassiveNativeFinalizer());
+        Float32Array values(copy);
+        auto host = NativeArray_detail::wrap(InterpolantArray(values));
+        weak = JSWeakValue(host);
+        REQUIRE_FALSE(host.hasPassiveNativeFinalizer());
+        REQUIRE_FALSE(host.get("buffer").hasPassiveNativeFinalizer());
+        host.set("0", 17);
+        REQUIRE(host.get("0").number() == 17);
+        const auto unwrapped = NativeArray_detail::unwrap(host);
+        REQUIRE_FALSE(NativeArray_detail::wrap(unwrapped).hasPassiveNativeFinalizer());
     }
-    witness.collectGarbage();REQUIRE(deleted==1);REQUIRE(nested==0);REQUIRE(weak.expired());
+    witness.collectGarbage();
+    REQUIRE(result->deleted == 1);
+    REQUIRE(result->nested == 0);
+    REQUIRE(weak.expired());
 }
 
 TEST_CASE("A custom typed view control block cannot acquire passive provenance on unwrap and wrap", "[runtime-native][passive-gc]") {
-    auto witness=JSValue::object();int deleted=0;std::size_t nested=99;JSWeakValue weak;
+    auto witness = JSValue::object();
+    auto result = std::make_shared<FinalizerResult>();
+    JSWeakValue weak;
     {
-        Float32Array values({1,2,3});auto original=nativeArrayOwnership(values).nodes.front().owner.lock();
-        auto payload=std::shared_ptr<void>(original.get(),[original,&deleted,&nested,&witness](void*)mutable{++deleted;nested=witness.collectGarbage();original.reset();});
-        auto forged=JSValue::hostObject(payload,values.identity(),"three.AnimationArray");forged.setHostSlot("kind",6);
-        REQUIRE_FALSE(forged.hasPassiveNativeFinalizer());auto unwrapped=NativeArray_detail::unwrap(forged);
-        auto host=NativeArray_detail::wrap(unwrapped);weak=JSWeakValue(host);REQUIRE(host.sameValue(forged));
-        REQUIRE_FALSE(host.hasPassiveNativeFinalizer());REQUIRE(host.get("0").number()==1);
+        Float32Array values({1, 2, 3});
+        auto original = nativeArrayOwnership(values).nodes.front().owner.lock();
+        auto* identity = original.get();
+        auto payload = std::shared_ptr<void>(identity,
+            [original = std::move(original), result, weakWitness = JSWeakValue(witness)](void*) mutable {
+                ++result->deleted;
+                if (const auto live = weakWitness.lock()) result->nested = live->collectGarbage();
+                original.reset();
+            });
+        auto forged = JSValue::hostObject(payload, values.identity(), "three.AnimationArray");
+        forged.setHostSlot("kind", 6);
+        REQUIRE_FALSE(forged.hasPassiveNativeFinalizer());
+        auto unwrapped = NativeArray_detail::unwrap(forged);
+        auto host = NativeArray_detail::wrap(unwrapped);
+        weak = JSWeakValue(host);
+        REQUIRE(host.sameValue(forged));
+        REQUIRE_FALSE(host.hasPassiveNativeFinalizer());
+        REQUIRE(host.get("0").number() == 1);
     }
-    witness.collectGarbage();REQUIRE(deleted==1);REQUIRE(nested==0);REQUIRE(weak.expired());
+    witness.collectGarbage();
+    REQUIRE(result->deleted == 1);
+    REQUIRE(result->nested == 0);
+    REQUIRE(weak.expired());
 }
 
 namespace PassiveNativeRegression {
