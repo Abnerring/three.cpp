@@ -28,7 +28,12 @@ static std::uint32_t nodeInputInteger(const JSValue& value, const char* label) {
 
 // The classic renderer owns its own WebGLAttributes cache. Keep modern uploads
 // independent so deleting one leaves classic VAOs and their buffers intact.
-std::unique_ptr<WebGLAttributes> nodeAttributes;
+struct NodeAttributes {
+    explicit NodeAttributes(const JSValue& gl) : buffers(gl) {}
+    WebGLAttributes buffers;
+    JSWeakMap calls;
+};
+std::unique_ptr<NodeAttributes> nodeAttributes;
 struct NodeAttributeUpload {
     JSWeakValue key;
     JSValue buffer;
@@ -45,7 +50,7 @@ void removeNodeAttribute(const void* id) {
     auto entry = std::move(found->second);
     nodeAttributeUploads.erase(found);
     if (auto native = entry.native.lock()) native->removeEventListener("dispose", entry.listener);
-    if (auto key = entry.key.lock()) nodeAttributes->remove(*key);
+    if (auto key = entry.key.lock()) nodeAttributes->buffers.remove(*key);
     else managedGL.get("deleteBuffer").call(managedGL, {entry.buffer});
 }
 
@@ -65,11 +70,16 @@ void releaseNodeAttributes(const void* user) {
     });
 }
 
-JSValue uploadNodeAttribute(const JSValue& attribute, std::uint32_t target) {
-    if (!nodeAttributes) nodeAttributes = std::make_unique<WebGLAttributes>(managedGL);
+JSValue uploadNodeAttribute(const JSValue& attribute, std::uint32_t target, const JSValue& info) {
+    if (!nodeAttributes) nodeAttributes = std::make_unique<NodeAttributes>(managedGL);
+    const auto callId = info.get("render").get("calls");
     const auto key = attribute.get("isInterleavedBufferAttribute").toBoolean() ? attribute.get("data") : attribute;
-    nodeAttributes->update(key, target);
-    const auto data = nodeAttributes->get(key);
+    // Geometries.updateAttribute shares a call ID across all views of the same buffer.
+    if (!nodeAttributes->calls.get(key).strictEquals(callId)) {
+        nodeAttributes->buffers.update(key, target);
+        nodeAttributes->calls.set(key, callId);
+    }
+    const auto data = nodeAttributes->buffers.get(key);
     if (data.isUndefined()) return data;
     const auto buffer = data.get("buffer");
     // GLBufferAttribute wraps caller-provided storage and keeps its original lifetime.
@@ -99,8 +109,8 @@ JSValue uploadNodeAttribute(const JSValue& attribute, std::uint32_t target) {
     return data;
 }
 
-VulkanBindingCommands::Attribute nodeAttributePointer(const JSValue& attribute) {
-    const auto data = uploadNodeAttribute(attribute, 0x8892);
+VulkanBindingCommands::Attribute nodeAttributePointer(const JSValue& attribute, const JSValue& info) {
+    const auto data = uploadNodeAttribute(attribute, 0x8892, info);
     if (data.isUndefined()) throw std::logic_error("Node vertex attribute upload did not retain its buffer");
     VulkanBindingCommands::Attribute pointer;
     pointer.enabled = true;
@@ -1624,13 +1634,14 @@ TextureRef nodeDataTextureImage(const JSValue& texture, const std::shared_ptr<No
             upload(mipmaps.get(JSValue(double(level))), level);
     }
     if (entry.placeholder || ready || config.generateMipmaps) {
-        const bool fullyWritten = std::ranges::all_of(uploads, [&](const auto& upload) {
-            return upload.width == std::max(1u, config.width >> upload.level) &&
-                upload.height == std::max(1u, config.height >> upload.level);
-        }) && (uploads.size() == config.levels || (config.generateMipmaps && !uploads.empty()));
-        const auto previous = entry.placeholder || fullyWritten ? TextureRef{} : entry.image;
-        entry.image = createTextureResource(config, uploads, previous, true, false);
-        entry.placeholder = false;
+        if (entry.placeholder) {
+            entry.image = createTextureResource(config, uploads, {}, true, false);
+            entry.placeholder = false;
+        } else {
+            // Earlier draws can already have descriptors for this image. Updating it in place
+            // makes the new pixels visible to those draws when the deferred pass is submitted.
+            uploadTextureResource(*entry.image, config, uploads, {}, true);
+        }
         if (ready) ++info.textureUploads;
     }
     if (ready) texture.get("clearUpdateRanges").call(texture);
@@ -2276,7 +2287,7 @@ void submitNodeDraw(const PreparedNodeDraw& prepared, VulkanNodeRender::PassStat
     }
 }
 
-void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::PassState& pass) {
+void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::PassState& pass, const JSValue& info) {
     if (!command.instanceCount) return;
     if (rendering || recording || computing || disposing)
         throw std::logic_error("Cannot interrupt a Vulkan pass to draw a node program");
@@ -2306,7 +2317,7 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::P
     BufferRef indexBuffer;
     std::uint64_t vertexRows = command.count ? std::uint64_t(command.start) + command.count : 0;
     if (!index.isNull() && !index.isUndefined()) {
-        const auto data = uploadNodeAttribute(index, 0x8893);
+        const auto data = uploadNodeAttribute(index, 0x8893, info);
         if (data.isUndefined()) throw std::logic_error("Node index upload did not retain its buffer");
         auto& cached = managedIndex(data.get("buffer"), data.get("type").toNumber());
         if (command.start > cached.values.size() || command.count > cached.values.size() - command.start)
@@ -2330,7 +2341,7 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::P
             geometry.get("attributes").get(mapped->name) : mapped->attribute;
         if (attribute.isNull() || attribute.isUndefined())
             throw std::invalid_argument("Missing node geometry attribute: " + mapped->name);
-        auto pointer = nodeAttributePointer(attribute);
+        auto pointer = nodeAttributePointer(attribute, info);
         using Scalar = VulkanShaderInterface::Numeric::Scalar;
         const auto scalar = input.numeric.scalar;
         const auto components = std::max(input.numeric.components, 1u);

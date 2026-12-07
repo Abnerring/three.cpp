@@ -39,6 +39,7 @@
 #include "core/NativeArray.h"
 #include "core/JSGlobal.h"
 #include "core/JSJobs.h"
+#include "core/JSWeakMap.h"
 #include "core/JSPromise.h"
 #include "core/InterleavedBufferAttribute.h"
 #include "core/RenderTarget.h"
@@ -2217,6 +2218,13 @@ struct VulkanRenderer::Impl {
         check(api.vkCreateImageView(device, &view, nullptr, &image.view), "vkCreateImageView(texture)");
         if (createSampler)
             result->sampler = createTextureSampler(config, config.mipFilter ? float(config.levels - 1) : 0);
+        uploadTextureResource(*result, config, uploads, previous);
+        return result;
+    }
+    void uploadTextureResource(TextureResource& resource, const TextureConfig& config,
+                               const std::vector<TextureUpload>& uploads, const TextureRef& previous,
+                               bool inPlace = false) {
+        auto& image = resource.image;
         std::vector<std::byte> pixels;
         std::vector<VkBufferImageCopy> copies;
         bool flipRetainedBaseLevel = false;
@@ -2233,6 +2241,27 @@ struct VulkanRenderer::Impl {
             pixels.insert(pixels.end(), upload.pixels.begin(), upload.pixels.end());
         }
         const auto staging = pixels.empty() ? BufferRef{} : sharedBuffer(pixels.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, pixels.data());
+        const bool flipResident = inPlace && flipRetainedBaseLevel;
+        struct ScratchImage {
+            Impl& owner;
+            Image image;
+            ~ScratchImage() { owner.destroyImage(image); }
+        } scratch{*this};
+        std::vector<VkImageCopy> flippedRows;
+        if (flipResident) {
+            // Keep the sampled image bound while flipping its resident base level.
+            createImage(scratch.image, config.format, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                        VK_IMAGE_ASPECT_COLOR_BIT, 1, config.width, config.height, VK_SAMPLE_COUNT_1_BIT, false);
+            flippedRows.reserve(config.height);
+            VkImageCopy copy{};
+            copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copy.extent = {config.width, 1, 1};
+            for (std::uint32_t row = 0; row < config.height; ++row) {
+                copy.srcOffset.y = int(row);
+                copy.dstOffset.y = int(config.height - row - 1);
+                flippedRows.push_back(copy);
+            }
+        }
         check(api.vkResetCommandBuffer(textureCommandBuffer, 0), "vkResetCommandBuffer(texture)");
         VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
         begin.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
@@ -2251,9 +2280,35 @@ struct VulkanRenderer::Impl {
             api.vkCmdPipelineBarrier(textureCommandBuffer, sourceStage, destinationStage, 0, 0, nullptr,
                                      0, nullptr, 1, &transition);
         };
-        barrier(0, config.levels, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
-        if (previous) {
+        const auto oldLayout = inPlace ? resource.layout : VK_IMAGE_LAYOUT_UNDEFINED;
+        const VkAccessFlags oldAccess = inPlace ? VK_ACCESS_SHADER_READ_BIT : 0;
+        const auto oldStage = inPlace ? shaderStages : VkPipelineStageFlags(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
+        const auto firstWrite = flipResident ? 1u : 0u;
+        if (firstWrite < config.levels) {
+            barrier(firstWrite, config.levels - firstWrite, oldLayout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    oldAccess, VK_ACCESS_TRANSFER_WRITE_BIT, oldStage, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        }
+        if (flipResident) {
+            barrier(0, 1, oldLayout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    oldAccess, VK_ACCESS_TRANSFER_READ_BIT, oldStage, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            barrier(0, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    scratch.image.image);
+            VkImageCopy copy{};
+            copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+            copy.extent = {config.width, config.height, 1};
+            api.vkCmdCopyImage(textureCommandBuffer, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               scratch.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+            barrier(0, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, scratch.image.image);
+            barrier(0, 1, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            api.vkCmdCopyImage(textureCommandBuffer, scratch.image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                               image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               std::uint32_t(flippedRows.size()), flippedRows.data());
+        } else if (previous) {
             barrier(0, config.levels, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                     VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                     shaderStages, VK_PIPELINE_STAGE_TRANSFER_BIT, previous->image.image);
@@ -2263,31 +2318,23 @@ struct VulkanRenderer::Impl {
                 copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, config.arrayLayers};
                 copy.extent = {std::max(1u, config.width >> level), std::max(1u, config.height >> level),
                                std::max(1u, config.imageDepth >> level)};
-                if (level == 0 && flipRetainedBaseLevel) {
-                    // Transform the resident texels before the staging copy replaces its rectangle.
-                    copy.extent.height = 1;
-                    for (std::uint32_t row = 0; row < config.height; ++row) {
-                        copy.srcOffset.y = int(row);
-                        copy.dstOffset.y = int(config.height - row - 1);
-                        regions.push_back(copy);
-                    }
-                } else {
-                    regions.push_back(copy);
-                }
+                regions.push_back(copy);
             }
             api.vkCmdCopyImage(textureCommandBuffer, previous->image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, std::uint32_t(regions.size()), regions.data());
             barrier(0, config.levels, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
                     VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_SHADER_READ_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT, shaderStages, previous->image.image);
-        } else {
+        } else if (!inPlace) {
             const VkClearColorValue zero{};
             const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, config.levels, 0, config.arrayLayers};
             api.vkCmdClearColorImage(textureCommandBuffer, image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
         }
-        barrier(0, config.levels, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
-                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        if (flipResident || !inPlace) {
+            barrier(0, config.levels, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                    VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+                    VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT);
+        }
         if (staging) api.vkCmdCopyBufferToImage(textureCommandBuffer, staging->buffer, image.image,
                                    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, std::uint32_t(copies.size()), copies.data());
         std::uint32_t previousWidth = config.width, previousHeight = config.height, previousDepth = config.imageDepth;
@@ -2310,8 +2357,8 @@ struct VulkanRenderer::Impl {
             previousWidth = nextWidth; previousHeight = nextHeight; previousDepth = nextDepth;
         }
         barrier(config.generateMipmaps ? config.levels - 1 : 0, config.generateMipmaps ? 1 : config.levels,
-                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, result->layout,
-                VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | (storageImage ? VK_ACCESS_SHADER_WRITE_BIT : 0),
+                VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, resource.layout, VK_ACCESS_TRANSFER_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT | (resource.layout == VK_IMAGE_LAYOUT_GENERAL ? VK_ACCESS_SHADER_WRITE_BIT : 0),
                 VK_PIPELINE_STAGE_TRANSFER_BIT, shaderStages);
         check(api.vkEndCommandBuffer(textureCommandBuffer), "vkEndCommandBuffer(texture)");
         check(api.vkResetFences(device, 1, &textureFence), "vkResetFences(texture)");
@@ -2319,7 +2366,6 @@ struct VulkanRenderer::Impl {
         submit.commandBufferCount = 1; submit.pCommandBuffers = &textureCommandBuffer;
         check(api.vkQueueSubmit(queue, 1, &submit, textureFence), "vkQueueSubmit(texture)");
         check(api.vkWaitForFences(device, 1, &textureFence, VK_TRUE, UINT64_MAX), "vkWaitForFences(texture)");
-        return result;
     }
     TextureRef fallbackTexture(bool white) {
         auto& texture = white ? whiteTexture : emptyTexture;
@@ -3917,8 +3963,8 @@ struct VulkanRenderer::Impl {
 #include "renderers/vulkan/VulkanNodeRenderReadback.inc"
 };
 
-void VulkanNodeRender::draw(VulkanRenderer& renderer, const Draw& command, PassState& pass) {
-    renderer.impl->drawNodeGraphics(command, pass);
+void VulkanNodeRender::draw(VulkanRenderer& renderer, const Draw& command, PassState& pass, const JSValue& commonRenderer) {
+    renderer.impl->drawNodeGraphics(command, pass, commonRenderer.get("info"));
 }
 
 static std::shared_ptr<const VulkanXRImage> nodeExternalImage(VulkanRenderer& renderer, const JSValue& texture) {

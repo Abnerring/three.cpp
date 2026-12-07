@@ -842,7 +842,8 @@ struct Renderer::State {
         std::vector<VulkanNodeRender::TextureBinding> textures;
         std::vector<JSValue> attachmentBlendModes;
 
-        void submit(VulkanRenderer& backend, VulkanNodeRender::PassState& pass, std::uint32_t cameraIndex = 0) {
+        void submit(VulkanRenderer& backend, VulkanNodeRender::PassState& pass, const JSValue& renderer,
+                    std::uint32_t cameraIndex = 0) {
             for (const auto& [uniform, offset] : cameraIndexes)
                 std::memcpy(uniformData[uniform].data() + offset, &cameraIndex, sizeof(cameraIndex));
             for (std::size_t i = 0; i < uniforms.size(); ++i) uniforms[i].bytes = uniformData[i];
@@ -853,7 +854,7 @@ struct Renderer::State {
             command.storage = storage;
             command.textures = textures;
             command.attachmentBlendModes = attachmentBlendModes;
-            VulkanNodeRender::draw(backend, command, pass);
+            VulkanNodeRender::draw(backend, command, pass, renderer);
         }
     };
 
@@ -1474,7 +1475,7 @@ struct Renderer::State {
             const auto submit = [&](std::uint32_t cameraIndex) {
                 command.viewport = views.viewport;
                 bindTarget(renderer, target);
-                draw.submit(*backend, pass, cameraIndex);
+                draw.submit(*backend, pass, renderer, cameraIndex);
                 countDraw();
             };
             const auto cameras = arrayCamera ? camera.get("cameras") : JSValue{};
@@ -1832,7 +1833,7 @@ struct Renderer::State {
                             while (next != layers[layer].end() && *next < drawCount) {
                                 auto& draw = draws[*next++];
                                 draw.command.viewport = views.viewport;
-                                draw.submit(*backend, layerPass, layer);
+                                draw.submit(*backend, layerPass, renderer, layer);
                             }
                         };
                         for (const auto& stage : copies) {

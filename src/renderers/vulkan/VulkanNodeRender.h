@@ -103,5 +103,5 @@ struct VulkanNodeRender {
     static JSValue readRenderTargetPixelsAsync(VulkanRenderer& renderer, const JSValue& target,
                                               std::uint32_t x, std::uint32_t y, std::uint32_t width,
                                               std::uint32_t height, std::uint32_t index, std::uint32_t face);
-    static void draw(VulkanRenderer& renderer, const Draw& command, PassState& pass);
+    static void draw(VulkanRenderer& renderer, const Draw& command, PassState& pass, const JSValue& commonRenderer);
 };

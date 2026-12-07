@@ -1,6 +1,8 @@
 #include "cameras/ArrayCamera.h"
 #include "cameras/OrthographicCamera.h"
 #include "core/BufferAttribute.h"
+#include "core/InterleavedBuffer.h"
+#include "core/InterleavedBufferAttribute.h"
 #include "core/JSGlobal.h"
 #include "core/JSPromise.h"
 #include "core/NativeObject.h"
@@ -427,6 +429,61 @@ void runPositionNode(WebGPURenderer& renderer, const JSValue& camera) {
     pixels = renderer.vulkanBackend().readPixels();
     expectPixel(pixels, 12, black, "Left sample after the uniform changed");
     expectPixel(pixels, 34, blue, "positionNode used the updated uniform");
+}
+
+void runSharedVertexAttributes(WebGPURenderer& renderer, const JSValue& camera) {
+    const auto tsl = nativeTSLBase();
+    const auto attribute = nativeAttributeNodeBinding("attribute").call({}, {"level"});
+    const auto value = tsl.get("float").call({}, {attribute});
+    const auto fragment = tsl.get("vec4").call({}, {value, call(value, "oneMinus"), 0, 1});
+    for (const bool interleaved : {false, true}) {
+        auto values = nativeGlobalBinding("Float32Array").construct({interleaved ? 8 : 4});
+        call(values, "fill", {1});
+        const auto buffer = interleaved ? InterleavedBuffer::constructor().construct({values, 2}) :
+            nativeFloat32BufferAttributeConstructor().construct({values, 1});
+        const auto scene = nativeSceneConstructor().construct();
+        const auto makeMesh = [&](int offset) {
+            const auto geometry = nativePlaneGeometryConstructor().construct({.8, .8});
+            const auto view = interleaved ? InterleavedBufferAttribute::constructor().construct({buffer, 1, offset}) : buffer;
+            call(geometry, "setAttribute", {"level", view});
+            return quad(geometry, fragment, offset == 0 ? -.5 : .5, 0, offset);
+        };
+        const auto left = makeMesh(0);
+        auto right = makeMesh(1);
+        call(scene, "add", {left, right});
+        renderer.render(scene, camera);
+        auto pixels = renderer.vulkanBackend().readPixels();
+        expectPixel(pixels, 12, red, "Initial shared vertex attribute on the first draw");
+        expectPixel(pixels, 36, red, "Initial shared vertex attribute on the second draw");
+
+        auto state = JSValue::object();
+        state.set("armed", true);
+        right.set("onBeforeRender", JSValue::function(
+            +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+                auto state = captures[1];
+                if (!state.get("armed").toBoolean()) return {};
+                state.set("armed", false);
+                auto buffer = captures[0];
+                auto values = buffer.get("array");
+                call(values, "fill", {0});
+                call(buffer, "addUpdateRange", {0, values.get("length")});
+                buffer.set("needsUpdate", true);
+                return {};
+            }, {buffer, state}));
+        renderer.render(scene, camera);
+        pixels = renderer.vulkanBackend().readPixels();
+        expectPixel(pixels, 12, red, "The first draw keeps its shared vertex data for this render call");
+        expectPixel(pixels, 36, red, interleaved ? "A second interleaved view keeps the same GPU data" :
+                    "The second draw keeps the shared vertex data after its callback updated the CPU data");
+        require(buffer.get("version").strictEquals(1) && buffer.get("updateRanges").length() == 1,
+                "The second draw leaves the new vertex version and its pending update range for the next render call");
+
+        renderer.render(scene, camera);
+        pixels = renderer.vulkanBackend().readPixels();
+        expectPixel(pixels, 12, green, "The next render call uploads the new vertex data for the first draw");
+        expectPixel(pixels, 36, green, "The next render call reuses the new vertex data for the second draw");
+        require(buffer.get("updateRanges").length() == 0, "Uploading the pending vertex data clears its update range");
+    }
 }
 
 void runVertexAttributeTypeChange(WebGPURenderer& renderer, const JSValue& camera) {
@@ -3367,6 +3424,57 @@ void expectFramebufferCopyFormatMismatch(WebGPURenderer& renderer, const JSValue
     require(diagnostic.get("formatMismatch").strictEquals(true), message);
 }
 
+void runSharedTextureVersionUpdate(bool validation) {
+    WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
+    renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
+    await(renderer.init());
+    auto& backend = renderer.vulkanBackend();
+    require(!validation || backend.getInfo().validationEnabled, "Khronos validation is inactive");
+
+    const auto target = nativeRenderTargetConstructor().construct({32, 16});
+    renderer.setRenderTarget(target);
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+    call(camera.get("position"), "set", {0, 0, 3});
+    auto bytes = nativeGlobalBinding("Uint8Array").construct({4});
+    setTexel(bytes, 0, red);
+    auto map = nativeDataTextureConstructor().construct({bytes, 1, 1});
+    map.set("needsUpdate", true);
+    const auto source = nativeTextureNodeBinding("texture").call({}, {map});
+    auto left = quad(nativePlaneGeometryConstructor().construct({.82, 1.6}), source, -.5, 0, 1);
+    auto right = quad(nativePlaneGeometryConstructor().construct({.82, 1.6}), source, .5, 0, 2);
+    const auto scene = nativeSceneConstructor().construct();
+    call(scene, "add", {right, left});
+
+    const auto expect = [&](std::uint32_t x, RGB color, const char* message) {
+        const auto pixels = await(renderer.readRenderTargetPixelsAsync(target, x, 8, 1, 1));
+        require(pixels.get("length").strictEquals(4), "Unexpected shared texture readback length");
+        for (std::size_t channel = 0; channel < color.size(); ++channel)
+            require(pixels.get(JSValue(channel)).strictEquals(color[channel]), message);
+        require(pixels.get(3).strictEquals(255), message);
+    };
+    renderer.render(scene, camera);
+    expect(8, red, "The left draw starts with the red texture");
+    expect(24, red, "The right draw starts with the red texture");
+
+    auto state = JSValue::object();
+    left.set("onAfterRender", JSValue::function(+[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+        auto state = captures[0];
+        state.set("drewLeft", true);
+        return {};
+    }, {state}));
+    right.set("onBeforeRender", JSValue::function(+[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+        require(captures[0].get("drewLeft").strictEquals(true), "The texture changes after the left draw");
+        auto map = captures[1];
+        setTexel(map.get("image").get("data"), 0, green);
+        map.set("needsUpdate", true);
+        return {};
+    }, {state, map}));
+    renderer.render(scene, camera);
+    expect(24, green, "The right draw samples the updated shared texture");
+    expect(8, green, "The already prepared left draw samples the updated shared texture");
+    for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
+}
+
 void runTextureUpdateReentry(bool validation) {
     WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
     auto runtime = renderer.object();
@@ -5047,6 +5155,7 @@ void run(bool validation, bool textureFilterChangeOnly = false) {
     runCustomSort(renderer, camera);
     runPositionNode(renderer, camera);
     runVertexAttributeTypeChange(renderer, camera);
+    runSharedVertexAttributes(renderer, camera);
     runArrayCamera(renderer, camera);
     runDecodedTextures(renderer, camera);
     runTextureMap(renderer, camera);
@@ -5101,7 +5210,9 @@ int main(int argc, char** argv) {
         bool textureImageReadiness = false;
         bool texturePartialMipFlipY = false;
         bool textureUpdateReentry = false;
+        bool sharedTextureVersionUpdate = false;
         bool deferredAutoClear = false;
+        bool sharedVertexAttributes = false;
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
         bool displayAddons = false;
         bool clusteredLights = false;
@@ -5119,7 +5230,9 @@ int main(int argc, char** argv) {
             else if (option == "--texture-image-readiness") textureImageReadiness = true;
             else if (option == "--texture-partial-mip-flip-y") texturePartialMipFlipY = true;
             else if (option == "--texture-update-reentry") textureUpdateReentry = true;
+            else if (option == "--shared-texture-version-update") sharedTextureVersionUpdate = true;
             else if (option == "--deferred-auto-clear") deferredAutoClear = true;
+            else if (option == "--shared-vertex-attributes") sharedVertexAttributes = true;
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
             else if (option == "--display-addons") displayAddons = true;
             else if (option == "--clustered-lights") clusteredLights = true;
@@ -5165,9 +5278,27 @@ int main(int argc, char** argv) {
             std::cout << "Texture image readiness Vulkan pixels passed\n";
             return 0;
         }
+        if (sharedTextureVersionUpdate) {
+            runSharedTextureVersionUpdate(validation);
+            std::cout << "Shared texture version update Vulkan pixels passed\n";
+            return 0;
+        }
         if (textureUpdateReentry) {
             runTextureUpdateReentry(validation);
             std::cout << "Texture onUpdate reentry Vulkan pixels passed\n";
+            return 0;
+        }
+        if (sharedVertexAttributes) {
+            WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
+            renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
+            await(renderer.init());
+            auto& backend = renderer.vulkanBackend();
+            require(!validation || backend.getInfo().validationEnabled, "Khronos validation is inactive");
+            const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+            call(camera.get("position"), "set", {0, 0, 3});
+            runSharedVertexAttributes(renderer, camera);
+            for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
+            std::cout << "Shared modern Vulkan vertex attribute scheduling passed\n";
             return 0;
         }
         if (deferredAutoClear) {
@@ -5200,6 +5331,7 @@ int main(int argc, char** argv) {
         runSharedLoaderTexture(validation);
         runTexturePartialMipFlipY(validation);
         runTextureImageReadiness(validation);
+        runSharedTextureVersionUpdate(validation);
         runTextureUpdateReentry(validation);
         runDeferredAutoClear(validation);
         run(validation);
