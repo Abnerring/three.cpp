@@ -30,6 +30,8 @@ const sharpenModule = await load('examples/jsm/tsl/display/SharpenNode.js');
 assert.deepEqual(Object.keys(sharpenModule), ['default', 'sharpen']);
 const films = await load('examples/jsm/tsl/display/FilmNode.js');
 assert.deepEqual(Object.keys(films), ['default', 'film']);
+const crt = await load('examples/jsm/tsl/display/CRT.js');
+assert.deepEqual(Object.keys(crt), ['barrelMask', 'barrelUV', 'colorBleeding', 'scanlines', 'vignette']);
 const transitions = await load('examples/jsm/tsl/display/TransitionNode.js');
 assert.deepEqual(Object.keys(transitions), ['default', 'transition']);
 const displays = {};
@@ -438,6 +440,46 @@ function filmEffect(mode) {
     return graph(out, true);
 }
 
+function crtEffect(kind, mode) {
+    const fn = crt[kind], body = fn.shaderNode.jsFunc;
+    const coord = tsl.vec2(.125, .875), color = tsl.vec3(.2, .4, .6);
+    const calls = [];
+    const defaults = mode === 'default', zero = mode === 'zero';
+    let args;
+    if (kind === 'barrelUV') {
+        args = defaults ? [undefined] : [zero ? 0 : tsl.float(.275), coord];
+    } else if (kind === 'barrelMask') {
+        args = [mode === 'edge' ? tsl.vec2(0, 1) : mode === 'outside' ? tsl.vec2(-.03125, 1.0625) : coord];
+    } else if (kind === 'colorBleeding') {
+        const input = texture('crt-source', coord);
+        let source = input;
+        if (mode === 'converted') source = color;
+        if (mode === 'pass') source = { isPassNode: true, getTextureNode() { calls.push(this.isPassNode); return input; } };
+        if (mode === 'sample') source = new tsl.SampleNode(uv => { calls.push(uv); return input.sample(uv); }, coord);
+        args = [source];
+        if (zero) args.push(0);
+        if (mode === 'explicit') args.push(tsl.float(.125));
+    } else if (kind === 'scanlines') {
+        args = defaults ? [color] : [color, zero ? 0 : tsl.float(.625), 8, .375, coord];
+    } else {
+        args = defaults ? [color] : [color, zero ? 0 : tsl.float(.75), .625, coord];
+    }
+
+    const out = {
+        metadata: [fn.length, fn.isFn, body.length, body.toString()],
+        invocation: fn(...args),
+        result: stacked(() => body(args.map(value => tsl.nodeObject(value)))),
+        calls
+    };
+    if (mode === 'pass') assert.deepEqual(calls, [true]);
+    if (mode === 'sample') assert.equal(calls.length, 4);
+    if (kind === 'vignette') {
+        const call = find(out.result, value => Array.isArray(value.rawInputs) && typeof value.shaderNode?.jsFunc === 'function');
+        assert(call, 'CRT vignette must use Shape.circle');
+        out.circle = stacked(() => call.shaderNode.jsFunc(call.rawInputs));
+    }
+    return graph(out, true, true);
+}
 function transitionEffect(mode) {
     const {default: TransitionNode, transition} = transitions;
     const coordA = tsl.vec2(.125, .875), coordMask = tsl.vec2(.3, .65);
@@ -567,6 +609,7 @@ function evaluate({ kind, mode }) {
     case 'sobel': return sobelEffect(mode);
     case 'sharpen': return sharpenEffect(mode);
     case 'film': return filmEffect(mode);
+    case 'barrelMask': case 'barrelUV': case 'colorBleeding': case 'scanlines': case 'vignette': return crtEffect(kind, mode);
     case 'transition': return transitionEffect(mode);
     case 'circle': case 'motionBlur': case 'lensDirt': case 'hashBlur': case 'boxBlur': case 'radialBlur': return displayEffect(kind, mode);
     default: throw new Error('Unknown TSL addon scenario');
@@ -589,6 +632,9 @@ const cases = [
     ...['hashBlur', 'boxBlur', 'radialBlur'].flatMap(kind =>
         ['default', 'explicit', 'premultiplied', 'zero', 'converted'].map(mode => ({ kind, mode }))),
     ...['default', 'nodes', 'raw', 'numeric', 'changed'].map(mode => ({kind: 'film', mode})),
+    ...['barrelUV', 'scanlines', 'vignette'].flatMap(kind => ['default', 'explicit', 'zero'].map(mode => ({kind, mode}))),
+    ...['interior', 'edge', 'outside'].map(mode => ({kind: 'barrelMask', mode})),
+    ...['default', 'explicit', 'zero', 'converted', 'pass', 'sample'].map(mode => ({kind: 'colorBleeding', mode})),
     ...['nodes', 'numeric', 'converted', 'changed', 'omitted'].map(mode => ({kind: 'transition', mode}))
 ];
 function normalizeLayoutNames(graphs) {

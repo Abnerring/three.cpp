@@ -1,3 +1,7 @@
+# 2026-12-08 TSL CRT
+
+CRT 的五个 TSL 函数已接入 `threecpp::addons`。87 个固定版差分场景及 84 组 Windows Vulkan 与 Edge WebGPU 像素采样通过。自有扩展中还剩 235 个缺对应 C++ 文件，见 `docs/NEXT-STEPS.md` 与 `docs/VALIDATION.md`。
+
 # 2026-12-08 TSL FilmNode
 
 胶片颗粒节点已接入 `threecpp::addons`。69 个固定版差分场景和 Windows Vulkan 的 8 帧像素对照通过。自有扩展中还剩 236 个缺对应 C++ 文件，见 `docs/NEXT-STEPS.md` 与 `docs/VALIDATION.md`。

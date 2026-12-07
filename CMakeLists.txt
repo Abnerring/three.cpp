@@ -662,6 +662,7 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/math/Octree.cpp
         examples/jsm/tsl/display/BleachBypass.cpp
         examples/jsm/tsl/display/ChromaticAberrationNode.cpp
+        examples/jsm/tsl/display/CRT.cpp
         examples/jsm/tsl/display/DotScreenNode.cpp
         examples/jsm/tsl/display/FilmNode.cpp
         examples/jsm/tsl/display/RGBShiftNode.cpp

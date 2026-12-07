@@ -15,6 +15,7 @@
 #include "tsl/display/MotionBlur.h"
 #include "tsl/display/DotScreenNode.h"
 #include "tsl/display/ChromaticAberrationNode.h"
+#include "tsl/display/CRT.h"
 #include "tsl/display/RGBShiftNode.h"
 #include "tsl/display/SharpenNode.h"
 #include "tsl/display/SobelOperatorNode.h"
@@ -842,6 +843,74 @@ JSValue transitionEffect(const JSValue& mode) {
     return Graph(true)(out);
 }
 
+JSValue crtEffect(const std::string& kind, const JSValue& mode) {
+    const auto module = nativeTSLCRTModule();
+    if (module.ownPropertyNames() != std::vector<std::string>{"barrelMask", "barrelUV", "colorBleeding", "scanlines", "vignette"})
+        throw std::runtime_error("Unexpected CRT exports");
+    const auto fn = module.get(kind);
+    const auto body = fn.get("shaderNode").get("jsFunc");
+    const auto coord = node("vec2", {.125, .875});
+    const auto color = node("vec3", {.2, .4, .6});
+    auto calls = JSValue::array();
+    const bool defaults = mode.strictEquals("default");
+    const bool zero = mode.strictEquals("zero");
+    Args args;
+    if (kind == "barrelUV") {
+        if (defaults) args = {JSValue{}};
+        else args = {zero ? JSValue(0) : node("float", {.275}), coord};
+    } else if (kind == "barrelMask") {
+        const auto input = mode.strictEquals("edge") ? node("vec2", {0, 1}) :
+            mode.strictEquals("outside") ? node("vec2", {-0.03125, 1.0625}) : coord;
+        args = {input};
+    } else if (kind == "colorBleeding") {
+        const auto input = texture("crt-source", coord);
+        auto source = input;
+        if (mode.strictEquals("converted")) source = color;
+        if (mode.strictEquals("pass")) {
+            source = JSValue::object();
+            own(source, "isPassNode", true);
+            own(source, "getTextureNode", JSValue::function([](const JSValue& self, const Args&, const Args& captures) {
+                push(captures[0], self.get("isPassNode"));
+                return captures[1];
+            }, {calls, input}, "getTextureNode", 0));
+        }
+        if (mode.strictEquals("sample")) {
+            source = nativeSampleNodeConstructor().construct({JSValue::function([](const JSValue&, const Args& args, const Args& captures) {
+                const auto uv = arg(args, 0);
+                push(captures[0], uv);
+                return invoke(captures[1], "sample")({uv});
+            }, {calls, input}, "", 1), coord});
+        }
+        args = {source};
+        if (zero) args.push_back(0);
+        if (mode.strictEquals("explicit")) args.push_back(node("float", {.125}));
+    } else if (kind == "scanlines") {
+        args = {color};
+        if (!defaults) args = {color, zero ? JSValue(0) : node("float", {.625}), 8, .375, coord};
+    } else {
+        args = {color};
+        if (!defaults) args = {color, zero ? JSValue(0) : node("float", {.75}), .625, coord};
+    }
+
+    auto out = JSValue::object();
+    own(out, "metadata", array({fn.get("length"), fn.get("isFn"), body.get("length"), body.toString()}));
+    own(out, "invocation", fn.call({}, args));
+    const auto wrap = nativeTSLBaseBinding("nodeObject");
+    for (auto& value : args) value = wrap.call({}, {value});
+    const auto result = stacked([&] { return body.call({}, {array(args)}); });
+    own(out, "result", result);
+    own(out, "calls", calls);
+    if (mode.strictEquals("pass") && (calls.length() != 1 || !calls.get(JSValue(0)).strictEquals(true)))
+        throw std::runtime_error("CRT must call pass.getTextureNode once with the original receiver");
+    if (mode.strictEquals("sample") && calls.length() != 4) throw std::runtime_error("CRT must sample four screen coordinates");
+    if (kind == "vignette") {
+        const auto call = find(result, [](const JSValue& value) {
+            return value.get("rawInputs").type() == JSValue::Type::Array && value.get("shaderNode").get("jsFunc").isCallable();
+        }, "CRT vignette must use Shape.circle");
+        own(out, "circle", stacked([&] { return invoke(call.get("shaderNode"), "jsFunc")({call.get("rawInputs")}); }));
+    }
+    return Graph(true, true)(out);
+}
 JSValue evaluate(const JSValue& request) {
     const auto kind = request.get("kind");
     const auto mode = request.get("mode");
@@ -854,6 +923,8 @@ JSValue evaluate(const JSValue& request) {
     if (kind.strictEquals("sobel")) return sobelEffect(mode);
     if (kind.strictEquals("sharpen")) return sharpenEffect(mode);
     if (kind.strictEquals("film")) return filmEffect(mode);
+    if (kind.strictEquals("barrelMask") || kind.strictEquals("barrelUV") || kind.strictEquals("colorBleeding") ||
+        kind.strictEquals("scanlines") || kind.strictEquals("vignette")) return crtEffect(kind.toString(), mode);
     if (kind.strictEquals("transition")) return transitionEffect(mode);
     if (kind.strictEquals("circle") || kind.strictEquals("motionBlur") || kind.strictEquals("lensDirt") ||
         kind.strictEquals("hashBlur") || kind.strictEquals("boxBlur") || kind.strictEquals("radialBlur"))

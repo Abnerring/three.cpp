@@ -62,6 +62,7 @@
 #include "tsl/display/SharpenNode.h"
 #include "tsl/display/SobelOperatorNode.h"
 #include "tsl/display/FilmNode.h"
+#include "tsl/display/CRT.h"
 #include "tsl/display/TransitionNode.h"
 #include "tsl/display/MotionBlur.h"
 #include "tsl/display/Shape.h"
@@ -1329,6 +1330,106 @@ void runDisplayAddons(bool validation) {
         call(target, "dispose");
     }
 
+    {
+        constexpr unsigned extent = 16;
+        constexpr std::array<std::array<unsigned, 2>, 4> points{{{1, 1}, {4, 7}, {7, 8}, {11, 9}}};
+        auto options = JSValue::object();
+        options.set("colorSpace", LinearSRGBColorSpace);
+        const auto target = nativeRenderTargetConstructor().construct({extent, extent, options});
+        auto frame = renderer.object().get("_nodes").get("nodeFrame");
+        renderer.setRenderTarget(target);
+        const auto vec2 = nativeTSLBaseBinding("vec2");
+        const auto crt = nativeTSLCRTModule();
+        const auto coord = vec2.call({}, {.125, .875});
+        const auto color = vec3.call({}, {160.0 / 255, 96.0 / 255, 48.0 / 255});
+        const auto output = [&](const JSValue& rgb) { return vec4.call({}, {rgb, 91.0 / 255}); };
+        const auto barrel = [&](const Args& args) {
+            return vec4.call({}, {crt.get("barrelUV").call({}, args), .25, 91.0 / 255});
+        };
+        const auto mask = [&](double x, double y) {
+            return output(vec3.call({}, {crt.get("barrelMask").call({}, {vec2.call({}, {x, y})})}));
+        };
+        const auto makeScene = [&](const JSValue& fragment) {
+            auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+            material.set("blending", NoBlending);
+            material.set("fragmentNode", fragment);
+            return textureScene(material);
+        };
+        using Strip = std::array<RGB, points.size()>;
+        const auto solid = [](RGB rgb) { return Strip{rgb, rgb, rgb, rgb}; };
+        const auto check = [&](const JSValue& scene, double time, const Strip& expected, const char* label) {
+            frame.set("time", time);
+            frame.set("frameId", frame.get("frameId").toNumber() + 1);
+            renderer.render(scene, camera);
+            const auto pixels = await(renderer.readRenderTargetPixelsAsync(target, 0, 0, extent, extent));
+            for (std::size_t i = 0; i < points.size(); ++i) {
+                const auto [x, y] = points[i];
+                const auto offset = (y * extent + x) * 4;
+                for (unsigned channel = 0; channel < 4; ++channel) {
+                    const auto actual = pixels.get(JSValue(offset + channel)).toNumber();
+                    const auto reference = channel == 3 ? 91 : expected[i][channel];
+                    if (std::abs(actual - reference) > (channel == 3 ? 0 : 1)) {
+                        throw std::runtime_error(std::string(label) + " at (" + std::to_string(x) + ", " + std::to_string(y) +
+                                                 ") channel " + std::to_string(channel) + " expected " +
+                                                 std::to_string(reference) + ", got " + std::to_string(actual));
+                    }
+                }
+            }
+        };
+
+        // Readback from fixed three.js 11738a9d WebGPU with the same linear render target.
+        check(makeScene(barrel({JSValue{}})), .25, {{{32, 223, 64}, {82, 134, 64}, {121, 121, 64}, {173, 108, 64}}},
+              "CRT default barrel curvature and UV");
+        check(makeScene(barrel({.275, coord})), .25, solid({65, 190, 64}), "CRT nonzero curvature");
+        check(makeScene(barrel({0, coord})), .25, solid({32, 223, 64}), "CRT zero curvature retains input UV");
+        check(makeScene(mask(0, 1)), .25, solid({255, 255, 255}), "CRT barrel mask includes boundaries");
+        check(makeScene(mask(-.03125, .5)), .25, solid(black), "CRT barrel mask excludes negative x");
+        check(makeScene(mask(.5, 1.0625)), .25, solid(black), "CRT barrel mask excludes y greater than one");
+
+        std::vector<RGB> colors;
+        for (unsigned x = 0; x < extent; ++x) {
+            colors.push_back({static_cast<std::uint8_t>(12 + 13 * x), static_cast<std::uint8_t>(217 - 12 * x),
+                              static_cast<std::uint8_t>(15 + 7 * x)});
+        }
+        auto source = texture(extent, 1, colors, std::vector<std::uint8_t>(extent, 173));
+        source.set("uvNode", vec2.call({}, {.9375, .5}));
+        const auto bleed = crt.get("colorBleeding");
+        const Strip unshifted{{{25, 205, 22}, {64, 169, 43}, {103, 133, 64}, {155, 85, 92}}};
+        check(makeScene(output(bleed.call({}, {source}))), .25, unshifted, "CRT default bleed with nearest sampling");
+        check(makeScene(output(bleed.call({}, {source, 0}))), .25, unshifted, "CRT zero bleed follows screen UV");
+        check(makeScene(output(bleed.call({}, {source, .0625}))), .25,
+              {{{20, 208, 21}, {56, 173, 42}, {95, 137, 63}, {147, 89, 91}}}, "CRT bleed mixes distinct left texels by channel");
+        check(makeScene(output(bleed.call({}, {color, .0625}))), .25, solid({160, 96, 48}), "CRT bleed converts a color graph to a texture");
+
+        const auto lines = crt.get("scanlines");
+        const auto defaultLines = makeScene(output(lines.call({}, {color})));
+        const Strip staticPattern{{{152, 91, 46}, {113, 68, 34}, {149, 90, 45}, {139, 83, 42}}};
+        check(defaultLines, .25, staticPattern, "CRT default scanlines follow mesh UV");
+        check(defaultLines, .5, staticPattern, "CRT default scanlines stay static");
+        const auto animated = makeScene(output(lines.call({}, {color, .625, 8, .375, vec2.call({}, {.125, .625})})));
+        check(animated, .25, solid({155, 93, 46}), "CRT animated scanlines");
+        check(animated, .5, solid({128, 77, 38}), "CRT animated scanlines update on the same material");
+        check(makeScene(output(lines.call({}, {color, 0, 8, .375, coord}))), .5, solid({160, 96, 48}), "CRT zero scanline intensity");
+
+        const auto vignette = crt.get("vignette");
+        const auto corner = vec2.call({}, {.0625, .9375});
+        check(makeScene(output(vignette.call({}, {color}))), .25, {{{117, 70, 35}, {160, 96, 48}, {160, 96, 48}, {160, 96, 48}}},
+              "CRT default vignette darkens the corner");
+        check(makeScene(output(vignette.call({}, {color, .75, .625, vec2.call({}, {.5, .5})}))), .25,
+              solid({160, 96, 48}), "CRT vignette preserves the center");
+        check(makeScene(output(vignette.call({}, {color, .75, .625, corner}))), .25, solid({53, 32, 16}), "CRT vignette smooth corner");
+        check(makeScene(output(vignette.call({}, {color, 0, .625, corner}))), .25, solid({160, 96, 48}), "CRT zero vignette intensity");
+
+        const auto distorted = crt.get("barrelUV").call({}, {.15});
+        const auto input = call(call(source, "sample", {distorted}).get("rgb"), "mul", {crt.get("barrelMask").call({}, {distorted})});
+        const auto smeared = bleed.call({}, {input, .0625});
+        const auto shaded = vignette.call({}, {smeared, .4, .625, distorted});
+        const auto scene = makeScene(output(lines.call({}, {shaded, .5, 8, .375, distorted})));
+        check(scene, .25, {{{20, 122, 18}, {56, 132, 40}, {71, 100, 46}, {88, 65, 54}}}, "Composed CRT pipeline");
+        check(scene, .5, {{{24, 146, 21}, {44, 103, 31}, {55, 77, 36}, {70, 52, 44}}}, "Composed CRT pipeline changes with time");
+        renderer.setRenderTarget(nullptr);
+        call(target, "dispose");
+    }
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }
 #endif

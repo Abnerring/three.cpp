@@ -1,3 +1,9 @@
+# 2026-12-08 TSL CRT
+
+固定版 three.js `11738a9d55e50` 的 TSL 扩展探针通过 87 个差分场景，其中 18 个覆盖 `barrelUV`、`barrelMask`、`colorBleeding`、`scanlines` 和 `vignette`。差分包括默认值、显式参数、节点构造和采样顺序。
+
+Windows Vulkan 在 Khronos 同步验证下通过显示扩展像素测试。固定版 Edge WebGPU 的 84 组 RGBA 采样覆盖镜头边缘遮罩、向左串色、同一材质上的扫描线动画、暗角和完整 CRT 效果。RGB 每通道相差不超过 1，alpha 完全一致。固定上游的 1,251 个模块审计也通过。
+
 # 2026-12-08 TSL FilmNode
 
 固定版 three.js `11738a9d55e50` 的扩展探针通过 69 个差分场景，其中 5 个覆盖胶片颗粒节点。场景覆盖节点导出、默认和显式参数、颗粒与基色叠加、输入透明度和默认 UV。所选核心后处理差分与审计自测也通过。
