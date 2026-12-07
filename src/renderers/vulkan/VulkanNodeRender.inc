@@ -1489,6 +1489,58 @@ TextureUpload nodeExternalImageUpload(const JSValue& image, const TextureConfig&
     return {level, width, height, std::move(data)};
 }
 
+void invokeNodeTextureUpdate(const JSValue& texture, const JSValue& onUpdate) {
+    if (!rendering || recording || computing || disposing) {
+        onUpdate.call(texture, {texture});
+        return;
+    }
+
+    // The logical pass has already selected its attachments, but its current
+    // draw has not begun recording. A nested render can use another target.
+    // Restore only the native bindings. Public target changes belong to the caller.
+    initializeManagedTextureCommands();
+    const auto gl = managedTextureCommands->object();
+    constexpr std::uint32_t drawTarget = 0x8ca9, readTarget = 0x8ca8;
+    const auto nodeFramebuffer = nodeRenderFramebuffer;
+    const auto draw = managedTextureCommands->boundFramebuffer(drawTarget);
+    const auto read = managedTextureCommands->boundFramebuffer(readTarget);
+    const auto drawRevision = managedTextureCommands->framebufferRevision(draw);
+    const auto readRevision = managedTextureCommands->framebufferRevision(read);
+    const auto attachment = active;
+    const auto viewport = currentViewport, scissor = currentScissor;
+    const auto effectiveViewport = gpuViewport, effectiveScissor = gpuScissor;
+    const auto screenViewport = nodeRenderSavedViewport, screenScissor = nodeRenderSavedScissor;
+    const bool scissorTest = currentScissorTest, screenScissorTest = nodeRenderSavedScissorTest;
+    const auto restore = [&] {
+        if (managedTextureCommands->framebufferRevision(draw) != drawRevision ||
+            managedTextureCommands->framebufferRevision(read) != readRevision)
+            throw std::logic_error("A Vulkan node framebuffer changed during a texture update");
+        nodeFramebufferCall(gl, "bindFramebuffer", {drawTarget, draw});
+        nodeFramebufferCall(gl, "bindFramebuffer", {readTarget, read});
+        if (!selectManagedFramebuffer() || active != attachment)
+            throw std::logic_error("Cannot resume the Vulkan node render target after a texture update");
+        nodeRenderFramebuffer = nodeFramebuffer;
+        currentViewport = viewport;
+        currentScissor = scissor;
+        currentScissorTest = scissorTest;
+        gpuViewport = effectiveViewport;
+        gpuScissor = effectiveScissor;
+        nodeRenderSavedViewport = screenViewport;
+        nodeRenderSavedScissor = screenScissor;
+        nodeRenderSavedScissorTest = screenScissorTest;
+    };
+    rendering = false;
+    try {
+        onUpdate.call(texture, {texture});
+    } catch (...) {
+        rendering = true;
+        try { restore(); } catch (...) {} // Keep the exception from the callback.
+        throw;
+    }
+    rendering = true;
+    restore();
+}
+
 TextureRef nodeDataTextureImage(const JSValue& texture, const std::shared_ptr<NodeDataTexture>& data) {
     auto& entry = *data;
     if (entry.initialized && entry.version == texture.get("version").toNumber()) return entry.image;
@@ -1567,7 +1619,7 @@ TextureRef nodeDataTextureImage(const JSValue& texture, const std::shared_ptr<No
     }
     if (ready) texture.get("clearUpdateRanges").call(texture);
     const auto onUpdate = texture.get("onUpdate");
-    if (onUpdate.toBoolean()) onUpdate.call(texture, {texture});
+    if (onUpdate.toBoolean()) invokeNodeTextureUpdate(texture, onUpdate);
     return finishUpdate(true);
 }
 

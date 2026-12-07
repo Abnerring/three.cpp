@@ -3107,6 +3107,164 @@ void expectFramebufferCopyFormatMismatch(WebGPURenderer& renderer, const JSValue
     require(diagnostic.get("formatMismatch").strictEquals(true), message);
 }
 
+void runTextureUpdateReentry(bool validation) {
+    WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
+    auto runtime = renderer.object();
+    runtime.set("outputColorSpace", LinearSRGBColorSpace);
+    await(renderer.init());
+    auto& backend = renderer.vulkanBackend();
+    require(!validation || backend.getInfo().validationEnabled, "Khronos validation is inactive");
+
+    auto options = JSValue::object();
+    options.set("depthBuffer", false);
+    const auto outerTarget = nativeRenderTargetConstructor().construct({24, 16, options});
+    const auto innerTarget = nativeRenderTargetConstructor().construct({40, 22, options});
+    // Each target has separate points inside both draw rectangles and inside only one.
+    call(outerTarget.get("viewport"), "set", {2, 2, 12, 12});
+    call(outerTarget.get("scissor"), "set", {5, 3, 13, 10});
+    call(innerTarget.get("viewport"), "set", {17, 3, 16, 16});
+    call(innerTarget.get("scissor"), "set", {20, 2, 15, 18});
+    call(runtime, "setScissorTest", {true});
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+    call(camera.get("position"), "set", {0, 0, 3});
+
+    const auto makeMap = [](RGB color) {
+        auto pixels = nativeGlobalBinding("Uint8Array").construct({4});
+        setTexel(pixels, 0, color);
+        auto parsed = JSValue::object();
+        parsed.set("data", pixels);
+        parsed.set("width", 1);
+        parsed.set("height", 1);
+        DataTextureLoader loader;
+        loader.object().set("parse", JSValue::function(
+            +[](const JSValue&, const Args&, const Args& captures) -> JSValue { return captures.at(0); }, {parsed}));
+        return loader.createDataTexture(pixels.get("buffer"));
+    };
+    const auto makeOuterScene = [](const JSValue& map) {
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        material.set("map", map);
+        auto scene = textureScene(material);
+        scene.set("background", nativeColorConstructor().construct({0xff00ff}));
+        return scene;
+    };
+    const auto seedTargets = [&] {
+        renderer.setRenderTarget(outerTarget);
+        renderer.setClearColor(Color(1, 0, 0));
+        renderer.clearColor();
+        renderer.setRenderTarget(innerTarget);
+        renderer.setClearColor(Color(0, 0, 1));
+        renderer.clearColor();
+        renderer.setRenderTarget(outerTarget);
+    };
+    const auto expectTargetPixel = [&](const JSValue& target, std::uint32_t x, std::uint32_t y,
+                                       RGB expected, const char* message) {
+        const auto bytes = await(renderer.readRenderTargetPixelsAsync(target, x, y, 1, 1));
+        require(bytes.get("length").strictEquals(4), "Unexpected texture reentry readback length");
+        for (std::size_t i = 0; i < expected.size(); ++i)
+            require(std::abs(bytes.get(JSValue(i)).toNumber() - expected[i]) <= 1, message);
+        require(bytes.get("3").strictEquals(255), "Texture reentry produced an unexpected alpha value");
+    };
+    const auto expectOuterDraw = [&](RGB color) {
+        expectTargetPixel(outerTarget, 10, 8, color, "The outer draw samples its uploaded texture inside its rectangles");
+        expectTargetPixel(outerTarget, 3, 8, magenta, "The outer draw keeps its scissor after texture reentry");
+        expectTargetPixel(outerTarget, 16, 8, magenta, "The outer draw keeps its viewport after texture reentry");
+    };
+
+    {
+        seedTargets();
+        auto map = makeMap(green);
+        const auto scene = makeOuterScene(map);
+        map.set("onUpdate", JSValue::function(+[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+            const auto& nativeRenderer = captures[0];
+            call(nativeRenderer, "setRenderTarget", {captures[1]});
+            call(nativeRenderer, "setClearColor", {0xffff00, 1});
+            call(nativeRenderer, "clearColor");
+            return {};
+        }, {runtime, innerTarget}));
+        renderer.render(scene, camera);
+        require(renderer.getRenderTarget().strictEquals(innerTarget), "The nested clear leaves the public target set to B");
+        expectOuterDraw(green);
+        expectTargetPixel(innerTarget, 25, 11, yellow, "The nested clear writes to B");
+        expectTargetPixel(innerTarget, 1, 1, yellow, "The nested clear covers the whole attachment");
+    }
+
+    {
+        seedTargets();
+        auto map = makeMap(green);
+        const auto scene = makeOuterScene(map);
+        auto innerMaterial = nativeMeshBasicNodeMaterialConstructor().construct();
+        innerMaterial.set("color", nativeColorConstructor().construct({0x00ffff}));
+        auto innerScene = textureScene(innerMaterial);
+        innerScene.set("background", nativeColorConstructor().construct({0xffff00}));
+        map.set("onUpdate", JSValue::function(+[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+            const auto& nativeRenderer = captures[0];
+            call(nativeRenderer, "setRenderTarget", {captures[1]});
+            call(nativeRenderer, "render", {captures[2], captures[3]});
+            return {};
+        }, {runtime, innerTarget, innerScene, camera}));
+        renderer.render(scene, camera);
+        require(renderer.getRenderTarget().strictEquals(innerTarget), "The nested render leaves the public target set to B");
+        expectOuterDraw(green);
+        expectTargetPixel(innerTarget, 25, 11, {0, 255, 255}, "The nested draw uses B's viewport and scissor");
+        expectTargetPixel(innerTarget, 18, 11, yellow, "The nested draw obeys B's scissor");
+        expectTargetPixel(innerTarget, 34, 11, yellow, "The nested draw obeys B's viewport");
+    }
+
+    {
+        seedTargets();
+        auto map = makeMap(red);
+        const auto scene = makeOuterScene(map);
+        renderer.render(scene, camera);
+        seedTargets();
+        const auto pixels = map.get("image").get("data");
+        setTexel(pixels, 0, blue);
+        map.set("needsUpdate", true);
+        const auto version = map.get("version");
+        const auto beforeUpload = backend.getInfo().textureUploads;
+        const auto error = JSValue::object();
+        auto state = JSValue::object();
+        state.set("calls", 0);
+        map.set("onUpdate", JSValue::function(+[](const JSValue& texture, const Args& args, const Args& captures) -> JSValue {
+            require(args.size() == 1 && args[0].strictEquals(texture), "onUpdate receives the uploaded texture as this and its argument");
+            const auto& nativeRenderer = captures[0];
+            auto callbackState = captures[3];
+            const auto calls = callbackState.get("calls").toNumber() + 1;
+            callbackState.set("calls", calls);
+            call(nativeRenderer, "setRenderTarget", {captures[1]});
+            call(nativeRenderer, "setClearColor", {0xffff00, 1});
+            call(nativeRenderer, "clearColor");
+            call(nativeRenderer, "setRenderTarget", {captures[2]});
+            if (calls == 1) throw JSThrownValue(captures[4]);
+            return {};
+        }, {runtime, innerTarget, outerTarget, state, error}));
+        bool caught = false;
+        try {
+            renderer.render(scene, camera);
+        } catch (const JSThrownValue& thrown) {
+            require(thrown.value.sameValue(error), "Texture reentry propagates the original onUpdate exception");
+            caught = true;
+        }
+        require(caught && state.get("calls").strictEquals(1) && backend.getInfo().textureUploads == beforeUpload + 1,
+                "The first upload enters onUpdate once and throws after its nested clear");
+        require(renderer.getRenderTarget().strictEquals(outerTarget), "A target restored by onUpdate remains selected after failure");
+        expectTargetPixel(outerTarget, 10, 8, red, "The failed outer draw preserves A's previous pixels");
+        expectTargetPixel(outerTarget, 3, 8, red, "The failed outer draw does not submit A's auto-clear");
+        expectTargetPixel(innerTarget, 25, 11, yellow, "The nested clear survives the outer exception");
+
+        setTexel(pixels, 0, green);
+        renderer.render(scene, camera);
+        expectOuterDraw(green);
+        expectTargetPixel(innerTarget, 25, 11, yellow, "The retried outer draw preserves the nested clear");
+        require(map.get("version").sameValue(version) && state.get("calls").strictEquals(2) &&
+                    backend.getInfo().textureUploads == beforeUpload + 2,
+                "Retrying uploads the current image and calls onUpdate at the same version");
+        renderer.render(scene, camera);
+        require(state.get("calls").strictEquals(2) && backend.getInfo().textureUploads == beforeUpload + 2,
+                "The next draw reuses the retried texture without entering onUpdate");
+    }
+    for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
+}
+
 void runDeferredAutoClear(bool validation) {
     WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
     renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
@@ -4593,6 +4751,7 @@ int main(int argc, char** argv) {
         bool textureFilterChange = false;
         bool sharedLoaderTexture = false;
         bool textureImageReadiness = false;
+        bool textureUpdateReentry = false;
         bool deferredAutoClear = false;
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
         bool displayAddons = false;
@@ -4609,6 +4768,7 @@ int main(int argc, char** argv) {
             else if (option == "--texture-filter-change") textureFilterChange = true;
             else if (option == "--shared-loader-texture") sharedLoaderTexture = true;
             else if (option == "--texture-image-readiness") textureImageReadiness = true;
+            else if (option == "--texture-update-reentry") textureUpdateReentry = true;
             else if (option == "--deferred-auto-clear") deferredAutoClear = true;
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
             else if (option == "--display-addons") displayAddons = true;
@@ -4650,6 +4810,11 @@ int main(int argc, char** argv) {
             std::cout << "Texture image readiness Vulkan pixels passed\n";
             return 0;
         }
+        if (textureUpdateReentry) {
+            runTextureUpdateReentry(validation);
+            std::cout << "Texture onUpdate reentry Vulkan pixels passed\n";
+            return 0;
+        }
         if (deferredAutoClear) {
             runDeferredAutoClear(validation);
             std::cout << "Deferred auto-clear Vulkan pixels passed\n";
@@ -4679,6 +4844,7 @@ int main(int argc, char** argv) {
         runOverrideMaterial(validation);
         runSharedLoaderTexture(validation);
         runTextureImageReadiness(validation);
+        runTextureUpdateReentry(validation);
         runDeferredAutoClear(validation);
         run(validation);
         std::cout << "Native TSL Vulkan draw scenarios passed\n";
