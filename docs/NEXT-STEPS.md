@@ -5,23 +5,23 @@
 
 ## 1. 总进度（2026-12-08 固定版本审计）
 
-上游固定为 `11738a9d55e502fb484cefffcea3a66dc44e9fe9`（187dev）。`port-audit.mjs --check` 已核对 `src` 和 `examples/jsm` 下的 1,251 个 JS 模块。Acorn 8.19.0 的 AST 解析错误为 0。**476 个自有扩展中，还有 242 个既无同路径 C++ 头文件，也无同路径实现文件，占 50.8%。** 已有对应文件、仍待完整行为验收的普通源码和扩展合计 699 个。
+上游固定为 `11738a9d55e502fb484cefffcea3a66dc44e9fe9`（187dev）。`port-audit.mjs --check` 已核对 `src` 和 `examples/jsm` 下的 1,251 个 JS 模块。Acorn 8.19.0 的 AST 解析错误为 0。**476 个自有扩展中，还有 241 个既无同路径 C++ 头文件，也无同路径实现文件，占 50.6%。** 已有对应文件、仍待完整行为验收的普通源码和扩展合计 700 个。
 
 | 范围 | 上游 JS 模块 | 缺对应文件 | 有对应文件，待行为验收 | 单独跟踪 |
 |---|---:|---:|---:|---|
 | `src` | 755 | 0（非渲染器） | 465 | 290 个渲染器模块 |
-| `examples/jsm` | 496 | 242 | 234 | 20 个第三方依赖模块 |
+| `examples/jsm` | 496 | 241 | 235 | 20 个第三方依赖模块 |
 
 审计把全部 290 个 `src/renderers` 模块列为 `vulkan-port-pending`。其中 212 个已有同路径 C++ 文件，78 个未发现同路径文件，部分功能由共享 Vulkan 后端承担。20 个 `examples/jsm/libs` 模块单独接受依赖验收。文件清单衡量的是源码对应关系，公开 API、差分、GPU 实测和平台验收的覆盖范围见 `docs/VALIDATION.md`。
 
-2026-11-06 的 `a25f6376` 与本轮清单中的 1,251 个源码路径及其 SHA-256 逐项相同。按这份固定清单检查 Git 文件树，11 月 6 日缺 322 个自有扩展，12 月 3 日移植 MaterialX 文档和归档后（`8b632ab8`）缺 268 个，移植 `DotScreenNode` 后（`4f046c96`）缺 267 个，移植 `RGBShiftNode` 后缺 266 个，补入 `SobelOperatorNode` 后降至 265 个，补入 `SharpenNode` 后降至 264 个，补入 capabilities 后降至 255 个，补入 DynamicLightsNode 和 LightProbeGridNode 后降至 253 个，补入 `ClusteredLightsNode` 与 `RNoise` 后降至 251 个，补入 `Bayer` 与 `SpecularHelpers` 后降至 249 个，新增 `ClusteredLighting` 后还缺 248 个，补入 `DynamicLighting`、`depthAwareBlend` 与 `GeometryCompressionUtils` 后降至 245 个，12 月 8 日补入 `depthAwareBlur` 和 `TessellateModifier` 后降至 243 个，随后补入 `SimplifyModifier` 后降至 242 个。现有缺口集中在 `inspector`（41 个）、`tsl`（40 个）、`generators` 和 `misc`（各 15 个）。
+2026-11-06 的 `a25f6376` 与本轮清单中的 1,251 个源码路径及其 SHA-256 逐项相同。按这份固定清单检查 Git 文件树，11 月 6 日缺 322 个自有扩展，12 月 3 日移植 MaterialX 文档和归档后（`8b632ab8`）缺 268 个，移植 `DotScreenNode` 后（`4f046c96`）缺 267 个，移植 `RGBShiftNode` 后缺 266 个，补入 `SobelOperatorNode` 后降至 265 个，补入 `SharpenNode` 后降至 264 个，补入 capabilities 后降至 255 个，补入 DynamicLightsNode 和 LightProbeGridNode 后降至 253 个，补入 `ClusteredLightsNode` 与 `RNoise` 后降至 251 个，补入 `Bayer` 与 `SpecularHelpers` 后降至 249 个，新增 `ClusteredLighting` 后还缺 248 个，补入 `DynamicLighting`、`depthAwareBlend` 与 `GeometryCompressionUtils` 后降至 245 个，12 月 8 日补入 `depthAwareBlur` 和 `TessellateModifier` 后降至 243 个，随后补入 `SimplifyModifier` 后降至 242 个，补入 `OrbitControls` 后降至 241 个。现有缺口集中在 `inspector`（41 个）、`tsl`（40 个）、`generators` 和 `misc`（各 15 个）。
 
 | 自有扩展 | 模块数 | 上游总行数（含注释和空行） | 每模块中位行数 | ≤100 行 | 101–300 行 | 301–1,000 行 | >1,000 行 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 11 月 6 日以来新增对应文件 | 80 | 19,179 | 137 | 25 | 37 | 17 | 1 |
-| 当前仍缺对应文件 | 242 | 123,853 | 328 | 31 | 80 | 102 | 29 |
+| 11 月 6 日以来新增对应文件 | 81 | 21,170 | 138 | 25 | 37 | 17 | 2 |
+| 当前仍缺对应文件 | 241 | 121,862 | 324 | 31 | 80 | 102 | 28 |
 
-**只估补齐扩展文件**。如果延续 2026 年 11 月 6 日至 12 月 8 日这 32 个日历天的提交速度，按新增模块数外推约需 **97 天**（32 × 242 ÷ 80），按同期覆盖的上游行数外推约需 **207 天**（32 × 123,853 ÷ 19,179）。剩余模块中有 29 个超过 1,000 行，同期补入的只有 1 个。Git 提交日期无法换算实际投入人时。整体验收还包括已有模块的行为、两条 Vulkan 渲染路径及三平台实测，目前缺少推算全项目完工日期的依据。固定版另有 99 个编辑器 JS 文件（editor/js 下排除 libs）、610 个顶层示例 HTML 文件（排除 index.html）。编辑器功能和示例验收也在上述 1,251 个模块的统计范围之外。
+**只估补齐扩展文件**。如果延续 2026 年 11 月 6 日至 12 月 8 日这 32 个日历天的提交速度，按新增模块数外推约需 **95 天**（32 × 241 ÷ 81），按同期覆盖的上游行数外推约需 **184 天**（32 × 121,862 ÷ 21,170）。剩余模块中有 28 个超过 1,000 行，同期补入了 2 个。Git 提交日期无法换算实际投入人时。整体验收还包括已有模块的行为、两条 Vulkan 渲染路径及三平台实测，目前缺少推算全项目完工日期的依据。固定版另有 99 个编辑器 JS 文件（editor/js 下排除 libs）、610 个顶层示例 HTML 文件（排除 index.html）。编辑器功能和示例验收也在上述 1,251 个模块的统计范围之外。
 
 ## 2. 一轮标准工作流
 

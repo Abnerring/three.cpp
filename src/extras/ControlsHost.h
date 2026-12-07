@@ -11,6 +11,27 @@ class NativeControlsInput {
     struct State;
     struct BindingOwner;
     enum class Target : unsigned { Window, Document, Surface };
+    struct Modifiers {
+        bool altKey = false;
+        bool ctrlKey = false;
+        bool metaKey = false;
+        bool shiftKey = false;
+    };
+    struct PointerEvent {
+        double x = 0;
+        double y = 0;
+        int button = 0;
+        int pointerId = 1;
+        std::string pointerType = "mouse";
+        Modifiers modifiers;
+    };
+    struct WheelEvent {
+        double deltaY = 0;
+        double x = 0;
+        double y = 0;
+        int deltaMode = 0;
+        Modifiers modifiers;
+    };
     NativeControlsInput();
     JSValue target(Target which = Target::Surface) const;
     JSValue window() const { return target(Target::Window); }
@@ -19,17 +40,31 @@ class NativeControlsInput {
     void setWindowSize(double width, double height);
     void setSurfaceBounds(double left, double top, double width, double height);
     std::string touchAction(Target which = Target::Surface) const;
-    // Synchronous C++ event delivery. Source callback exceptions propagate to the
-    // C++ caller; a window-procedure boundary must catch/report them.
+    std::string cursor(Target which = Target::Surface) const;
+    bool hasPointerCapture(int pointerId = 1) const;
+
+    // Synchronous delivery to the explicit target. Callback exceptions propagate
+    // to the caller and must be handled at the window procedure boundary.
     bool dispatch(Target which, const std::string& type, JSValue event = {}) const;
+    // The native input helpers route events from the surface through its document
+    // and window. Native coordinates are both client and page coordinates.
     void keyDown(const std::string& code, bool altKey = false) const;
+    void keyDown(const std::string& code, const Modifiers& modifiers) const;
     void keyUp(const std::string& code) const;
+    void keyUp(const std::string& code, const Modifiers& modifiers) const;
     void pointerMove(double pageX, double pageY) const;
+    void pointerMove(const PointerEvent& event) const;
     void pointerDown(int button) const;
+    void pointerDown(const PointerEvent& event) const;
     void pointerUp(int button) const;
+    void pointerUp(const PointerEvent& event) const;
     void pointerCancel() const;
+    void pointerCancel(const PointerEvent& event) const;
+    bool wheel(const WheelEvent& event) const;
     bool contextMenu() const;
   private:
+    bool dispatchFromSurface(const std::string& type, JSValue event = {}) const;
+    void dispatchPointer(const std::string& type, const PointerEvent& event) const;
     std::shared_ptr<State> state_;
     // Deliberately separate from State: target payloads must not retain their
     // own managed roots through State -> target -> State.
@@ -47,7 +82,7 @@ void clearNativeControlsInput();
 JSValue nativeControlsHostBinding(const std::string& name);
 
 // Forward real Win32 window messages from the application's WndProc. This does
-// not create/pump a window or inject input. Mouse, keyboard, context-menu and
+// not create/pump a window or inject input. Mouse, wheel, keyboard, context-menu and
 // cancel messages are supported; touch/pen synthesis is outside this adapter.
 // The default surface is the whole window client area; forwarding refreshes
 // its bounds from GetClientRect. Keyboard mapping uses standard PC scan-code

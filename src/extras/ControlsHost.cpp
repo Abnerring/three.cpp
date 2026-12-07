@@ -1,11 +1,18 @@
 #include "extras/ControlsHost.h"
 #include <array>
+#include <cmath>
+#include <span>
+#include <stdexcept>
 #include <thread>
+#include <unordered_set>
 #include <utility>
 
 struct NativeControlsInput::State {
     double width=0,height=0,left=0,top=0,surfaceWidth=0,surfaceHeight=0;
     std::array<std::string,3> touch;
+    std::array<std::string,3> cursors;
+    std::unordered_set<double> capturedPointers;
+    PointerEvent lastMouse;
     std::array<JSWeakValue,3> targets;
 };
 struct NativeControlsBindingRegistry;
@@ -29,11 +36,163 @@ void own(JSValue object,const std::string& key,const JSValue& value){JSPropertyD
 JSValue argument(const Args& args,unsigned i){return i<args.size()?args[i]:JSValue{};}
 std::shared_ptr<TargetState> targetState(const JSValue& value,const char* tag=targetTag){auto payload=std::static_pointer_cast<TargetState>(value.hostPayload(tag));if(!payload)throw JSTypeError("Illegal native controls input invocation");return payload;}
 JSValue listeners(JSValue target,const std::string& type,bool create){auto map=target.getHostSlot("listeners");if(map.isUndefined()&&create){map=JSValue::object(nullptr);target.setHostSlot("listeners",map);}if(map.isUndefined())return {};auto list=map.get(type);if(list.isUndefined()&&create){list=JSValue::array();map.set(type,list);}return list;}
-JSValue add(const JSValue& self,const Args& args,const Args&){targetState(self);const auto type=argument(args,0).toString();const auto callback=argument(args,1);if(callback.isNull()||callback.isUndefined())return {};if(!callback.isCallable())throw JSTypeError("Native controls listener must be callable");auto list=listeners(self,type,true);for(std::uint32_t i=0;i<list.length();++i){const auto entry=list.get(std::to_string(i));if(!entry.get("removed").toBoolean()&&entry.get("callback").sameValue(callback))return {};}auto entry=JSValue::object();own(entry,"callback",callback);own(entry,"removed",false);list.set(std::to_string(list.length()),entry);return {};}
-JSValue remove(const JSValue& self,const Args& args,const Args&){targetState(self);const auto type=argument(args,0).toString();const auto callback=argument(args,1);auto list=listeners(self,type,false);if(list.isUndefined())return {};for(std::uint32_t i=0;i<list.length();++i){auto entry=list.get(std::to_string(i));if(!entry.get("removed").toBoolean()&&entry.get("callback").sameValue(callback)){entry.set("removed",true);entry.set("callback",JSValue{});break;}}return {};}
-JSValue metric(const JSValue& self,const Args&,const Args& captures){const auto state=targetState(self);const auto& data=*state->input;const auto field=captures[0].string();if(field=="innerWidth")return data.width;if(field=="innerHeight")return data.height;if(field=="offsetLeft")return state->kind==2?data.left:0;if(field=="offsetTop")return state->kind==2?data.top:0;if(field=="offsetWidth")return state->kind==2?data.surfaceWidth:data.width;return state->kind==2?data.surfaceHeight:data.height;}
-JSValue touchGet(const JSValue& self,const Args&,const Args&){const auto state=targetState(self,styleTag);return state->input->touch[state->kind];}
-JSValue touchSet(const JSValue& self,const Args& args,const Args&){const auto state=targetState(self,styleTag);state->input->touch[state->kind]=argument(args,0).toString();return {};}
+bool capturesEvent(const Args& args) {
+    const auto options = argument(args, 2);
+    return options.isObject() ? options.get("capture").toBoolean() : options.toBoolean();
+}
+
+JSValue add(const JSValue& self, const Args& args, const Args&) {
+    targetState(self);
+    const auto type = argument(args, 0).toString();
+    const auto callback = argument(args, 1);
+    if (callback.isNull() || callback.isUndefined()) return {};
+    if (!callback.isCallable()) throw JSTypeError("Native controls listener must be callable");
+    const bool capture = capturesEvent(args);
+    auto list = listeners(self, type, true);
+    for (std::uint32_t i = 0; i < list.length(); ++i) {
+        const auto entry = list.get(std::to_string(i));
+        if (!entry.get("removed").toBoolean() && entry.get("capture").toBoolean() == capture &&
+            entry.get("callback").sameValue(callback)) return {};
+    }
+    auto entry = JSValue::object();
+    own(entry, "callback", callback);
+    own(entry, "capture", capture);
+    own(entry, "removed", false);
+    list.set(std::to_string(list.length()), entry);
+    return {};
+}
+
+JSValue remove(const JSValue& self, const Args& args, const Args&) {
+    targetState(self);
+    const auto type = argument(args, 0).toString();
+    const auto callback = argument(args, 1);
+    const bool capture = capturesEvent(args);
+    auto list = listeners(self, type, false);
+    if (list.isUndefined()) return {};
+    const auto length = list.length();
+    for (std::uint32_t i = 0; i < length; ++i) {
+        auto entry = list.get(std::to_string(i));
+        if (!entry.get("removed").toBoolean() && entry.get("capture").toBoolean() == capture &&
+            entry.get("callback").sameValue(callback)) {
+            // A dispatch already in progress still holds this entry in its snapshot.
+            entry.set("removed", true);
+            entry.set("callback", JSValue{});
+            for (auto next = i + 1; next < length; ++next) {
+                list.set(std::to_string(next - 1), list.get(std::to_string(next)));
+            }
+            list.set("length", length - 1);
+            break;
+        }
+    }
+    return {};
+}
+
+void deliver(const JSValue& receiver, const std::string& type, JSValue event, bool capture) {
+    const auto list = listeners(receiver, type, false);
+    if (list.isUndefined()) return;
+    std::vector<JSValue> snapshot;
+    for (std::uint32_t i = 0; i < list.length(); ++i) snapshot.push_back(list.get(std::to_string(i)));
+    event.set("currentTarget", receiver);
+    for (const auto& entry : snapshot) {
+        if (!entry.get("removed").toBoolean() && entry.get("capture").toBoolean() == capture) {
+            entry.get("callback").call(receiver, {event});
+        }
+    }
+}
+
+bool dispatchEvent(std::span<const JSValue> path, const std::string& type, JSValue event) {
+    if (event.isUndefined()) event = JSValue::object();
+    if (!event.isObject()) throw JSTypeError("Native input event must be an object");
+    event.set("type", type);
+    event.set("target", path.front());
+    event.set("currentTarget", path.front());
+    event.set("defaultPrevented", false);
+    event.set("preventDefault", JSValue::function(+[](const JSValue& self, const Args&, const Args&) -> JSValue {
+        auto writable = self;
+        writable.set("defaultPrevented", true);
+        return {};
+    }, {}, "preventDefault", 0));
+    try {
+        for (auto target = path.rbegin(); target != path.rend(); ++target) deliver(*target, type, event, true);
+        for (const auto& target : path) deliver(target, type, event, false);
+    } catch (...) {
+        event.set("currentTarget", JSValue(nullptr));
+        throw;
+    }
+    event.set("currentTarget", JSValue(nullptr));
+    return event.get("defaultPrevented").toBoolean();
+}
+
+JSValue metric(const JSValue& self, const Args&, const Args& captures) {
+    const auto state = targetState(self);
+    const auto& data = *state->input;
+    const auto field = captures[0].string();
+    const bool surface = state->kind == static_cast<unsigned>(NativeControlsInput::Target::Surface);
+    if (field == "innerWidth") return data.width;
+    if (field == "innerHeight") return data.height;
+    if (field == "offsetLeft") return surface ? data.left : 0;
+    if (field == "offsetTop") return surface ? data.top : 0;
+    if (field == "offsetWidth" || field == "clientWidth") return surface ? data.surfaceWidth : data.width;
+    return surface ? data.surfaceHeight : data.height;
+}
+
+JSValue styleGet(const JSValue& self, const Args&, const Args& captures) {
+    const auto state = targetState(self, styleTag);
+    return captures[0].string() == "touchAction" ? state->input->touch[state->kind] : state->input->cursors[state->kind];
+}
+
+JSValue styleSet(const JSValue& self, const Args& args, const Args& captures) {
+    const auto state = targetState(self, styleTag);
+    auto& styles = captures[0].string() == "touchAction" ? state->input->touch : state->input->cursors;
+    styles[state->kind] = argument(args, 0).toString();
+    return {};
+}
+
+JSValue ownerDocument(const JSValue& self, const Args&, const Args&) {
+    targetState(self);
+    return self.getHostSlot("ownerDocument");
+}
+
+JSValue boundingRect(const JSValue& self, const Args&, const Args&) {
+    const auto& data = *targetState(self)->input;
+    auto rect = JSValue::object();
+    rect.set("x", data.left);
+    rect.set("y", data.top);
+    rect.set("left", data.left);
+    rect.set("top", data.top);
+    rect.set("width", data.surfaceWidth);
+    rect.set("height", data.surfaceHeight);
+    rect.set("right", data.left + data.surfaceWidth);
+    rect.set("bottom", data.top + data.surfaceHeight);
+    return rect;
+}
+
+JSValue pointerCapture(const JSValue& self, const Args& args, const Args& captures) {
+    const auto state = targetState(self);
+    const auto pointer = argument(args, 0).toNumber();
+    const auto operation = captures[0].string();
+    auto& captured = state->input->capturedPointers;
+    if (operation == "hasPointerCapture") return captured.contains(pointer);
+    if (operation == "releasePointerCapture") captured.erase(pointer);
+    else if (std::isfinite(pointer)) captured.insert(pointer);
+    return {};
+}
+
+void setModifiers(JSValue& event, const NativeControlsInput::Modifiers& modifiers) {
+    event.set("altKey", modifiers.altKey);
+    event.set("ctrlKey", modifiers.ctrlKey);
+    event.set("metaKey", modifiers.metaKey);
+    event.set("shiftKey", modifiers.shiftKey);
+}
+
+JSValue keyEvent(const std::string& code, const NativeControlsInput::Modifiers& modifiers) {
+    auto event = JSValue::object();
+    event.set("code", code);
+    event.set("key", code == "ControlLeft" || code == "ControlRight" ? "Control" : code);
+    setModifiers(event, modifiers);
+    return event;
+}
+
 JSValue hostRealm(){static thread_local JSWeakValue weak;if(const auto value=weak.lock();value&&value->isObject())return *value;auto realm=JSValue::object(nullptr);realm.retainForHeapLifetime();weak=JSWeakValue(realm);return realm;}
 std::shared_ptr<NativeControlsBindingRegistry> bindingRegistry(){
  static thread_local std::weak_ptr<NativeControlsBindingRegistry> weak;
@@ -55,29 +214,127 @@ void releaseBinding(NativeControlsInput::BindingOwner& owner){
 }
 NativeControlsInput::BindingOwner::~BindingOwner(){releaseBinding(*this);}
 NativeControlsInput::NativeControlsInput():state_(std::make_shared<State>()),binding_(std::make_shared<BindingOwner>()){binding_->self=binding_;}
-JSValue NativeControlsInput::target(Target which)const{
- const auto index=static_cast<unsigned>(which);if(index>2)throw std::invalid_argument("Unknown native controls target");if(const auto value=state_->targets[index].lock();value&&value->isObject())return *value;
- auto payload=std::make_shared<TargetState>(TargetState{state_,index});auto result=JSValue::hostObject(payload,payload.get(),targetTag);auto hooks=std::make_shared<JSHostObjectHooks>();hooks->passiveFinalizer=true;result.setHostHooks(hooks);
- own(result,"addEventListener",JSValue::function(add,{},"addEventListener",2));own(result,"removeEventListener",JSValue::function(remove,{},"removeEventListener",2));
- for(const auto* key:{"innerWidth","innerHeight","offsetWidth","offsetHeight","offsetLeft","offsetTop"}){JSPropertyDescriptor d;d.getter=JSValue::function(metric,{key},std::string("get ")+key,0);d.enumerable=d.configurable=true;result.defineProperty(key,d);}
- auto stylePayload=std::make_shared<TargetState>(TargetState{state_,index});auto style=JSValue::hostObject(stylePayload,stylePayload.get(),styleTag);style.setHostHooks(hooks);JSPropertyDescriptor d;d.getter=JSValue::function(touchGet,{},"get touchAction",0);d.setter=JSValue::function(touchSet,{},"set touchAction",1);d.enumerable=d.configurable=true;style.defineProperty("touchAction",d);own(result,"style",style);
- state_->targets[index]=JSWeakValue(result);return result;
+JSValue NativeControlsInput::target(Target which) const {
+    const auto index = static_cast<unsigned>(which);
+    if (index >= state_->targets.size()) throw std::invalid_argument("Unknown native controls target");
+    if (const auto value = state_->targets[index].lock(); value && value->isObject()) return *value;
+
+    auto payload = std::make_shared<TargetState>(TargetState{state_, index});
+    auto result = JSValue::hostObject(payload, payload.get(), targetTag);
+    auto hooks = std::make_shared<JSHostObjectHooks>();
+    hooks->passiveFinalizer = true;
+    result.setHostHooks(hooks);
+    own(result, "addEventListener", JSValue::function(add, {}, "addEventListener", 2));
+    own(result, "removeEventListener", JSValue::function(remove, {}, "removeEventListener", 2));
+    for (const auto* key : {"innerWidth", "innerHeight", "offsetWidth", "offsetHeight", "offsetLeft", "offsetTop", "clientWidth", "clientHeight"}) {
+        JSPropertyDescriptor d;
+        d.getter = JSValue::function(metric, {key}, std::string("get ") + key, 0);
+        d.enumerable = d.configurable = true;
+        result.defineProperty(key, d);
+    }
+    if (which == Target::Surface) {
+        result.setHostSlot("ownerDocument", document());
+        JSPropertyDescriptor d;
+        d.getter = JSValue::function(ownerDocument, {}, "get ownerDocument", 0);
+        d.enumerable = d.configurable = true;
+        result.defineProperty("ownerDocument", d);
+        own(result, "getRootNode", JSValue::function(ownerDocument, {}, "getRootNode", 0));
+        own(result, "getBoundingClientRect", JSValue::function(boundingRect, {}, "getBoundingClientRect", 0));
+        for (const auto* key : {"setPointerCapture", "releasePointerCapture", "hasPointerCapture"}) {
+            own(result, key, JSValue::function(pointerCapture, {key}, key, 1));
+        }
+    }
+    auto stylePayload = std::make_shared<TargetState>(TargetState{state_, index});
+    auto style = JSValue::hostObject(stylePayload, stylePayload.get(), styleTag);
+    style.setHostHooks(hooks);
+    for (const auto* key : {"touchAction", "cursor"}) {
+        JSPropertyDescriptor d;
+        d.getter = JSValue::function(styleGet, {key}, std::string("get ") + key, 0);
+        d.setter = JSValue::function(styleSet, {key}, std::string("set ") + key, 1);
+        d.enumerable = d.configurable = true;
+        style.defineProperty(key, d);
+    }
+    own(result, "style", style);
+    state_->targets[index] = JSWeakValue(result);
+    return result;
 }
 void NativeControlsInput::setWindowSize(double width,double height){state_->width=width;state_->height=height;}
 void NativeControlsInput::setSurfaceBounds(double left,double top,double width,double height){state_->left=left;state_->top=top;state_->surfaceWidth=width;state_->surfaceHeight=height;}
-std::string NativeControlsInput::touchAction(Target which)const{return state_->touch.at(static_cast<unsigned>(which));}
-bool NativeControlsInput::dispatch(Target which,const std::string& type,JSValue event)const{
- auto receiver=target(which);if(event.isUndefined())event=JSValue::object();if(!event.isObject())throw JSTypeError("Native input event must be an object");event.set("type",type);event.set("target",receiver);event.set("currentTarget",receiver);event.set("defaultPrevented",false);event.set("preventDefault",JSValue::function(+[](const JSValue& self,const Args&,const Args&)->JSValue{auto writable=self;writable.set("defaultPrevented",true);return {};},{},"preventDefault",0));
- auto list=listeners(receiver,type,false);std::vector<JSValue> snapshot;if(!list.isUndefined())for(std::uint32_t i=0;i<list.length();++i)snapshot.push_back(list.get(std::to_string(i)));
- try{for(const auto& entry:snapshot)if(!entry.get("removed").toBoolean())entry.get("callback").call(receiver,{event});}catch(...){event.set("currentTarget",JSValue(nullptr));throw;}event.set("currentTarget",JSValue(nullptr));return event.get("defaultPrevented").toBoolean();
+std::string NativeControlsInput::touchAction(Target which) const { return state_->touch.at(static_cast<unsigned>(which)); }
+std::string NativeControlsInput::cursor(Target which) const { return state_->cursors.at(static_cast<unsigned>(which)); }
+bool NativeControlsInput::hasPointerCapture(int pointerId) const { return state_->capturedPointers.contains(pointerId); }
+
+bool NativeControlsInput::dispatch(Target which, const std::string& type, JSValue event) const {
+    return dispatchEvent(std::array{target(which)}, type, std::move(event));
 }
-void NativeControlsInput::keyDown(const std::string& code,bool altKey)const{auto e=JSValue::object();e.set("code",code);e.set("altKey",altKey);dispatch(Target::Window,"keydown",e);}
-void NativeControlsInput::keyUp(const std::string& code)const{auto e=JSValue::object();e.set("code",code);dispatch(Target::Window,"keyup",e);}
-void NativeControlsInput::pointerMove(double pageX,double pageY)const{auto e=JSValue::object();e.set("pageX",pageX);e.set("pageY",pageY);dispatch(Target::Surface,"pointermove",e);}
-void NativeControlsInput::pointerDown(int button)const{auto e=JSValue::object();e.set("button",button);dispatch(Target::Surface,"pointerdown",e);}
-void NativeControlsInput::pointerUp(int button)const{auto e=JSValue::object();e.set("button",button);dispatch(Target::Surface,"pointerup",e);}
-void NativeControlsInput::pointerCancel()const{dispatch(Target::Surface,"pointercancel");}
-bool NativeControlsInput::contextMenu()const{return dispatch(Target::Surface,"contextmenu");}
+bool NativeControlsInput::dispatchFromSurface(const std::string& type, JSValue event) const {
+    return dispatchEvent(std::array{surface(), document(), window()}, type, std::move(event));
+}
+void NativeControlsInput::keyDown(const std::string& code, bool altKey) const { keyDown(code, Modifiers{.altKey = altKey}); }
+void NativeControlsInput::keyDown(const std::string& code, const Modifiers& modifiers) const {
+    dispatchFromSurface("keydown", keyEvent(code, modifiers));
+}
+void NativeControlsInput::keyUp(const std::string& code) const { keyUp(code, Modifiers{}); }
+void NativeControlsInput::keyUp(const std::string& code, const Modifiers& modifiers) const {
+    dispatchFromSurface("keyup", keyEvent(code, modifiers));
+}
+
+void NativeControlsInput::dispatchPointer(const std::string& type, const PointerEvent& pointer) const {
+    if (pointer.pointerType == "mouse") state_->lastMouse = pointer;
+    auto event = JSValue::object();
+    event.set("button", pointer.button);
+    const auto pointerId = pointer.pointerId;
+    event.set("pointerId", pointerId);
+    event.set("pointerType", pointer.pointerType);
+    event.set("clientX", pointer.x);
+    event.set("clientY", pointer.y);
+    event.set("pageX", pointer.x);
+    event.set("pageY", pointer.y);
+    setModifiers(event, pointer.modifiers);
+    const bool ended = type == "pointerup" || type == "pointercancel";
+    try {
+        dispatchFromSurface(type, event);
+    } catch (...) {
+        if (ended) state_->capturedPointers.erase(pointerId);
+        throw;
+    }
+    if (ended) state_->capturedPointers.erase(pointerId);
+}
+void NativeControlsInput::pointerMove(double pageX, double pageY) const {
+    auto event = state_->lastMouse;
+    event.x = pageX;
+    event.y = pageY;
+    pointerMove(event);
+}
+void NativeControlsInput::pointerMove(const PointerEvent& event) const { dispatchPointer("pointermove", event); }
+void NativeControlsInput::pointerDown(int button) const {
+    auto event = state_->lastMouse;
+    event.button = button;
+    pointerDown(event);
+}
+void NativeControlsInput::pointerDown(const PointerEvent& event) const { dispatchPointer("pointerdown", event); }
+void NativeControlsInput::pointerUp(int button) const {
+    auto event = state_->lastMouse;
+    event.button = button;
+    pointerUp(event);
+}
+void NativeControlsInput::pointerUp(const PointerEvent& event) const { dispatchPointer("pointerup", event); }
+void NativeControlsInput::pointerCancel() const {
+    const auto event = state_->lastMouse;
+    pointerCancel(event);
+}
+void NativeControlsInput::pointerCancel(const PointerEvent& event) const { dispatchPointer("pointercancel", event); }
+
+bool NativeControlsInput::wheel(const WheelEvent& wheel) const {
+    auto event = JSValue::object();
+    event.set("clientX", wheel.x);
+    event.set("clientY", wheel.y);
+    event.set("deltaY", wheel.deltaY);
+    event.set("deltaMode", wheel.deltaMode);
+    setModifiers(event, wheel.modifiers);
+    return dispatchFromSurface("wheel", event);
+}
+bool NativeControlsInput::contextMenu() const { return dispatchFromSurface("contextmenu"); }
 void bindNativeControlsInput(const NativeControlsInput& input){
  const auto owner=input.binding_;
  if(!owner)throw JSTypeError("Cannot bind a moved native controls input");

@@ -1,3 +1,9 @@
+# 2026-12-08 OrbitControls 与原生输入
+
+`examples/jsm/controls/OrbitControls` 已接入 `threecpp::addons`，锁定版 three.js 的 17 个交互场景和 284 步差分全部通过。`NativeControlsInput` 补齐事件阶段、指针捕获和滚轮与触控状态。Win32 在最后一个鼠标按键释放时才结束捕获，并按扫描码提供物理键名。最终 Windows 构建通过 8 项控制器和输入宿主回归。物理设备及其他平台的验证范围见 `docs/VALIDATION.md`。
+
+固定审计覆盖 1,251 个 JS 模块，自有扩展仍缺 241 个对应文件。按 11 月 6 日以来的新增模块数和上游行数分别外推 95 和 184 个日历天，均用于补齐扩展对应文件。渲染和行为验收另见 `docs/NEXT-STEPS.md`。
+
 # 2026-12-08 现代 Renderer 复用图形着色器
 
 现代 Vulkan Renderer 现在随 RenderObject 保存 WGSL 图和 SPIR-V，稳定的动态灯光批次可继续更新数据并复用着色器。缓存核对顶点输入类型和 MRT 附件顺序。纹理绘制逐次更新节点构建和绑定，两个阶段的 WGSL 一致时沿用已编译代码。Windows 动态光照、纹理过滤和完整节点绘制均通过 Khronos 同步验证，覆盖范围见 `docs/VALIDATION.md`。

@@ -1,3 +1,11 @@
+# 2026-12-08 OrbitControls 与原生输入
+
+固定版 three.js `11738a9d` 与原生 C++ 的 OrbitControls 在 17 个场景、284 步操作中逐项一致，覆盖鼠标、键盘、触控、阻尼、自动旋转、光标缩放和连接清理。Windows MSVC RelWithDebInfo 最终构建通过 OrbitControls、FlyControls、TypedControlsBridge 和宿主所有权相关的 8 项 CTest，涵盖行为差分、生命周期和原生输入宿主。
+
+输入宿主测试覆盖事件捕获和冒泡、指针捕获、滚轮修饰键、触控取消及断开连接。Win32 用隐藏窗口转发模拟消息，验证多键拖动保留鼠标捕获和 `KeyI` 的物理键映射。触控通过宿主接口注入。物理设备及 Linux、macOS 仍待实测。
+
+OrbitControls 使用模块内的球坐标实现。初次集成构建的完整扩展单测通过 1,481 个用例和 40,362 条断言。固定版源码审计和 5 项审计自测通过。
+
 # 2026-12-08 现代 Vulkan 图形着色器缓存
 
 Windows Vulkan 在开启 Khronos 同步验证时通过 `VulkanDynamicLightingTests --validation`、`VulkanNodeDrawTests --validation --texture-filter-change` 和完整的 `VulkanNodeDrawTests --validation`。测试覆盖变更灯光数量和颜色时复用着色器，新灯型和材质释放触发重建，相同和不同类型的顶点属性替换，MRT 附件重排，以及同一纹理节点在最近邻、线性和最近邻之间切换时的像素结果。

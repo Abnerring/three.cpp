@@ -3453,12 +3453,17 @@ if(THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)
     threecpp_add_alignment_parity(tsl-chaining-source-parity TSL compare-tsl-chaining-source.mjs ThreeJsTSLChainingSourceParityProbe)
 endif()
 
-# Host implementation stays in core, but all three probes exercise real Fly.
+# The controls probes link the addons and exercise the native input host.
 if(THREECPP_BUILD_ADDONS)
-    foreach(probe IN ITEMS FlyControls TypedControlsBridge NativeControlsHostOwner)
+    foreach(probe IN ITEMS FlyControls OrbitControls TypedControlsBridge NativeControlsHostOwner)
         add_executable(ThreeJs${probe}ParityProbe unit/utils/parity/${probe}ParityProbe.cpp)
         target_link_libraries(ThreeJs${probe}ParityProbe PRIVATE threecpp::addons)
     endforeach()
+    add_executable(ThreeJsNativeOrbitControlsHostTest unit/utils/parity/NativeOrbitControlsHostTest.cpp)
+    target_link_libraries(ThreeJsNativeOrbitControlsHostTest PRIVATE threecpp::addons)
+    add_test(NAME threecpp.native-orbit-controls-host COMMAND ThreeJsNativeOrbitControlsHostTest)
+    set_tests_properties(threecpp.native-orbit-controls-host PROPERTIES
+        LABELS "native;alignment;addons" ENVIRONMENT "TEMP=D:/Temp/surui;TMP=D:/Temp/surui")
     add_test(NAME threecpp.fly-controls-lifetime COMMAND ThreeJsFlyControlsParityProbe --lifetime)
     add_test(NAME threecpp.typed-controls-bridge-lifetime COMMAND ThreeJsTypedControlsBridgeParityProbe --lifetime)
     add_test(NAME threecpp.native-controls-host-owner-lifetime COMMAND ThreeJsNativeControlsHostOwnerParityProbe --lifetime)
@@ -3466,9 +3471,11 @@ if(THREECPP_BUILD_ADDONS)
         LABELS "native;alignment;addons;gc" ENVIRONMENT "TEMP=D:/Temp/surui;TMP=D:/Temp/surui")
     if(THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)
         threecpp_add_alignment_parity(fly-controls-parity NAMED_UPSTREAM compare-fly-controls.mjs ThreeJsFlyControlsParityProbe)
+        threecpp_add_alignment_parity(orbit-controls-parity NAMED_UPSTREAM compare-orbit-controls.mjs ThreeJsOrbitControlsParityProbe)
         threecpp_add_alignment_parity(typed-controls-bridge-parity NAMED_UPSTREAM compare-typed-controls-bridge.mjs ThreeJsTypedControlsBridgeParityProbe)
         threecpp_add_alignment_parity(native-controls-host-owner-parity NAMED_UPSTREAM compare-native-controls-host-owner.mjs ThreeJsNativeControlsHostOwnerParityProbe)
-        set_tests_properties(threecpp.fly-controls-parity threecpp.typed-controls-bridge-parity threecpp.native-controls-host-owner-parity PROPERTIES LABELS "native;alignment;addons")
+        set_tests_properties(threecpp.fly-controls-parity threecpp.orbit-controls-parity threecpp.typed-controls-bridge-parity
+            threecpp.native-controls-host-owner-parity PROPERTIES LABELS "native;alignment;addons")
     endif()
 endif()
 

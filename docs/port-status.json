@@ -266,9 +266,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 699,
+    "partial-unverified": 700,
     "vulkan-port-pending": 290,
-    "missing": 242,
+    "missing": 241,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -282,8 +282,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 242,
-        "partial-unverified": 234,
+        "missing": 241,
+        "partial-unverified": 235,
         "dependency-unverified": 20
       }
     }
@@ -314,7 +314,7 @@
       "path": "examples/jsm/controls",
       "upstreamFiles": 9,
       "moduleCount": 9,
-      "modulesWithCppFiles": 1,
+      "modulesWithCppFiles": 2,
       "verifiedComplete": 0
     },
     {
@@ -22758,11 +22758,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "4b0c7d8a77d9f72e63380faea24c1031fc1e4ec01492e1bc59bbf8ab2a69d4a9",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/controls/OrbitControls.h",
+      "implementation": "examples/jsm/controls/OrbitControls.cpp",
       "expectedHeader": "examples/jsm/controls/OrbitControls.h",
       "expectedImplementation": "examples/jsm/controls/OrbitControls.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "partial-static",
       "verification": {

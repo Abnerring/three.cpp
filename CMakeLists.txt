@@ -950,7 +950,8 @@ endif()
 
 if(THREECPP_BUILD_ADDONS)
     target_sources(threecpp_addons PRIVATE
-        examples/jsm/controls/FlyControls.cpp)
+        examples/jsm/controls/FlyControls.cpp
+        examples/jsm/controls/OrbitControls.cpp)
 endif()
 
 # VulkanRenderer.cpp already belongs to threecpp_vulkan.
