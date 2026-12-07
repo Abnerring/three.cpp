@@ -1424,6 +1424,315 @@ void runSharedLoaderTexture(bool validation) {
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }
 
+void runTextureImageReadiness(bool validation) {
+    VulkanRenderer backend({size, size, validation});
+    backend.srgbOutput = false;
+    backend.object().set("outputColorSpace", LinearSRGBColorSpace);
+    WebGPURenderer renderer(backend);
+    renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
+    await(renderer.init());
+    require(!validation || backend.getInfo().validationEnabled, "Khronos validation is inactive");
+    renderer.setClearColor(Color(0, 1, 0));
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+    auto position = camera.get("position");
+    position.set("z", 3);
+
+    const auto draw = [&](const JSValue& scene, RGB expected, const char* sample) {
+        renderer.render(scene, camera);
+        expectPixel(backend.readPixels(), size / 2, expected, sample);
+    };
+    const auto expectTypeError = [&](const JSValue& scene, const char* message, std::string_view property = {}) {
+        try {
+            renderer.render(scene, camera);
+        } catch (const JSTypeError& error) {
+            if (property.empty() || std::string_view(error.what()).find(property) != std::string_view::npos) return;
+            throw std::runtime_error(std::string(message) + ": " + error.what());
+        }
+        throw std::runtime_error(message);
+    };
+    const auto makeData = [](RGB color) {
+        auto bytes = nativeGlobalBinding("Uint8Array").construct({4});
+        setTexel(bytes, 0, color);
+        return bytes;
+    };
+    const auto sampleTexture = [](const JSValue& texture) {
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        const auto sampled = nativeTextureNodeBinding("texture").call({}, {texture});
+        material.set("fragmentNode", nativeTSLBaseBinding("vec4").call({}, {sampled.get("rgb"), 1}));
+        return textureScene(material);
+    };
+    const auto trackUpdates = [](JSValue texture) {
+        auto state = JSValue::object();
+        state.set("calls", 0);
+        texture.set("onUpdate", JSValue::function(
+            +[](const JSValue& receiver, const Args&, const Args& captures) -> JSValue {
+                auto state = captures.at(0);
+                const auto ranges = receiver.get("updateRanges");
+                require(ranges.sameValue(captures.at(1)) && ranges.get("length").strictEquals(0),
+                        "A ready image clears the original updateRanges before onUpdate");
+                state.set("calls", state.get("calls").toNumber() + 1);
+                return {};
+            }, {state, texture.get("updateRanges")}));
+        return state;
+    };
+
+    const auto previousConsole = ThreeUtils::getConsoleFunction();
+    const auto warnings = JSValue::array();
+    ThreeUtils::setConsoleFunction(JSValue::function(
+        +[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+            if (args.size() >= 2 && args[0].strictEquals("warn")) call(captures.at(0), "push", {args[1]});
+            return {};
+        }, {warnings}));
+    try {
+        constexpr auto undefinedWarning = "THREE.Renderer: Texture marked for update but image is undefined.";
+        constexpr auto incompleteWarning = "THREE.Renderer: Texture marked for update but image is incomplete.";
+
+        const auto bytes = makeData(red);
+        auto parsed = JSValue::object();
+        parsed.set("data", bytes);
+        parsed.set("width", 1);
+        parsed.set("height", 1);
+        DataTextureLoader loader;
+        auto facade = loader.object();
+        facade.set("parse", JSValue::function(
+            +[](const JSValue&, const Args&, const Args& captures) -> JSValue { return captures.at(0); }, {parsed}));
+        auto loaded = loader.createDataTexture(bytes.get("buffer"));
+        auto textures = JSValue::object();
+        textures.set("loaded", loaded);
+        auto materialJson = JSValue::object();
+        materialJson.set("type", "MeshBasicMaterial");
+        materialJson.set("map", "loaded");
+        MaterialLoader materials;
+        materials.setTextures(textures);
+        const auto typed = std::dynamic_pointer_cast<MeshBasicMaterial>(materials.parseMaterial(materialJson));
+        require(typed && typed->map, "MaterialLoader did not expose the readiness test texture");
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        material.set("map", nativeTexture(typed->map));
+        const auto scene = textureScene(material);
+        auto image = loaded.get("image");
+        const auto ranges = loaded.get("updateRanges");
+        const auto callbacks = trackUpdates(loaded);
+        draw(scene, red, "Typed MaterialLoader texture before a skipped update");
+        require(callbacks.get("calls").strictEquals(1), "The first ready loader image invokes onUpdate");
+
+        const auto skipUpdate = [&](bool missing, RGB oldColor, RGB newColor, int warningIndex) {
+            setTexel(bytes, 0, newColor);
+            call(loaded, "addUpdateRange", {0, 4});
+            const auto range = ranges.get("0");
+            const auto beforeUploads = backend.getInfo().textureUploads;
+            const auto beforeCallbacks = callbacks.get("calls").toNumber();
+            if (missing) loaded.set("image", JSValue{});
+            else image.set("complete", false);
+            loaded.set("needsUpdate", true);
+            const auto skippedVersion = loaded.get("version");
+            draw(scene, oldColor, missing ? "Undefined image keeps the previous pixels" :
+                                           "Incomplete image keeps the previous pixels");
+            require(warnings.get("length").strictEquals(warningIndex + 1) &&
+                        warnings.get(JSValue(warningIndex)).strictEquals(missing ? undefinedWarning : incompleteWarning),
+                    "A skipped loader image emits its readiness warning once");
+
+            if (missing) loaded.set("image", image);
+            else image.set("complete", true);
+            require(loaded.get("version").sameValue(skippedVersion), "Assigning the image does not increment version");
+            draw(scene, oldColor, "A valid image at the same skipped version stays cached");
+            require(backend.getInfo().textureUploads == beforeUploads &&
+                        callbacks.get("calls").strictEquals(beforeCallbacks) &&
+                        warnings.get("length").strictEquals(warningIndex + 1) &&
+                        loaded.get("updateRanges").sameValue(ranges) && ranges.get("length").strictEquals(1) &&
+                        ranges.get("0").sameValue(range),
+                    "Skipped and cached draws leave uploads, onUpdate, and the pending range intact");
+
+            loaded.set("needsUpdate", true);
+            draw(scene, newColor, "A new version uploads the now ready loader image");
+            require(backend.getInfo().textureUploads == beforeUploads + 1 &&
+                        callbacks.get("calls").strictEquals(beforeCallbacks + 1) &&
+                        warnings.get("length").strictEquals(warningIndex + 1) &&
+                        loaded.get("updateRanges").sameValue(ranges) && ranges.get("length").strictEquals(0),
+                    "The ready version uploads once, clears the range in place and invokes onUpdate once");
+        };
+        skipUpdate(true, red, blue, 0);
+        skipUpdate(false, blue, magenta, 1);
+
+        auto missing = nativeDataTextureConstructor().construct({makeData(red), 1, 1});
+        const auto missingScene = sampleTexture(missing);
+        const auto missingImage = missing.get("image");
+        const auto missingCallbacks = trackUpdates(missing);
+        call(missing, "addUpdateRange", {0, 4});
+        missing.set("image", JSValue{});
+        missing.set("needsUpdate", true);
+        const auto missingVersion = missing.get("version");
+        const auto beforeMissing = backend.getInfo().textureUploads;
+        expectTypeError(missingScene, "A fresh positive version without an image fails during size tracking", "reading 'width'");
+        require(warnings.get("length").strictEquals(3) && warnings.get("2").strictEquals(undefinedWarning) &&
+                    backend.getInfo().textureUploads == beforeMissing && missingCallbacks.get("calls").strictEquals(0) &&
+                    missing.get("updateRanges").get("length").strictEquals(1),
+                "A first undefined image warns, skips upload and onUpdate, and retains its range");
+        missing.set("image", missingImage);
+        draw(missingScene, red, "Replacing a fresh missing image uploads at the same version");
+        require(missing.get("version").sameValue(missingVersion) && backend.getInfo().textureUploads == beforeMissing + 1 &&
+                    missingCallbacks.get("calls").strictEquals(1) && warnings.get("length").strictEquals(3),
+                "Retry after a missing image uploads once and invokes onUpdate without a version increment");
+
+        auto incomplete = nativeDataTextureConstructor().construct({makeData(blue), 1, 1});
+        const auto incompleteScene = sampleTexture(incomplete);
+        auto incompleteImage = incomplete.get("image");
+        const auto incompleteCallbacks = trackUpdates(incomplete);
+        call(incomplete, "addUpdateRange", {0, 4});
+        incompleteImage.set("complete", false);
+        incomplete.set("needsUpdate", true);
+        const auto incompleteVersion = incomplete.get("version");
+        const auto beforeIncomplete = backend.getInfo().textureUploads;
+        expectTypeError(incompleteScene, "A fresh incomplete image has no GPU binding", "reading 'mipLevelCount'");
+        require(warnings.get("length").strictEquals(4) && warnings.get("3").strictEquals(incompleteWarning),
+                "A first incomplete image warns before binding fails");
+        incompleteImage.set("complete", true);
+        require(incomplete.get("version").sameValue(incompleteVersion), "Completing the image does not increment version");
+        expectTypeError(incompleteScene, "The cached incomplete version still has no GPU binding", "reading 'mipLevelCount'");
+        require(warnings.get("length").strictEquals(4) && backend.getInfo().textureUploads == beforeIncomplete &&
+                    incompleteCallbacks.get("calls").strictEquals(0) && incomplete.get("updateRanges").get("length").strictEquals(1),
+                "The incomplete version warns once, skips upload and onUpdate, and retains its range");
+        incomplete.set("needsUpdate", true);
+        draw(incompleteScene, blue, "An incremented version uploads the completed image");
+        require(backend.getInfo().textureUploads == beforeIncomplete + 1 && incompleteCallbacks.get("calls").strictEquals(1) &&
+                    warnings.get("length").strictEquals(4),
+                "Recovery from an incomplete version uploads once and invokes onUpdate");
+
+        auto nullable = nativeDataTextureConstructor().construct({makeData(blue), 1, 1});
+        const auto nullScene = sampleTexture(nullable);
+        const auto nullImage = nullable.get("image");
+        const auto nullCallbacks = trackUpdates(nullable);
+        call(nullable, "addUpdateRange", {0, 4});
+        nullable.set("image", JSValue(nullptr));
+        nullable.set("needsUpdate", true);
+        const auto nullVersion = nullable.get("version");
+        const auto beforeNull = backend.getInfo().textureUploads;
+        expectTypeError(nullScene, "Null image throws before a positive version is cached");
+        require(warnings.get("length").strictEquals(4) && backend.getInfo().textureUploads == beforeNull &&
+                    nullCallbacks.get("calls").strictEquals(0) && nullable.get("updateRanges").get("length").strictEquals(1),
+                "Null image skips warnings, uploads and onUpdate, and leaves the range intact");
+        nullable.set("image", nullImage);
+        draw(nullScene, blue, "A valid replacement for null can upload at the same version");
+        require(nullable.get("version").sameValue(nullVersion) && backend.getInfo().textureUploads == beforeNull + 1 &&
+                    nullCallbacks.get("calls").strictEquals(1),
+                "Retry after null uploads and invokes onUpdate without a version increment");
+
+        auto uninitialized = nativeDataTextureConstructor().construct({makeData(red), 1, 1});
+        uninitialized.set("image", JSValue{});
+        const auto uninitializedScene = sampleTexture(uninitialized);
+        const auto uninitializedCallbacks = trackUpdates(uninitialized);
+        call(uninitialized, "addUpdateRange", {0, 4});
+        const auto beforeUninitialized = backend.getInfo().textureUploads;
+        expectTypeError(uninitializedScene, "A first version zero draw without an image fails during size tracking", "reading 'width'");
+        draw(uninitializedScene, black, "Retrying version zero without an image samples the cached placeholder");
+        expectPixel(backend.readPixels(), 0, green, "An uncovered pixel distinguishes the clear from the cached placeholder");
+        require(uninitialized.get("version").strictEquals(0) && uninitialized.get("image").isUndefined() &&
+                    warnings.get("length").strictEquals(4) && backend.getInfo().textureUploads == beforeUninitialized &&
+                    uninitializedCallbacks.get("calls").strictEquals(0) && uninitialized.get("updateRanges").get("length").strictEquals(1),
+                "The version zero retry retains the range and skips readiness warnings, uploads and onUpdate");
+
+        auto placeholder = nativeDataTextureConstructor().construct({makeData(red), 1, 1});
+        const auto placeholderScene = sampleTexture(placeholder);
+        const auto placeholderCallbacks = trackUpdates(placeholder);
+        const auto beforePlaceholder = backend.getInfo().textureUploads;
+        require(placeholder.get("version").strictEquals(0), "The default image requires a version zero texture");
+        draw(placeholderScene, black, "A version zero texture samples the default image");
+        expectPixel(backend.readPixels(), 0, green, "An uncovered pixel distinguishes the clear from the default image");
+        placeholder.set("image", JSValue{});
+        placeholder.set("needsUpdate", true);
+        draw(placeholderScene, black, "A missing image keeps the existing default binding");
+        require(warnings.get("length").strictEquals(5) && warnings.get("4").strictEquals(undefinedWarning) &&
+                    backend.getInfo().textureUploads == beforePlaceholder && placeholderCallbacks.get("calls").strictEquals(0),
+                "The version zero placeholder remains usable without uploading the missing image or invoking onUpdate");
+
+        auto measured = nativeDataTextureConstructor().construct({makeData(red), 1, 1});
+        const auto measuredScene = sampleTexture(measured);
+        const auto measuredCallbacks = trackUpdates(measured);
+        measured.set("needsUpdate", true);
+        draw(measuredScene, red, "The image is uploaded before a dimension getter fails");
+
+        auto incompleteImageWithThrowingWidth = JSValue::object();
+        const auto widthError = JSValue::object();
+        JSPropertyDescriptor widthGetter;
+        widthGetter.getter = JSValue::function(
+            +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+                throw JSThrownValue(captures.at(0));
+            }, {widthError});
+        incompleteImageWithThrowingWidth.defineProperty("width", widthGetter);
+        auto imageReads = JSValue::object();
+        imageReads.set("complete", 0);
+        JSPropertyDescriptor completeGetter;
+        completeGetter.getter = JSValue::function(
+            +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+                auto reads = captures.at(0);
+                reads.set("complete", reads.get("complete").toNumber() + 1);
+                return false;
+            }, {imageReads});
+        incompleteImageWithThrowingWidth.defineProperty("complete", completeGetter);
+        const auto beforeWidthWarnings = warnings.get("length");
+        const auto beforeWidthUploads = backend.getInfo().textureUploads;
+        const auto measuredRanges = measured.get("updateRanges");
+        call(measured, "addUpdateRange", {0, 4});
+        const auto measuredRange = measuredRanges.get("0");
+        measured.set("image", incompleteImageWithThrowingWidth);
+        measured.set("needsUpdate", true);
+        const auto measuredVersion = measured.get("version");
+        bool caughtWidthError = false;
+        try {
+            renderer.render(measuredScene, camera);
+        } catch (const JSThrownValue& error) {
+            require(error.value.sameValue(widthError), "The original width getter error propagates unchanged");
+            caughtWidthError = true;
+        }
+        require(caughtWidthError, "The width getter throws before the incomplete image check");
+        expectPixel(backend.readPixels(), size / 2, red, "A failed dimension read retains the previous pixels");
+        require(imageReads.get("complete").strictEquals(0) && warnings.get("length").sameValue(beforeWidthWarnings) &&
+                    backend.getInfo().textureUploads == beforeWidthUploads && measuredCallbacks.get("calls").strictEquals(1) &&
+                    measured.get("updateRanges").sameValue(measuredRanges) && measuredRanges.get("length").strictEquals(1) &&
+                    measuredRanges.get("0").sameValue(measuredRange),
+                "A failed dimension read skips readiness, upload and onUpdate and retains the original range");
+
+        auto replacementImage = JSValue::object();
+        replacementImage.set("width", 1);
+        replacementImage.set("height", 1);
+        replacementImage.set("data", makeData(blue));
+        measured.set("image", replacementImage);
+        draw(measuredScene, blue, "A valid replacement uploads after a dimension error at the same version");
+        require(measured.get("version").sameValue(measuredVersion) && warnings.get("length").sameValue(beforeWidthWarnings) &&
+                    backend.getInfo().textureUploads == beforeWidthUploads + 1 && measuredCallbacks.get("calls").strictEquals(2) &&
+                    measuredRanges.get("length").strictEquals(0),
+                "The same version retry uploads once, clears its range and invokes onUpdate");
+
+        auto markedDuringMeasurement = nativeDataTextureConstructor().construct({makeData(yellow), 1, 1});
+        const auto markedScene = sampleTexture(markedDuringMeasurement);
+        const auto markedCallbacks = trackUpdates(markedDuringMeasurement);
+        auto markedImage = markedDuringMeasurement.get("image");
+        JSPropertyDescriptor widthMarksUpdate;
+        widthMarksUpdate.getter = JSValue::function(
+            +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+                auto texture = captures.at(0);
+                if (texture.get("version").strictEquals(0)) texture.set("needsUpdate", true);
+                return 1;
+            }, {markedDuringMeasurement});
+        markedImage.defineProperty("width", widthMarksUpdate);
+        call(markedDuringMeasurement, "addUpdateRange", {0, 4});
+        const auto beforeMarkedUploads = backend.getInfo().textureUploads;
+        require(markedDuringMeasurement.get("version").strictEquals(0),
+                "The first size read starts with a version zero texture");
+        draw(markedScene, yellow, "A size getter that marks a texture for update uploads in the first draw");
+        require(markedDuringMeasurement.get("version").strictEquals(1) &&
+                    backend.getInfo().textureUploads == beforeMarkedUploads + 1 && markedCallbacks.get("calls").strictEquals(1),
+                "The first draw uploads the version set by the size getter and invokes onUpdate once");
+        draw(markedScene, yellow, "The next draw uses the cached version set by the size getter");
+        require(backend.getInfo().textureUploads == beforeMarkedUploads + 1 && markedCallbacks.get("calls").strictEquals(1),
+                "The cached version skips a second upload and onUpdate");
+    } catch (...) {
+        ThreeUtils::setConsoleFunction(previousConsole);
+        throw;
+    }
+    ThreeUtils::setConsoleFunction(previousConsole);
+    for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
+}
+
 void runTextureMap(WebGPURenderer& renderer, const JSValue& camera) {
     const auto bytes = nativeGlobalBinding("Uint8Array").construct({16});
     setTexel(bytes, 0, red);
@@ -4283,6 +4592,7 @@ int main(int argc, char** argv) {
         bool overrideMaterial = false;
         bool textureFilterChange = false;
         bool sharedLoaderTexture = false;
+        bool textureImageReadiness = false;
         bool deferredAutoClear = false;
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
         bool displayAddons = false;
@@ -4298,6 +4608,7 @@ int main(int argc, char** argv) {
             else if (option == "--override-material") overrideMaterial = true;
             else if (option == "--texture-filter-change") textureFilterChange = true;
             else if (option == "--shared-loader-texture") sharedLoaderTexture = true;
+            else if (option == "--texture-image-readiness") textureImageReadiness = true;
             else if (option == "--deferred-auto-clear") deferredAutoClear = true;
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
             else if (option == "--display-addons") displayAddons = true;
@@ -4334,6 +4645,11 @@ int main(int argc, char** argv) {
             std::cout << "Shared Vulkan backend loader texture pixels passed\n";
             return 0;
         }
+        if (textureImageReadiness) {
+            runTextureImageReadiness(validation);
+            std::cout << "Texture image readiness Vulkan pixels passed\n";
+            return 0;
+        }
         if (deferredAutoClear) {
             runDeferredAutoClear(validation);
             std::cout << "Deferred auto-clear Vulkan pixels passed\n";
@@ -4362,6 +4678,7 @@ int main(int argc, char** argv) {
         runRenderObjectFunction(validation);
         runOverrideMaterial(validation);
         runSharedLoaderTexture(validation);
+        runTextureImageReadiness(validation);
         runDeferredAutoClear(validation);
         run(validation);
         std::cout << "Native TSL Vulkan draw scenarios passed\n";

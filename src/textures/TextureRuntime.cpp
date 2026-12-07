@@ -59,6 +59,7 @@ JSValue sourceMethod(const JSValue& receiver, const Args& args, const Args& capt
     if (name == "set needsUpdate") { if (arg(args, 0).strictEquals(true)) self.set("version", self.get("version").toNumber() + 1); return {}; }
     if (name == "getSize") {
         const auto target = arg(args, 0), data = self.get("data"); const auto fn = target.get("set");
+        if (data.isUndefined()) throw JSTypeError("Cannot read properties of undefined (reading 'width')");
         Args size; if (data.isNull()) size = {0, 0, 0};
         else for (const auto* key : {"width", "height", "depth"}) { const auto value = data.get(key); size.push_back(value.toBoolean() ? value : JSValue(0)); }
         fn.call(target, size); return target;

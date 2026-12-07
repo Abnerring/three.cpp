@@ -13,6 +13,7 @@
 
 #include "renderers/VulkanRenderer.h"
 #include "renderers/WebGLRendererScene.h"
+#include "renderers/common/Info.h"
 #include "renderers/webgl/WebGLBackground.h"
 #include "renderers/webgl/WebGLRenderLists.h"
 #include "renderers/webgl/WebGLRenderStates.h"

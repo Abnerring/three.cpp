@@ -197,7 +197,7 @@ struct NodeDataTexture {
     TextureRef image;
     std::array<Sampler, 2> samplers;
     JSValue depthImage, multisampleDepthImage;
-    double version = -1;
+    std::optional<double> version;
     bool placeholder = true;
     bool initialized = false;
 
@@ -1491,27 +1491,49 @@ TextureUpload nodeExternalImageUpload(const JSValue& image, const TextureConfig&
 
 TextureRef nodeDataTextureImage(const JSValue& texture, const std::shared_ptr<NodeDataTexture>& data) {
     auto& entry = *data;
-    const auto version = texture.get("version").toNumber();
-    if (entry.initialized && entry.image && entry.version == version) return entry.image;
-    const auto image = texture.get("image");
-    if (version <= 0 || image.isNull() || image.isUndefined() || image.get("complete").strictEquals(false)) {
-        if (!entry.image) {
-            const auto config = managedTextureFormat(nodeColorTextureFormat(texture));
-            auto& fallback = nodeDefaultImages[config.format];
-            if (!fallback) fallback = createTextureResource(config, {}, {}, false, false);
-            entry.image = fallback;
+    if (entry.initialized && entry.version == texture.get("version").toNumber()) return entry.image;
+    const auto finishUpdate = [&](bool requireCurrentBinding = false) -> TextureRef {
+        if (!entry.initialized) {
+            // Common Textures marks initialization before measuring memory and installing disposal.
+            // If measurement throws, the next attempt still needs to process this version.
+            entry.initialized = true;
+            const auto stats = nativeInfoConstructor().get("prototype");
+            stats.get("_getTextureMemorySize").call({}, {texture});
+            listenNodeDataTexture(texture, data);
         }
-        if (!entry.initialized) listenNodeDataTexture(texture, data);
-        entry.version = version;
-        return entry.image;
+        entry.version = texture.get("version").toNumber();
+        const auto current = findNodeDataTexture(texture);
+        if (requireCurrentBinding && (current == nodeDataTextures.end() || *current != data))
+            throw JSTypeError("Invalid value used as weak map key");
+        return current == nodeDataTextures.end() ? TextureRef{} : (*current)->image;
+    };
+    const auto size = VulkanNodeRender::getTextureSize(texture);
+    if (!(texture.get("version").toNumber() > 0)) {
+        const auto config = managedTextureFormat(nodeColorTextureFormat(texture));
+        auto& fallback = nodeDefaultImages[config.format];
+        if (!fallback) fallback = createTextureResource(config, {}, {}, false, false);
+        entry.image = fallback;
+        entry.placeholder = true;
+        return finishUpdate();
+    }
+    const auto image = texture.get("image");
+    // The warning comes before the version is committed or the first allocation is measured.
+    if (image.isUndefined()) {
+        ThreeUtils::warn({"Renderer: Texture marked for update but image is undefined."});
+        return finishUpdate();
+    }
+    if (image.isNull()) throw JSTypeError("Cannot read properties of null (reading 'complete')");
+    if (image.get("complete").strictEquals(false)) {
+        ThreeUtils::warn({"Renderer: Texture marked for update but image is incomplete."});
+        return finishUpdate();
     }
     const auto mipmaps = texture.get("mipmaps");
     const auto mipCount = nodeInputInteger(mipmaps.get("length"), "DataTexture mip count");
     const bool generate = texture.get("generateMipmaps").strictEquals(true);
     auto config = entry.placeholder ? managedTextureFormat(nodeColorTextureFormat(texture)) : entry.image->config;
     if (entry.placeholder) {
-        config.width = nodeTextureDimension(image.get("width"), maxTextureSize);
-        config.height = nodeTextureDimension(image.get("height"), maxTextureSize);
+        config.width = nodeTextureDimension(size.width, maxTextureSize);
+        config.height = nodeTextureDimension(size.height, maxTextureSize);
         const auto limit = std::uint32_t(std::floor(std::log2(std::max(config.width, config.height)))) + 1;
         if (mipCount > limit) throw std::out_of_range("Vulkan node DataTexture has too many mip levels");
         config.levels = mipCount ? mipCount : generate ? limit : 1;
@@ -1546,13 +1568,7 @@ TextureRef nodeDataTextureImage(const JSValue& texture, const std::shared_ptr<No
     if (ready) texture.get("clearUpdateRanges").call(texture);
     const auto onUpdate = texture.get("onUpdate");
     if (onUpdate.toBoolean()) onUpdate.call(texture, {texture});
-    // Common Textures installs its dispose listener after the first upload callback.
-    if (!entry.initialized) listenNodeDataTexture(texture, data);
-    const auto current = findNodeDataTexture(texture);
-    if (current == nodeDataTextures.end() || *current != data)
-        throw JSTypeError("Invalid value used as weak map key");
-    entry.version = texture.get("version").toNumber();
-    return entry.image;
+    return finishUpdate(true);
 }
 
 VkPipelineStageFlags nodeTextureShaderStages() const {
@@ -2048,6 +2064,7 @@ TextureRef nodeTextureBinding(const JSValue& value, VkDescriptorType kind,
                     throw std::invalid_argument("Sampling external Vulkan XR color attachments is unsupported");
             } else {
                 state.image = nodeDataTextureImage(texture, state.entry);
+                if (!state.image) throw JSTypeError("Cannot read properties of undefined (reading 'mipLevelCount')");
             }
             state.sampled = true;
         }
