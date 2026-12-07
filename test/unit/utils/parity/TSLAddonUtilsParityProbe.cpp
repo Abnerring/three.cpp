@@ -23,6 +23,7 @@
 #include "tsl/display/hashBlur.h"
 #include "tsl/display/lensDirt.h"
 #include "tsl/display/radialBlur.h"
+#include "tsl/display/FilmNode.h"
 #include "tsl/display/TransitionNode.h"
 #include "tsl/utils/GroundedSkybox.h"
 #include "tsl/utils/Raymarching.h"
@@ -688,6 +689,60 @@ JSValue displayEffect(const std::string& kind, const JSValue& mode) {
     return Graph(true)(out);
 }
 
+JSValue filmEffect(const JSValue& mode) {
+    const auto module = nativeFilmNodeModule();
+    if (module.ownPropertyNames() != std::vector<std::string>{"default", "film"})
+        throw std::runtime_error("Unexpected FilmNode exports");
+    const auto ctor = nativeFilmNodeConstructor();
+    const auto factory = nativeFilmNodeBinding("film");
+    const auto input = node("vec4", {.18, .39, .74, .61});
+    const auto intensity = node("float", {.375});
+    const auto uv = node("vec2", {.25, .875});
+    const bool defaults = mode.strictEquals("default");
+    const bool raw = mode.strictEquals("raw");
+    const bool numeric = mode.strictEquals("numeric");
+    const bool changed = mode.strictEquals("changed");
+    Args args{input, intensity, uv};
+    if (defaults) args.resize(1);
+    if (raw) args = {input, JSValue(), false};
+    if (numeric) args[1] = 0.0;
+    auto effect = raw || mode.strictEquals("nodes") ? ctor.construct(args) : factory.call({}, args);
+    const auto out = JSValue::object();
+    const auto setup = effect.get("setup");
+    own(out, "classInfo", array({ctor.get("type"), ctor.get("length"), factory.get("length"), setup.get("length"),
+        effect.instanceOf(ctor), effect.instanceOf(nativeNodeConstructor()), effect.get("nodeType")}));
+    own(out, "properties", array({effect.get("inputNode"), effect.get("intensityNode"), effect.get("uvNode")}));
+    own(out, "identity", array({effect.get("inputNode").sameValue(input), effect.get("intensityNode").sameValue(intensity),
+        effect.get("uvNode").sameValue(uv)}));
+
+    const auto reads = JSValue::array();
+    auto values = JSValue::object();
+    if (changed) {
+        for (const auto* key : {"inputNode", "intensityNode", "uvNode"}) {
+            own(values, key, effect.get(key));
+            JSPropertyDescriptor desc;
+            desc.configurable = true;
+            desc.getter = JSValue::function([](const JSValue&, const Args&, const Args& captures) {
+                push(captures[0], captures[2]);
+                return captures[1].get(captures[2]);
+            }, {reads, values, key}, "", 0);
+            effect.defineProperty(key, desc);
+        }
+    }
+    const auto invocation = setup.call(effect);
+    if (changed) {
+        values.set("inputNode", node("vec4", {.62, .23, .48, .19}));
+        values.set("intensityNode", node("float", {.875}));
+        values.set("uvNode", node("vec2", {.5, .375}));
+    }
+    const auto shader = invocation.get("node").get("shaderNode");
+    own(out, "invocation", invocation);
+    own(out, "result", stacked([&] { return invoke(shader, "jsFunc")(); }));
+    own(out, "reads", reads);
+    if (changed) own(out, "argumentsAfterSetup", values);
+    return Graph(true)(out);
+}
+
 JSValue transitionEffect(const JSValue& mode) {
     const auto module = nativeTransitionNodeModule();
     if (module.ownPropertyNames() != std::vector<std::string>{"default", "transition"})
@@ -798,6 +853,7 @@ JSValue evaluate(const JSValue& request) {
     if (kind.strictEquals("chromaticAberration")) return chromaticAberrationEffect(mode);
     if (kind.strictEquals("sobel")) return sobelEffect(mode);
     if (kind.strictEquals("sharpen")) return sharpenEffect(mode);
+    if (kind.strictEquals("film")) return filmEffect(mode);
     if (kind.strictEquals("transition")) return transitionEffect(mode);
     if (kind.strictEquals("circle") || kind.strictEquals("motionBlur") || kind.strictEquals("lensDirt") ||
         kind.strictEquals("hashBlur") || kind.strictEquals("boxBlur") || kind.strictEquals("radialBlur"))

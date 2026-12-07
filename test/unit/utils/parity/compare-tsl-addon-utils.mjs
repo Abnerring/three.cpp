@@ -28,6 +28,8 @@ const sobelModule = await load('examples/jsm/tsl/display/SobelOperatorNode.js');
 assert.deepEqual(Object.keys(sobelModule), ['default', 'sobel']);
 const sharpenModule = await load('examples/jsm/tsl/display/SharpenNode.js');
 assert.deepEqual(Object.keys(sharpenModule), ['default', 'sharpen']);
+const films = await load('examples/jsm/tsl/display/FilmNode.js');
+assert.deepEqual(Object.keys(films), ['default', 'film']);
 const transitions = await load('examples/jsm/tsl/display/TransitionNode.js');
 assert.deepEqual(Object.keys(transitions), ['default', 'transition']);
 const displays = {};
@@ -394,6 +396,48 @@ function displayEffect(kind, mode) {
     return graph(output, true);
 }
 
+function filmEffect(mode) {
+    const {default: FilmNode, film} = films;
+    const input = tsl.vec4(.18, .39, .74, .61);
+    const intensity = tsl.float(.375);
+    const uv = tsl.vec2(.25, .875);
+    const defaults = mode === 'default';
+    const raw = mode === 'raw';
+    const numeric = mode === 'numeric';
+    const changed = mode === 'changed';
+    let args = [input, intensity, uv];
+    if (defaults) args.length = 1;
+    if (raw) args = [input, undefined, false];
+    if (numeric) args[1] = 0;
+    const effect = raw || mode === 'nodes' ? new FilmNode(...args) : film(...args);
+    const out = {
+        classInfo: [FilmNode.type, FilmNode.length, film.length, effect.setup.length,
+            effect instanceof FilmNode, effect instanceof Node, effect.nodeType],
+        properties: [effect.inputNode, effect.intensityNode, effect.uvNode],
+        identity: [effect.inputNode === input, effect.intensityNode === intensity, effect.uvNode === uv]
+    };
+    const reads = [];
+    const values = {};
+    if (changed) {
+        for (const key of ['inputNode', 'intensityNode', 'uvNode']) {
+            values[key] = effect[key];
+            Object.defineProperty(effect, key, { get() { reads.push(key); return values[key]; } });
+        }
+    }
+    const invocation = effect.setup();
+    if (changed) {
+        values.inputNode = tsl.vec4(.62, .23, .48, .19);
+        values.intensityNode = tsl.float(.875);
+        values.uvNode = tsl.vec2(.5, .375);
+    }
+    const shader = invocation.node.shaderNode;
+    out.invocation = invocation;
+    out.result = stacked(() => shader.jsFunc());
+    out.reads = reads;
+    if (changed) out.argumentsAfterSetup = values;
+    return graph(out, true);
+}
+
 function transitionEffect(mode) {
     const {default: TransitionNode, transition} = transitions;
     const coordA = tsl.vec2(.125, .875), coordMask = tsl.vec2(.3, .65);
@@ -522,6 +566,7 @@ function evaluate({ kind, mode }) {
     case 'chromaticAberration': return chromaticAberrationEffect(mode);
     case 'sobel': return sobelEffect(mode);
     case 'sharpen': return sharpenEffect(mode);
+    case 'film': return filmEffect(mode);
     case 'transition': return transitionEffect(mode);
     case 'circle': case 'motionBlur': case 'lensDirt': case 'hashBlur': case 'boxBlur': case 'radialBlur': return displayEffect(kind, mode);
     default: throw new Error('Unknown TSL addon scenario');
@@ -543,6 +588,7 @@ const cases = [
     ...['default', 'nodes', 'zero', 'converted', 'changed'].map(mode => ({kind: 'sharpen', mode})),
     ...['hashBlur', 'boxBlur', 'radialBlur'].flatMap(kind =>
         ['default', 'explicit', 'premultiplied', 'zero', 'converted'].map(mode => ({ kind, mode }))),
+    ...['default', 'nodes', 'raw', 'numeric', 'changed'].map(mode => ({kind: 'film', mode})),
     ...['nodes', 'numeric', 'converted', 'changed', 'omitted'].map(mode => ({kind: 'transition', mode}))
 ];
 function normalizeLayoutNames(graphs) {

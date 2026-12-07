@@ -1,3 +1,7 @@
+# 2026-12-08 TSL FilmNode
+
+胶片颗粒节点已接入 `threecpp::addons`。69 个固定版差分场景和 Windows Vulkan 的 8 帧像素对照通过。自有扩展中还剩 236 个缺对应 C++ 文件，见 `docs/NEXT-STEPS.md` 与 `docs/VALIDATION.md`。
+
 # 2026-12-08 现代 Vulkan 共享纹理与顶点上传
 
 兼容配置的共享纹理更新保留 `VkImage`，已准备的两笔绘制都采到新像素。普通共享顶点属性和同一交错缓冲的视图沿用当轮已上传内容，下次渲染再上传新版本。固定版 WebGPU 像素及相关 Windows Vulkan 同步验证通过。覆盖范围见 `docs/VALIDATION.md`。

@@ -61,6 +61,7 @@
 #include "tsl/display/RGBShiftNode.h"
 #include "tsl/display/SharpenNode.h"
 #include "tsl/display/SobelOperatorNode.h"
+#include "tsl/display/FilmNode.h"
 #include "tsl/display/TransitionNode.h"
 #include "tsl/display/MotionBlur.h"
 #include "tsl/display/Shape.h"
@@ -1268,6 +1269,62 @@ void runDisplayAddons(bool validation) {
                 }
             }
         }
+        renderer.setRenderTarget(nullptr);
+        call(target, "dispose");
+    }
+
+    {
+        constexpr unsigned extent = 16;
+        auto options = JSValue::object();
+        options.set("colorSpace", LinearSRGBColorSpace);
+        const auto target = nativeRenderTargetConstructor().construct({extent, extent, options});
+        const auto film = nativeFilmNodeBinding("film");
+        const auto input = vec4.call({}, {48.0 / 255, 96.0 / 255, 112.0 / 255, 83.0 / 255});
+        const auto coordinate = nativeTSLBaseBinding("vec2").call({}, {.75, .75});
+        auto frame = renderer.object().get("_nodes").get("nodeFrame");
+        require(frame.isObject(), "FilmNode needs the renderer's actual node frame");
+        renderer.setRenderTarget(target);
+
+        const auto makeScene = [&](const JSValue& strength, const JSValue& uv) {
+            auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+            material.set("blending", NoBlending);
+            material.set("fragmentNode", film.call({}, {input, strength, uv}));
+            return textureScene(material);
+        };
+        using RGBA = std::array<std::uint8_t, 4>;
+        const auto sample = [&](const JSValue& scene, double time, const RGBA& expected, const char* label) {
+            frame.set("time", time);
+            frame.set("frameId", frame.get("frameId").toNumber() + 1);
+            renderer.render(scene, camera);
+            const auto pixels = await(renderer.readRenderTargetPixelsAsync(target, 0, 0, extent, extent));
+            for (const auto x : {4u, 11u}) {
+                const auto offset = (8u * extent + x) * 4;
+                for (unsigned channel = 0; channel < expected.size(); ++channel) {
+                    const auto actual = pixels.get(JSValue(offset + channel)).toNumber();
+                    if (std::abs(actual - expected[channel]) > (channel == 3 ? 0 : 1)) {
+                        throw std::runtime_error(std::string(label) + " at x=" + std::to_string(x) + " channel " +
+                                                 std::to_string(channel) + " expected " + std::to_string(expected[channel]) +
+                                                 ", got " + std::to_string(actual));
+                    }
+                }
+            }
+        };
+        const auto fractional = makeScene(.375, coordinate);
+        const auto full = makeScene(nullptr, coordinate);
+        // RGBA readback from fixed three.js 11738a9d WebGPU with a linear render target.
+        sample(makeScene(0, coordinate), .25, {48, 96, 112, 83}, "Zero film intensity");
+        sample(fractional, .25, {50, 100, 116, 83}, "Fractional film intensity");
+        sample(fractional, .5, {63, 125, 146, 83}, "Film updates the timer on the same material");
+        sample(fractional, 1.25, {50, 100, 116, 83}, "Film wraps the animated UV");
+        sample(full, .25, {53, 106, 123, 83}, "Default film intensity");
+        sample(full, .5, {87, 175, 204, 83}, "Default film intensity after timer update");
+        // Supply exactly representable mesh UVs so sin-based grain does not amplify interpolation differences.
+        const auto defaultUV = makeScene(nullptr, {});
+        const auto mesh = defaultUV.get("children").get("0");
+        const auto attribute = call(mesh.get("geometry"), "getAttribute", {"uv"});
+        for (unsigned i = 0; i < attribute.get("count").toNumber(); ++i) call(attribute, "setXY", {i, .75, .75});
+        sample(defaultUV, .25, {53, 106, 123, 83}, "Film default mesh UV wraps with time");
+        sample(defaultUV, .5, {87, 175, 204, 83}, "Film reads the default mesh UV attribute");
         renderer.setRenderTarget(nullptr);
         call(target, "dispose");
     }
