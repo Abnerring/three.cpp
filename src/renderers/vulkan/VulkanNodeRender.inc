@@ -173,7 +173,7 @@ TextureRef nodeGraphicsTexture(const JSValue& texture) {
         throw std::invalid_argument("Node Vulkan texture binding requires a native texture");
     auto typed = std::static_pointer_cast<Texture>(texture.hostPayload("three.Texture"));
     std::shared_ptr<TextureEntry> binding;
-    return updateTexture(typed, binding, currentCommonRenderer);
+    return updateTexture(typed, binding, currentCommonRenderer, TextureUploadPath::Common);
 }
 
 struct NodeDataTexture {

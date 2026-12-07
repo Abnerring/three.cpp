@@ -3,6 +3,7 @@
 #include "core/BufferAttribute.h"
 #include "core/JSGlobal.h"
 #include "core/JSPromise.h"
+#include "core/NativeObject.h"
 #include "core/RenderTarget.h"
 #include "core/RenderTarget3D.h"
 #include "geometries/PlaneGeometry.h"
@@ -37,7 +38,9 @@
 #include "renderers/vulkan/VulkanNodeRender.h"
 #include "renderers/webgpu/WebGPURenderer.h"
 #include "scenes/Scene.h"
+#include "loaders/DataTextureLoader.h"
 #include "loaders/ImageBitmapLoader.h"
+#include "loaders/MaterialLoader.h"
 #include "loaders/TextureLoader.h"
 #include "textures/Texture.h"
 #include "textures/DataTexture.h"
@@ -1125,6 +1128,83 @@ void runDecodedTextures(WebGPURenderer& renderer, const JSValue& camera) {
         map.set("premultiplyAlpha", true);
         checkImage(map, {0,60,170}, {80,40,85}, "Bitmap and texture transforms compose");
     }
+}
+
+void runSharedLoaderTexture(bool validation) {
+    VulkanRenderer backend({size, size, validation});
+    backend.srgbOutput = false;
+    backend.object().set("outputColorSpace", LinearSRGBColorSpace);
+    WebGPURenderer common(backend);
+    common.object().set("outputColorSpace", LinearSRGBColorSpace);
+    await(common.init());
+    require(!validation || backend.getInfo().validationEnabled, "Khronos validation is inactive");
+
+    const auto bytes = nativeGlobalBinding("Uint8Array").construct({8});
+    setTexel(bytes, 0, red);
+    setTexel(bytes, 1, red);
+    auto parsed = JSValue::object();
+    parsed.set("data", bytes);
+    parsed.set("width", 2);
+    parsed.set("height", 1);
+    DataTextureLoader loader;
+    auto facade = loader.object();
+    facade.set("parse", JSValue::function(
+        +[](const JSValue&, const Args&, const Args& captures) -> JSValue { return captures.at(0); }, {parsed}));
+    auto loaded = loader.createDataTexture(bytes.get("buffer"));
+
+    auto textures = JSValue::object();
+    textures.set("loaded", loaded);
+    auto materialJson = JSValue::object();
+    materialJson.set("type", "MeshBasicMaterial");
+    materialJson.set("map", "loaded");
+    MaterialLoader materials;
+    materials.setTextures(textures);
+    const auto material = std::dynamic_pointer_cast<MeshBasicMaterial>(materials.parseMaterial(materialJson));
+    require(material && material->map, "MaterialLoader did not expose the typed loader texture");
+
+    Scene legacyScene;
+    legacyScene.add(std::make_shared<Mesh>(std::make_shared<PlaneGeometry>(1.8, 1.8), material));
+    OrthographicCamera legacyCamera(-1, 1, 1, -1, .1, 10);
+    legacyCamera.position.z = 3;
+
+    auto nodeMaterial = nativeMeshBasicNodeMaterialConstructor().construct();
+    nodeMaterial.set("map", nativeTexture(material->map));
+    const auto geometry = nativePlaneGeometryConstructor().construct({1.8, 1.8});
+    const auto commonScene = nativeSceneConstructor().construct();
+    call(commonScene, "add", {nativeMeshConstructor().construct({geometry, nodeMaterial})});
+    const auto commonCamera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+    auto commonPosition = commonCamera.get("position");
+    commonPosition.set("z", 3);
+
+    const auto checkPixels = [&](RGB left, RGB right, const char* sample) {
+        const auto pixels = backend.readPixels();
+        expectPixel(pixels, size / 4, left, sample);
+        expectPixel(pixels, 3 * size / 4, right, sample);
+    };
+    const auto edit = [&](RGB left, RGB right) {
+        setTexel(bytes, 0, left);
+        setTexel(bytes, 1, right);
+        call(loaded, "addUpdateRange", {0, 4});
+        loaded.set("needsUpdate", true);
+    };
+
+    backend.render(legacyScene, legacyCamera);
+    checkPixels(red, red, "Legacy typed loader seed");
+    common.render(commonScene, commonCamera);
+    checkPixels(red, red, "Common typed loader seed");
+
+    edit(green, blue);
+    backend.render(legacyScene, legacyCamera);
+    checkPixels(green, red, "Legacy partial upload before common");
+    common.render(commonScene, commonCamera);
+    checkPixels(green, blue, "Common full upload after legacy");
+
+    edit(magenta, yellow);
+    common.render(commonScene, commonCamera);
+    checkPixels(magenta, yellow, "Common full upload before legacy");
+    backend.render(legacyScene, legacyCamera);
+    checkPixels(magenta, red, "Legacy partial upload after common");
+    for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }
 
 void runTextureMap(WebGPURenderer& renderer, const JSValue& camera) {
@@ -3913,6 +3993,7 @@ int main(int argc, char** argv) {
         bool renderObjectFunction = false;
         bool overrideMaterial = false;
         bool textureFilterChange = false;
+        bool sharedLoaderTexture = false;
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
         bool displayAddons = false;
         bool clusteredLights = false;
@@ -3926,6 +4007,7 @@ int main(int argc, char** argv) {
             else if (option == "--render-object-function") renderObjectFunction = true;
             else if (option == "--override-material") overrideMaterial = true;
             else if (option == "--texture-filter-change") textureFilterChange = true;
+            else if (option == "--shared-loader-texture") sharedLoaderTexture = true;
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
             else if (option == "--display-addons") displayAddons = true;
             else if (option == "--clustered-lights") clusteredLights = true;
@@ -3956,6 +4038,11 @@ int main(int argc, char** argv) {
             return 0;
         }
 #endif
+        if (sharedLoaderTexture) {
+            runSharedLoaderTexture(validation);
+            std::cout << "Shared Vulkan backend loader texture pixels passed\n";
+            return 0;
+        }
         if (textureFilterChange) {
             run(validation, true);
             std::cout << "Texture filter changes Vulkan pixels passed\n";
@@ -3978,6 +4065,7 @@ int main(int argc, char** argv) {
         }
         runRenderObjectFunction(validation);
         runOverrideMaterial(validation);
+        runSharedLoaderTexture(validation);
         run(validation);
         std::cout << "Native TSL Vulkan draw scenarios passed\n";
         return 0;

@@ -1,3 +1,9 @@
+# 2026-12-08 类型化材质的纹理更新范围与回调
+
+传统 Vulkan 入口使用 DataTextureLoader 返回的公开纹理。范围按上游的单行算法合并，部分上传通过公开的 `clearUpdateRanges()` 清空原数组。完成上传后先记录来源版本，再以公开纹理作为 `this` 和唯一参数执行 `onUpdate`，正常返回后记录回调可能修改过的纹理版本。缓存命中保留范围和回调状态。传统和现代入口共用 Vulkan 后端时，加载器纹理的上传缓存和来源缓存各自跟踪版本，两种绘制顺序均验证了传统入口的局部更新和现代入口的整图更新。
+
+固定版 three.js `11738a9d` 的 WebGL 命令探针记录了 15 个场景、44 步。Windows MSVC RelWithDebInfo 的 Khronos 同步验证通过 189 条传统纹理断言和 110 条目标纹理断言，现代纹理过滤、两入口共用后端、MaterialX 像素检查均通过。DataTextureLoader 的 9 组差分输入、核心纹理与材质的 17 个用例（512 条断言）、扩展加载器的 256 个用例（2,304 条断言）均通过。源文件审计为 1,251 个模块、0 个 AST 解析错误。
+
 # 2026-12-08 DataTextureLoader 与类型化材质
 
 `DataTextureLoader` 保留公开 `DataTexture` 的图像、mipmap 数组和像素视图。`MaterialLoader` 可把加载的纹理及其克隆绑定到类型化 C++ 材质。每份纹理保留独立身份，共享 `source` 的纹理复用同一份原生来源。Vulkan 上传时读取当前图像和 mipmap，覆盖设置 `needsUpdate` 后的数据替换、切换到相同版本的另一来源，以及切回原来源。`dispose()` 和直接派发 `dispose` 事件都释放 Vulkan 缓存，重新渲染时使用公开事件监听器修改后的像素。

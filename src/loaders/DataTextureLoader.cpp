@@ -75,6 +75,7 @@ class NumericDataTexture final : public DataTexture {
 public:
     explicit NumericDataTexture(const JSValue& managed) : managed_(managed) {}
 
+    const JSValue& publicValue() const { return managed_; }
     void synchronize() { synchronizeNumericTexture(*this, managed_); }
 
 private:
@@ -165,6 +166,11 @@ void DataTextureLoader::applyTexData(const std::shared_ptr<DataTexture>& texture
     if(defined("generateMipmaps"))texture->generateMipmaps=texData.get("generateMipmaps").toBoolean();
     texture->needsUpdate = true;
 }
+JSValue TextureRuntime::numericDataTextureValue(const Texture& texture) {
+    if (const auto* adapter = dynamic_cast<const NumericDataTexture*>(&texture)) return adapter->publicValue();
+    return {};
+}
+
 void TextureRuntime::refreshNumericDataTextureForUpload(Texture& texture) {
     if (auto* adapter = dynamic_cast<NumericDataTexture*>(&texture)) adapter->synchronize();
 }

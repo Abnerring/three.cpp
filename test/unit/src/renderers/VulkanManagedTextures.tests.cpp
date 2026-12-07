@@ -239,16 +239,14 @@ void loaderMipmaps(bool enabled) {
         "DataTextureLoader mip uploads finish without GL command errors");
     validation(renderer);
 }
-void loaderTextureInTypedMaterial(bool enabled) {
-    VulkanRenderer renderer({64, 64, enabled});
-    linear(renderer);
-
-    const auto parsed = solidMip(1, {255, 0, 0});
+JSValue loadTestDataTexture(const JSValue& parsed) {
     DataTextureLoader loader;
     auto facade = loader.object();
     facade.set("parse", JSValue::function(
         +[](const JSValue&, const Args&, const Args& captures) -> JSValue { return captures.at(0); }, {parsed}));
-    auto loaded = loader.createDataTexture(bytes({0}).get("buffer"));
+    return loader.createDataTexture(bytes({0}).get("buffer"));
+}
+std::shared_ptr<Mesh> meshWithLoadedDataTexture(const JSValue& loaded) {
     auto textures = JSValue::object();
     textures.set("loaded", loaded);
     auto materialJson = JSValue::object();
@@ -256,10 +254,15 @@ void loaderTextureInTypedMaterial(bool enabled) {
     materialJson.set("map", "loaded");
     MaterialLoader materials;
     materials.setTextures(textures);
-    const auto material = materials.parseMaterial(materialJson);
+    return std::make_shared<Mesh>(std::make_shared<PlaneGeometry>(1.8, 1.8), materials.parseMaterial(materialJson));
+}
+void loaderTextureInTypedMaterial(bool enabled) {
+    VulkanRenderer renderer({64, 64, enabled});
+    linear(renderer);
 
+    auto loaded = loadTestDataTexture(solidMip(1, {255, 0, 0}));
     Scene scene;
-    scene.add(std::make_shared<Mesh>(std::make_shared<PlaneGeometry>(1.8, 1.8), material));
+    scene.add(meshWithLoadedDataTexture(loaded));
     OrthographicCamera view(-1, 1, 1, -1, .1, 10);
     view.position.z = 3;
     renderer.render(scene, view);
@@ -315,6 +318,148 @@ void loaderTextureInTypedMaterial(bool enabled) {
     expect(renderer, {0, 255, 255}, "typed material reads the current image at upload time");
     validation(renderer);
 }
+void loaderTextureUpdateRanges(bool enabled) {
+    VulkanRenderer renderer({64, 64, enabled});
+    linear(renderer);
+
+    auto loaded = loadTestDataTexture(solidMip(2, {255, 0, 0}));
+    Scene scene;
+    scene.add(meshWithLoadedDataTexture(loaded));
+    OrthographicCamera view(-1, 1, 1, -1, .1, 10);
+    view.position.z = 3;
+    renderer.render(scene, view);
+    expect(renderer, {255, 0, 0}, "typed loader fixture uploads its initial red image", 16, 16);
+
+    const auto ranges = loaded.get("updateRanges");
+    auto state = JSValue::object();
+    state.set("calls", 0);
+    state.set("staleCalled", false);
+    state.set("clearCalls", 0);
+    loaded.set("onUpdate", JSValue::function(
+        +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+            auto observed = captures.at(0);
+            observed.set("staleCalled", true);
+            return {};
+        }, {state}));
+
+    auto data = loaded.get("image").get("data");
+    const std::array<int, 16> replacement{255, 255, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 0, 255, 255};
+    for (std::uint32_t index = 0; index < replacement.size(); ++index) data.set(JSValue(index), replacement[index]);
+    loaded.set("needsUpdate", true);
+    call(loaded, "addUpdateRange", {4, 4});
+    call(loaded, "addUpdateRange", {0, 4});
+    const auto firstRange = ranges.get("1");
+    const auto secondRange = ranges.get("0");
+    const auto clear = loaded.get("clearUpdateRanges");
+    loaded.set("clearUpdateRanges", JSValue::function(
+        +[](const JSValue& receiver, const Args& args, const Args& captures) -> JSValue {
+            auto observed = captures.at(0);
+            observed.set("clearCalls", observed.get("clearCalls").toNumber() + 1);
+            observed.set("clearIdentity", receiver.sameValue(captures.at(1)));
+            observed.set("rangeCountBeforeClear", receiver.get("updateRanges").get("length"));
+            return captures.at(2).call(receiver, args);
+        }, {state, loaded, clear}));
+    loaded.set("onUpdate", JSValue::function(
+        +[](const JSValue& receiver, const Args& args, const Args& captures) -> JSValue {
+            auto observed = captures.at(0);
+            observed.set("calls", observed.get("calls").toNumber() + 1);
+            observed.set("identity", receiver.sameValue(captures.at(1)) && args.size() == 1 && args[0].sameValue(receiver));
+            observed.set("rangeCountOnUpdate", receiver.get("updateRanges").get("length"));
+            if (observed.get("markAgain").toBoolean()) {
+                auto current = receiver;
+                current.set("needsUpdate", true);
+            }
+            return {};
+        }, {state, loaded}));
+
+    renderer.render(scene, view);
+    expect(renderer, {255, 255, 0}, "late first range updates its GPU texel", 16, 48);
+    expect(renderer, {0, 255, 0}, "late adjacent range updates its GPU texel", 48, 48);
+    expect(renderer, {255, 0, 0}, "partial typed upload preserves the first texel outside the range", 16, 16);
+    expect(renderer, {255, 0, 0}, "partial typed upload preserves the second texel outside the range", 48, 16);
+    require(loaded.get("updateRanges").sameValue(ranges) && ranges.get("length").strictEquals(0),
+        "partial typed upload clears the original public updateRanges array");
+    require(firstRange.get("count").strictEquals(8) && secondRange.get("count").strictEquals(4),
+        "adjacent update ranges merge into the original first range object");
+    require(state.get("clearCalls").strictEquals(1) && state.get("clearIdentity").toBoolean() &&
+        state.get("rangeCountBeforeClear").strictEquals(1), "the public clearUpdateRanges sees the compacted array");
+    require(!state.get("staleCalled").toBoolean() && state.get("calls").strictEquals(1) &&
+        state.get("identity").toBoolean() && state.get("rangeCountOnUpdate").strictEquals(0),
+        "typed upload invokes the current callback with public identity after clearing ranges");
+
+    call(loaded, "addUpdateRange", {8, 4});
+    const auto pending = ranges.get("0");
+    const auto uploads = renderer.getInfo().textureUploads;
+    renderer.render(scene, view);
+    expect(renderer, {255, 0, 0}, "a cache hit leaves pending pixels untouched", 16, 16);
+    require(state.get("calls").strictEquals(1) && ranges.get("0").sameValue(pending) &&
+        renderer.getInfo().textureUploads == uploads, "a cache hit preserves ranges and skips onUpdate");
+
+    auto source = loaded.get("source");
+    loaded.set("needsUpdate", true);
+    source.set("dataReady", false);
+    renderer.render(scene, view);
+    expect(renderer, {255, 0, 0}, "a not-ready source version preserves previously uploaded pixels", 16, 16);
+    require(ranges.get("0").sameValue(pending) && renderer.getInfo().textureUploads == uploads &&
+        state.get("calls").strictEquals(2) && state.get("rangeCountOnUpdate").strictEquals(1),
+        "a not-ready source invokes onUpdate and preserves pending ranges without a pixel upload");
+
+    source.set("dataReady", true);
+    loaded.set("needsUpdate", true);
+    renderer.render(scene, view);
+    expect(renderer, {0, 0, 255}, "a ready source uploads the deferred range", 16, 16);
+    expect(renderer, {255, 0, 0}, "the ready upload still preserves the adjacent texel", 48, 16);
+    require(ranges.get("length").strictEquals(0) && state.get("calls").strictEquals(3),
+        "a ready source clears the deferred range and invokes onUpdate once");
+
+    const auto onUpdate = loaded.get("onUpdate");
+    state.set("throwCalls", 0);
+    loaded.set("onUpdate", JSValue::function(
+        +[](const JSValue& receiver, const Args&, const Args& captures) -> JSValue {
+            auto observed = captures.at(0);
+            observed.set("throwCalls", observed.get("throwCalls").toNumber() + 1);
+            auto pixels = receiver.get("image").get("data");
+            pixels.set("12", 0);
+            throw JSTypeError("typed loader onUpdate");
+        }, {state}));
+    call(loaded, "addUpdateRange", {12, 4});
+    loaded.set("needsUpdate", true);
+    const auto beforeThrow = renderer.getInfo().textureUploads;
+    bool callbackThrew = false;
+    try {
+        renderer.render(scene, view);
+    } catch (const JSTypeError&) {
+        callbackThrew = true;
+    }
+    require(callbackThrew && state.get("throwCalls").strictEquals(1) && ranges.get("length").strictEquals(0) &&
+        renderer.getInfo().textureUploads == beforeThrow + 1,
+        "a throwing public onUpdate propagates after uploading once and consuming the range");
+    renderer.render(scene, view);
+    expect(renderer, {255, 0, 255}, "same-version retry samples the pixels uploaded before onUpdate threw", 48, 16);
+    require(state.get("throwCalls").strictEquals(1) && renderer.getInfo().textureUploads == beforeThrow + 1,
+        "same-version retry neither uploads again nor repeats the throwing onUpdate");
+    loaded.set("onUpdate", onUpdate);
+
+    auto mipmaps = JSValue::array();
+    mipmaps.set("0", solidMip(2, {0, 255, 255}));
+    loaded.set("mipmaps", mipmaps);
+    loaded.set("generateMipmaps", true);
+    call(loaded, "addUpdateRange", {12, 4});
+    const auto manualRange = ranges.get("0");
+    state.set("markAgain", true);
+    loaded.set("needsUpdate", true);
+    const auto manualVersion = loaded.get("version").toNumber();
+    renderer.render(scene, view);
+    expect(renderer, {0, 255, 255}, "typed manual mip upload ignores the partial base-image range", 16, 48);
+    require(loaded.get("generateMipmaps").strictEquals(false) && ranges.get("0").sameValue(manualRange) &&
+        state.get("rangeCountOnUpdate").strictEquals(1), "manual mip upload disables generation and preserves the public range");
+    require(loaded.get("version").strictEquals(manualVersion + 1) && state.get("calls").strictEquals(4),
+        "the public onUpdate can increment the texture version after the manual mip upload");
+    renderer.render(scene, view);
+    require(state.get("calls").strictEquals(4) && ranges.get("0").sameValue(manualRange),
+        "the callback's version increment is recorded without scheduling a second upload");
+    validation(renderer);
+}
 void recordedImageLifetime(bool enabled){
     VulkanRenderer r({64,64,enabled});linear(r);auto t=texture(bytes({255,0,0,255})),scene=nativeSceneConstructor().construct(),view=camera();
     auto geometry=nativePlaneGeometryConstructor().construct({.8,1.5});auto left=nativeMeshConstructor().construct({geometry,paint(t)}),right=nativeMeshConstructor().construct({geometry,paint(t)});
@@ -346,7 +491,7 @@ void mutableOddMipGpu(bool enabled){
 }
 int main(int argc,char** argv){
     bool enabled=false;for(int i=1;i<argc;++i)if(std::string(argv[i])=="--validation")enabled=true;
-    try{versionAndDisposal(enabled);partialRowsAndFlip(enabled);formatsAndUnpack(enabled);alphaAndPremultiply(enabled);decodedImagePixelStore(enabled);generatedMipmaps(enabled);loaderMipmaps(enabled);loaderTextureInTypedMaterial(enabled);recordedImageLifetime(enabled);mutableOddMipGpu(enabled);endJSJob();
+    try{versionAndDisposal(enabled);partialRowsAndFlip(enabled);formatsAndUnpack(enabled);alphaAndPremultiply(enabled);decodedImagePixelStore(enabled);generatedMipmaps(enabled);loaderMipmaps(enabled);loaderTextureInTypedMaterial(enabled);loaderTextureUpdateRanges(enabled);recordedImageLifetime(enabled);mutableOddMipGpu(enabled);endJSJob();
         std::cout<<"Vulkan managed textures: "<<assertions<<" assertions passed"<<'\n';return 0;
     }catch(const std::exception& error){std::cerr<<"Vulkan managed textures failure: "<<error.what()<<'\n';return 1;}
 }

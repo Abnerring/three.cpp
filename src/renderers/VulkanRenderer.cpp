@@ -1024,8 +1024,19 @@ struct VulkanRenderer::Impl {
         std::string key;
         bool entryRetired = false;
     };
-    std::unordered_map<std::uint64_t, std::shared_ptr<TextureCache>> textureCache;
-    std::unordered_map<std::uint64_t, std::shared_ptr<SourceCache>> sourceCache;
+    enum class TextureUploadPath { WebGL, Common };
+    struct TextureCacheKey {
+        std::uint64_t id;
+        TextureUploadPath path;
+        bool operator==(const TextureCacheKey&) const = default;
+    };
+    struct TextureCacheKeyHash {
+        std::size_t operator()(const TextureCacheKey& key) const noexcept {
+            return std::hash<std::uint64_t>{}(key.id) * 2 + static_cast<std::size_t>(key.path);
+        }
+    };
+    std::unordered_map<TextureCacheKey, std::shared_ptr<TextureCache>, TextureCacheKeyHash> textureCache;
+    std::unordered_map<TextureCacheKey, std::shared_ptr<SourceCache>, TextureCacheKeyHash> sourceCache;
     TextureRef whiteTexture, emptyTexture, incompleteTexture;
     BufferRef zeroUv;
     struct TextureUniforms {
@@ -1905,10 +1916,10 @@ struct VulkanRenderer::Impl {
         // Explicit attribute/geometry disposal still removes the managed entry.
         for (const auto id : expired)
             attributeCache.erase(id);
-        expired.clear();
-        for (const auto& [id, cached] : textureCache)
-            if (cached->owner.expired()) expired.push_back(id);
-        for (const auto id : expired) removeTexture(id);
+        std::vector<TextureCacheKey> expiredTextures;
+        for (const auto& [key, cached] : textureCache)
+            if (cached->owner.expired()) expiredTextures.push_back(key);
+        for (const auto& key : expiredTextures) removeTexture(key);
         for (auto it = sourceCache.begin(); it != sourceCache.end();) {
             if (it->second->owner.expired()) it = sourceCache.erase(it);
             else {
@@ -1935,8 +1946,8 @@ struct VulkanRenderer::Impl {
             found = instanceCache.emplace(mesh->id, std::move(entry)).first;
         }
     }
-    void removeTexture(std::uint64_t id) {
-        const auto found = textureCache.find(id);
+    void removeTexture(TextureCacheKey key) {
+        const auto found = textureCache.find(key);
         if (found == textureCache.end()) return;
         const auto cached = found->second;
         if (const auto owner = cached->owner.lock())
@@ -2364,15 +2375,78 @@ struct VulkanRenderer::Impl {
         }
         return resource;
     }
+    template <typename Ranges, typename CopyRange>
+    static void applyTextureUpdateRanges(Ranges& ranges, std::uint32_t width, CopyRange copyRange) {
+        constexpr bool managed = std::is_same_v<Ranges, JSValue>;
+        const auto size = [&] {
+            if constexpr (managed) return std::size_t(ranges.length());
+            else return ranges.size();
+        };
+        const auto at = [&](std::size_t index) {
+            if constexpr (managed) return ranges.get(JSValue(index));
+            else return ranges[index];
+        };
+        const auto bounds = [](const auto& range) -> Texture::UpdateRange {
+            if constexpr (managed) return {range.get("start").toNumber(), range.get("count").toNumber()};
+            else return *range;
+        };
+        if constexpr (managed) {
+            // Sort the public array so references held by callers observe its original objects.
+            ranges.get("sort").call(ranges, {JSValue::function(
+                [](const JSValue&, const std::vector<JSValue>& args, const std::vector<JSValue>&) -> JSValue {
+                    return args.at(0).get("start").toNumber() - args.at(1).get("start").toNumber();
+                })});
+        } else {
+            for (const auto& range : ranges)
+                if (!range || !std::isfinite(range->start) || !std::isfinite(range->count) ||
+                    range->start < 0 || range->count < 0)
+                    throw std::invalid_argument("Invalid texture update range");
+            v8ArraySort(ranges, [](const auto& a, const auto& b) { return a->start - b->start; });
+        }
+        std::size_t mergeIndex = 0;
+        const auto row = [width](double value) { return std::floor(value / (width * 4.0)); };
+        for (std::size_t index = 1; index < size(); ++index) {
+            auto previous = at(mergeIndex);
+            const auto current = at(index);
+            const auto [previousStart, previousCount] = bounds(previous);
+            const auto [start, count] = bounds(current);
+            const double currentEnd = start + count;
+            const double currentRow = row(start);
+            if (start <= previousStart + previousCount + 1 && currentRow == row(previousStart) &&
+                row(currentEnd - 1) == currentRow) {
+                const double mergedCount = std::max(previousCount, currentEnd - previousStart);
+                if constexpr (managed) previous.set("count", mergedCount);
+                else previous->count = mergedCount;
+            } else {
+                ++mergeIndex;
+                if constexpr (managed) ranges.set(JSValue(mergeIndex), current);
+                else ranges[mergeIndex] = current;
+            }
+        }
+        if constexpr (managed) ranges.set("length", JSValue(mergeIndex + 1));
+        else ranges.resize(mergeIndex + 1);
+        for (std::size_t index = 0; index <= mergeIndex; ++index) copyRange(bounds(at(index)));
+    }
+
     TextureRef updateTexture(const std::shared_ptr<Texture>& texture, std::shared_ptr<TextureEntry>& binding,
-                             const void* user = nullptr) {
+                             const void* user = nullptr, TextureUploadPath path = TextureUploadPath::WebGL) {
         if (!texture) return fallbackTexture(true);
         if (texture->isRenderTargetTexture) return renderTargetTexture(texture);
-        auto found = textureCache.find(texture->id);
+        auto publicTexture = TextureRuntime::numericDataTextureValue(*texture);
+        // The loader adapter uses different upload rules in each renderer.
+        const auto cachePath = publicTexture.isUndefined() ? TextureUploadPath::WebGL : path;
+        const bool managed = !publicTexture.isUndefined() && path == TextureUploadPath::WebGL;
+        const TextureCacheKey textureCacheKey{texture->id, cachePath};
+        const auto currentTextureVersion = [&] {
+            return managed ? publicTexture.get("version").toNumber() : texture->version;
+        };
+        const auto textureVersion = currentTextureVersion();
+        const auto found = textureCache.find(textureCacheKey);
         auto cached = found == textureCache.end() ? nullptr : found->second;
         if (cached) cached->users.retain(user);
-        if (texture->version > 0 && (!cached || cached->version != texture->version)) {
+        if (textureVersion > 0 && (!cached || cached->version != textureVersion)) {
             TextureRuntime::refreshNumericDataTextureForUpload(*texture);
+            const auto publicSource = managed ? publicTexture.get("source") : JSValue{};
             const auto source = texture->source;
             const auto image = source ? source->data : nullptr;
             if (!image) {
@@ -2384,10 +2458,12 @@ struct VulkanRenderer::Impl {
             if (!cached) {
                 cached = std::make_shared<TextureCache>(); cached->owner = texture;
                 cached->users.first = user;
-                cached->disposeListener = texture->addEventListener("dispose", [this, id = texture->id](auto&) { removeTexture(id); });
-                textureCache[texture->id] = cached;
+                cached->disposeListener = texture->addEventListener("dispose", [this, textureCacheKey](auto&) {
+                    removeTexture(textureCacheKey);
+                });
+                textureCache[textureCacheKey] = cached;
             }
-            auto& sourceSlot = sourceCache[source->id];
+            auto& sourceSlot = sourceCache[{source->id, cachePath}];
             if (!sourceSlot) { sourceSlot = std::make_shared<SourceCache>(); sourceSlot->owner = source; }
             const auto sharedSource = sourceSlot;
             auto entry = sharedSource->entries[key].lock();
@@ -2419,6 +2495,7 @@ struct VulkanRenderer::Impl {
                 const std::size_t pixelBytes = config.components * config.componentBytes;
                 if (pixels.empty()) pixels.resize(std::size_t(config.width) * config.height * pixelBytes);
                 std::vector<TextureUpload> uploads;
+                bool clearRanges = false;
                 if (source->dataReady && manual) {
                     for (std::size_t level = 0; level < mipmaps->size(); ++level) {
                         const auto mipmap = mipmaps->at(level);
@@ -2438,41 +2515,32 @@ struct VulkanRenderer::Impl {
                         uploads.push_back({std::uint32_t(level), levelConfig.width, levelConfig.height, std::move(incoming)});
                     }
                 } else if (source->dataReady) {
-                    const auto ranges = texture->updateRanges;
-                    const bool partial = ranges && !ranges->empty();
+                    auto publicRanges = managed ? publicTexture.get("updateRanges") : JSValue{};
+                    const auto nativeRanges = texture->updateRanges;
+                    const bool partial = managed ? publicRanges.length() != 0
+                                                 : nativeRanges && !nativeRanges->empty();
                     if (partial && config.components != 4)
                         throw std::invalid_argument("Texture updateRanges require RGBA components");
                     auto sourceConfig = config;
                     // Each upstream partial upload has height one, so flipY does not move its destination row.
                     if (partial) sourceConfig.flipY = false;
-                    const auto incoming = texturePixels(*image, sourceConfig);
-                    if (!partial) pixels = incoming;
-                    else {
-                        for (const auto& range : *ranges)
-                            if (!range || !std::isfinite(range->start) || !std::isfinite(range->count) ||
-                                range->start < 0 || range->count < 0)
-                                throw std::invalid_argument("Invalid texture update range");
-                        v8ArraySort(*ranges, [](const auto& a, const auto& b) {
-                            const auto left = a, right = b;
-                            return left->start - right->start;
-                        });
-                        std::size_t mergeIndex = 0;
-                        const auto row = [&](double value) { return std::floor(value / (config.width * 4.0)); };
-                        for (std::size_t i = 1; i < ranges->size(); ++i) {
-                            auto& previous = (*ranges)[mergeIndex]; const auto current = (*ranges)[i];
-                            if (current->start <= previous->start + previous->count + 1 && row(current->start) == row(previous->start) &&
-                                row(current->start + current->count - 1) == row(current->start))
-                                previous->count = std::max(previous->count, current->start + current->count - previous->start);
-                            else (*ranges)[++mergeIndex] = current;
-                        }
-                        ranges->resize(mergeIndex + 1);
-                        for (const auto& range : *ranges) {
-                            const double pixelStart = std::floor(range->start / 4), pixelCount = std::ceil(range->count / 4);
-                            if (pixelStart >= double(config.width) * config.height || pixelCount > config.width - std::fmod(pixelStart, config.width))
+                    auto incoming = texturePixels(*image, sourceConfig);
+                    if (!partial) {
+                        pixels = std::move(incoming);
+                    } else {
+                        const auto copyRange = [&](const Texture::UpdateRange& range) {
+                            const double pixelStart = std::floor(range.start / 4);
+                            const double pixelCount = std::ceil(range.count / 4);
+                            if (!std::isfinite(pixelStart) || !std::isfinite(pixelCount) || pixelStart < 0 || pixelCount < 0 ||
+                                pixelStart >= double(config.width) * config.height ||
+                                pixelCount > config.width - std::fmod(pixelStart, config.width))
                                 throw std::invalid_argument("Texture update range exceeds a single image row");
                             const auto offset = std::size_t(pixelStart) * pixelBytes;
                             std::memcpy(pixels.data() + offset, incoming.data() + offset, std::size_t(pixelCount) * pixelBytes);
-                        }
+                        };
+                        if (managed) applyTextureUpdateRanges(publicRanges, config.width, copyRange);
+                        else applyTextureUpdateRanges(*nativeRanges, config.width, copyRange);
+                        clearRanges = true;
                     }
                     uploads.push_back({0, config.width, config.height, pixels});
                 }
@@ -2485,14 +2553,24 @@ struct VulkanRenderer::Impl {
                     entry->pixels = std::move(pixels);
                     if (source->dataReady) { entry->dataInitialized = true; ++info.textureUploads; }
                 }
-                if (manual) texture->generateMipmaps = false;
-                else if (source->dataReady && texture->updateRanges && !texture->updateRanges->empty()) texture->clearUpdateRanges();
-                sharedSource->version = source->version;
-                const auto callback = texture->onUpdate;
-                if (callback) callback(*texture);
+                if (manual) {
+                    if (managed) publicTexture.set("generateMipmaps", false);
+                    texture->generateMipmaps = false;
+                } else if (clearRanges) {
+                    if (managed) publicTexture.get("clearUpdateRanges").call(publicTexture);
+                    else texture->clearUpdateRanges();
+                }
+                // A throwing callback leaves the source upload committed for this version.
+                sharedSource->version = managed ? publicSource.get("version").toNumber() : source->version;
+                if (managed) {
+                    if (publicTexture.get("onUpdate").toBoolean())
+                        publicTexture.get("onUpdate").call(publicTexture, {publicTexture});
+                } else if (const auto callback = texture->onUpdate) {
+                    callback(*texture);
+                }
             }
-            // WebGLTextures records the texture version after its upload callback.
-            cached->version = texture->version;
+            // WebGLTextures reads the live texture version after its upload callback.
+            cached->version = currentTextureVersion();
         }
         binding = cached ? cached->entry : nullptr;
         return binding && binding->resource ? binding->resource : fallbackTexture(false);

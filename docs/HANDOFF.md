@@ -1,3 +1,9 @@
+# 2026-12-08 传统 Vulkan 纹理更新范围与回调
+
+经 DataTextureLoader 和 MaterialLoader 绑定的纹理使用公开的范围数组和 `onUpdate`。Windows Khronos 同步验证通过传统纹理、目标纹理、现代纹理过滤、两入口共用 Vulkan 后端和 MaterialX 像素回归。固定版探针覆盖 15 个场景、44 步，具体结果见 `docs/VALIDATION.md`。
+
+下一步补齐部分上传中的短像素视图、图像未就绪后的同版本重试，以及回调释放最后一个绑定时的采样行为。现代入口的公开回调与范围保留规则单独验收。
+
 # 2026-12-08 DataTextureLoader 与 Vulkan 纹理
 
 加载的 `DataTexture` 和克隆可经 `MaterialLoader` 绑定到类型化材质。测试覆盖共享来源、相同版本的来源切换、显式 mipmap，以及通过 `dispose()` 或直接派发事件释放后重新上传。固定版差分、Windows CPU 加载器用例和两套 Vulkan 像素测试均通过。结果见 `docs/VALIDATION.md`。
