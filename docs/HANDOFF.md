@@ -1,3 +1,9 @@
+# 2026-12-08 传统 Vulkan 纹理的部分上传与图像就绪
+
+经加载器绑定的传统 Vulkan 纹理可从有行填充和非零视图偏移的短像素视图上传单个范围。`image` 为 `null` 或 `image.complete` 为 `false` 时保留绑定及待上传的版本和范围。固定版 Edge WebGL2 回读及 Windows Vulkan 同步验证通过，见 `docs/VALIDATION.md`。
+
+下一步核对 `onUpdate` 回调释放纹理时当前绘制的采样，以及现代入口的整图上传、范围清理和回调时机。
+
 # 2026-12-08 传统 Vulkan 纹理更新范围与回调
 
 经 DataTextureLoader 和 MaterialLoader 绑定的纹理使用公开的范围数组和 `onUpdate`。Windows Khronos 同步验证通过传统纹理、目标纹理、现代纹理过滤、两入口共用 Vulkan 后端和 MaterialX 像素回归。固定版探针覆盖 15 个场景、44 步，具体结果见 `docs/VALIDATION.md`。

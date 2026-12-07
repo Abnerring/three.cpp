@@ -2085,11 +2085,16 @@ struct VulkanRenderer::Impl {
             throw std::invalid_argument("The Vulkan device does not support the requested texture format/filter/mipmap combination");
         return config;
     }
-    static std::vector<std::byte> texturePixels(const TextureImage& image, const TextureConfig& config) {
+    static std::vector<std::byte> texturePixels(const TextureImage& image, const TextureConfig& config,
+                                                std::uint32_t x, std::uint32_t y, std::uint32_t width, std::uint32_t height) {
+        if (width == 0 || height == 0) return {};
         const std::size_t pixelBytes = config.components * config.componentBytes;
-        const std::size_t rowBytes = std::size_t(config.width) * pixelBytes;
-        const std::size_t sourceStride = (rowBytes + config.unpackAlignment - 1) / config.unpackAlignment * config.unpackAlignment;
-        std::vector<std::byte> raw;
+        const std::size_t rowBytes = std::size_t(width) * pixelBytes;
+        const std::size_t sourceRowBytes = std::size_t(config.width) * pixelBytes;
+        const std::size_t sourceStride = (sourceRowBytes + config.unpackAlignment - 1) / config.unpackAlignment * config.unpackAlignment;
+        const std::size_t sourceX = std::size_t(x) * pixelBytes;
+        const std::size_t lastRow = std::size_t(y) + height - 1;
+        std::vector<std::byte> result;
         std::visit([&](const auto& values) {
             using T = std::decay_t<decltype(values)>;
             if constexpr (std::is_same_v<T, std::nullptr_t> || std::is_same_v<T, JSValue>) {
@@ -2100,21 +2105,22 @@ struct VulkanRenderer::Impl {
                                         (config.type == FloatType && std::is_same_v<Component, float>) ||
                                         (config.type == HalfFloatType && std::is_same_v<Component, std::uint16_t>);
                 if (!compatible) throw std::invalid_argument("DataTexture pixel array does not match texture.type");
-                raw.resize(values.size() * sizeof(Component));
-                for (std::size_t i = 0; i < values.size(); ++i) {
-                    const Component value = values[i];
-                    std::memcpy(raw.data() + i * sizeof(Component), &value, sizeof(value));
+                const std::size_t length = values.byteLength;
+                const std::size_t endOfRow = sourceX + rowBytes;
+                if (length < endOfRow || lastRow > (length - endOfRow) / sourceStride)
+                    throw std::invalid_argument("DataTexture pixel array is shorter than its upload region/unpackAlignment");
+                result.resize(rowBytes * height);
+                for (std::uint32_t row = 0; row < height; ++row) {
+                    const std::size_t sourceRow = std::size_t(y) + (config.flipY ? height - row - 1 : row);
+                    const std::size_t firstComponent = (sourceRow * sourceStride + sourceX) / sizeof(Component);
+                    auto* destination = result.data() + row * rowBytes;
+                    for (std::size_t i = 0; i < rowBytes / sizeof(Component); ++i) {
+                        const Component value = values[firstComponent + i];
+                        std::memcpy(destination + i * sizeof(Component), &value, sizeof(value));
+                    }
                 }
             }
         }, image.data);
-        if (config.width == 0 || config.height == 0) return {};
-        if (raw.size() < sourceStride * (config.height - 1) + rowBytes)
-            throw std::invalid_argument("DataTexture pixel array is shorter than its dimensions/unpackAlignment");
-        std::vector<std::byte> result(rowBytes * config.height);
-        for (std::uint32_t row = 0; row < config.height; ++row) {
-            const auto sourceRow = config.flipY ? config.height - row - 1 : row;
-            std::memcpy(result.data() + row * rowBytes, raw.data() + sourceRow * sourceStride, rowBytes);
-        }
         if (config.premultiplyAlpha && config.components == 4) {
             for (std::size_t offset = 0; offset < result.size(); offset += pixelBytes) {
                 if (config.type == UnsignedByteType) {
@@ -2136,6 +2142,9 @@ struct VulkanRenderer::Impl {
             }
         }
         return result;
+    }
+    static std::vector<std::byte> texturePixels(const TextureImage& image, const TextureConfig& config) {
+        return texturePixels(image, config, 0, 0, config.width, config.height);
     }
     VkSampler createTextureSampler(const TextureConfig& config, float maxLod,
                                    std::optional<VkCompareOp> comparison = std::nullopt) {
@@ -2444,15 +2453,27 @@ struct VulkanRenderer::Impl {
         const auto found = textureCache.find(textureCacheKey);
         auto cached = found == textureCache.end() ? nullptr : found->second;
         if (cached) cached->users.retain(user);
+        const auto bindCachedTexture = [&] {
+            binding = cached ? cached->entry : nullptr;
+            return binding && binding->resource ? binding->resource : fallbackTexture(false);
+        };
         if (textureVersion > 0 && (!cached || cached->version != textureVersion)) {
+            if (managed) {
+                const auto publicImage = publicTexture.get("image");
+                if (publicImage.isNull()) {
+                    ThreeUtils::warn({"WebGLRenderer: Texture marked for update but no image data found."});
+                    return bindCachedTexture();
+                }
+                if (!publicImage.isUndefined() && publicImage.get("complete").sameValue(JSValue(false))) {
+                    ThreeUtils::warn({"WebGLRenderer: Texture marked for update but image is incomplete"});
+                    return bindCachedTexture();
+                }
+            }
             TextureRuntime::refreshNumericDataTextureForUpload(*texture);
             const auto publicSource = managed ? publicTexture.get("source") : JSValue{};
             const auto source = texture->source;
             const auto image = source ? source->data : nullptr;
-            if (!image) {
-                binding = cached ? cached->entry : nullptr;
-                return binding && binding->resource ? binding->resource : fallbackTexture(false);
-            }
+            if (!image) return bindCachedTexture();
             auto config = textureConfig(*texture, *image);
             const auto key = textureKey(*texture);
             if (!cached) {
@@ -2521,12 +2542,8 @@ struct VulkanRenderer::Impl {
                                                  : nativeRanges && !nativeRanges->empty();
                     if (partial && config.components != 4)
                         throw std::invalid_argument("Texture updateRanges require RGBA components");
-                    auto sourceConfig = config;
-                    // Each upstream partial upload has height one, so flipY does not move its destination row.
-                    if (partial) sourceConfig.flipY = false;
-                    auto incoming = texturePixels(*image, sourceConfig);
                     if (!partial) {
-                        pixels = std::move(incoming);
+                        pixels = texturePixels(*image, config);
                     } else {
                         const auto copyRange = [&](const Texture::UpdateRange& range) {
                             const double pixelStart = std::floor(range.start / 4);
@@ -2535,8 +2552,13 @@ struct VulkanRenderer::Impl {
                                 pixelStart >= double(config.width) * config.height ||
                                 pixelCount > config.width - std::fmod(pixelStart, config.width))
                                 throw std::invalid_argument("Texture update range exceeds a single image row");
-                            const auto offset = std::size_t(pixelStart) * pixelBytes;
-                            std::memcpy(pixels.data() + offset, incoming.data() + offset, std::size_t(pixelCount) * pixelBytes);
+                            if (pixelCount == 0) return;
+                            const auto start = std::size_t(pixelStart);
+                            const auto x = std::uint32_t(start % config.width);
+                            const auto y = std::uint32_t(start / config.width);
+                            // The upstream command uploads one row, so flipY does not change its source row.
+                            const auto incoming = texturePixels(*image, config, x, y, std::uint32_t(pixelCount), 1);
+                            std::memcpy(pixels.data() + start * pixelBytes, incoming.data(), incoming.size());
                         };
                         if (managed) applyTextureUpdateRanges(publicRanges, config.width, copyRange);
                         else applyTextureUpdateRanges(*nativeRanges, config.width, copyRange);
@@ -2572,8 +2594,7 @@ struct VulkanRenderer::Impl {
             // WebGLTextures reads the live texture version after its upload callback.
             cached->version = currentTextureVersion();
         }
-        binding = cached ? cached->entry : nullptr;
-        return binding && binding->resource ? binding->resource : fallbackTexture(false);
+        return bindCachedTexture();
     }
     void registerClippingMaterial(const std::shared_ptr<Material>& material, const JSValue& properties) {
         const auto found = clippingMaterials.find(material->id);

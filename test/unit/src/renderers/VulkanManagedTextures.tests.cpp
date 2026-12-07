@@ -460,6 +460,137 @@ void loaderTextureUpdateRanges(bool enabled) {
         "the callback's version increment is recorded without scheduling a second upload");
     validation(renderer);
 }
+void loaderTextureShortView(bool enabled) {
+    VulkanRenderer renderer({64, 64, enabled});
+    linear(renderer);
+
+    auto parsed = JSValue::object();
+    parsed.set("width", 3);
+    parsed.set("height", 2);
+    parsed.set("data", bytes({
+        255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255,
+        17, 19, 23, 29,
+        255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255
+    }));
+    auto loaded = loadTestDataTexture(parsed);
+    loaded.set("magFilter", NearestFilter);
+    loaded.set("minFilter", NearestFilter);
+    loaded.set("unpackAlignment", 8);
+    loaded.set("flipY", true);
+    loaded.set("premultiplyAlpha", true);
+    Scene scene;
+    scene.add(meshWithLoadedDataTexture(loaded));
+    OrthographicCamera view(-1, 1, 1, -1, .1, 10);
+    view.position.z = 3;
+    renderer.render(scene, view);
+    expect(renderer, {255, 0, 0}, "initial typed upload reads both padded rows", 32, 16);
+
+    Uint8Array backing{
+        0, 0, 255, 255,
+        0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255,
+        17, 19, 23, 29,
+        0, 0, 255, 255, 0, 255, 0, 128,
+        0, 0, 255, 255
+    };
+    // The 24-byte view covers the selected texel at bytes 20 through 23.
+    // The last texel of the 3x2 image is outside the view.
+    loaded.get("image").set("data", NativeArray_detail::wrap(backing.subarray(4, 28)));
+    auto state = JSValue::object();
+    state.set("calls", 0);
+    loaded.set("onUpdate", JSValue::function(
+        +[](const JSValue& receiver, const Args&, const Args& captures) -> JSValue {
+            auto observed = captures.at(0);
+            observed.set("calls", observed.get("calls").toNumber() + 1);
+            observed.set("rangesOnUpdate", receiver.get("updateRanges").get("length"));
+            return {};
+        }, {state}));
+    const auto uploads = renderer.getInfo().textureUploads;
+    const auto ranges = loaded.get("updateRanges");
+    call(loaded, "addUpdateRange", {16, 4});
+    loaded.set("needsUpdate", true);
+    renderer.render(scene, view);
+    expect(renderer, {0, 128, 0}, "short padded view uploads the premultiplied texel on the selected row", 32, 16);
+    expect(renderer, {255, 0, 0}, "short view upload preserves the left neighbor", 16, 16);
+    expect(renderer, {255, 0, 0}, "short view upload preserves the right neighbor beyond the view", 48, 16);
+    expect(renderer, {255, 0, 0}, "flipY leaves a height-one upload on its destination row", 32, 48);
+    require(loaded.get("updateRanges").sameValue(ranges) && ranges.length() == 0 &&
+        state.get("rangesOnUpdate").strictEquals(0), "the short view upload consumes ranges before onUpdate");
+    renderer.render(scene, view);
+    require(state.get("calls").strictEquals(1) && renderer.getInfo().textureUploads == uploads + 1,
+        "the short view uploads and calls onUpdate once across two draws");
+    validation(renderer);
+}
+void loaderTextureImageReadiness(bool enabled) {
+    VulkanRenderer renderer({64, 64, enabled});
+    linear(renderer);
+
+    auto loaded = loadTestDataTexture(solidMip(2, {255, 0, 0}));
+    loaded.set("magFilter", NearestFilter);
+    loaded.set("minFilter", NearestFilter);
+    auto image = loaded.get("image");
+    image.set("complete", false);
+    auto state = JSValue::object();
+    state.set("calls", 0);
+    loaded.set("onUpdate", JSValue::function(
+        +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+            auto observed = captures.at(0);
+            observed.set("calls", observed.get("calls").toNumber() + 1);
+            return {};
+        }, {state}));
+    Scene scene;
+    scene.add(meshWithLoadedDataTexture(loaded));
+    OrthographicCamera view(-1, 1, 1, -1, .1, 10);
+    view.position.z = 3;
+    const auto uploads = renderer.getInfo().textureUploads;
+    const auto ranges = loaded.get("updateRanges");
+
+    renderer.render(scene, view);
+    expect(renderer, {0, 0, 0}, "the first incomplete image uses the fallback texture");
+    require(state.get("calls").strictEquals(0) && renderer.getInfo().textureUploads == uploads,
+        "initial incomplete image leaves the upload pending");
+    image.set("complete", true);
+    renderer.render(scene, view);
+    expect(renderer, {255, 0, 0}, "the first image uploads when it becomes complete", 16, 48);
+    require(state.get("calls").strictEquals(1) && renderer.getInfo().textureUploads == uploads + 1,
+        "completing the first image commits its pending version");
+
+    auto data = image.get("data");
+    data.set("0", 0);
+    data.set("1", 255);
+    image.set("complete", false);
+    call(loaded, "addUpdateRange", {0, 4});
+    const auto incompleteRange = ranges.get("0");
+    loaded.set("needsUpdate", true);
+    renderer.render(scene, view);
+    expect(renderer, {255, 0, 0}, "an incomplete dirty image keeps the previous GPU pixel", 16, 48);
+    require(ranges.length() == 1 && ranges.get("0").sameValue(incompleteRange) &&
+        state.get("calls").strictEquals(1) && renderer.getInfo().textureUploads == uploads + 1,
+        "an incomplete dirty image leaves its range and callback pending");
+    image.set("complete", true);
+    renderer.render(scene, view);
+    expect(renderer, {0, 255, 0}, "completing the dirty image uploads its pending range", 16, 48);
+    require(ranges.length() == 0 && state.get("calls").strictEquals(2) &&
+        renderer.getInfo().textureUploads == uploads + 2, "the pending range uploads once when the image becomes complete");
+
+    data.set("1", 0);
+    data.set("2", 255);
+    loaded.set("image", nullptr);
+    call(loaded, "addUpdateRange", {0, 4});
+    const auto missingRange = ranges.get("0");
+    loaded.set("needsUpdate", true);
+    renderer.render(scene, view);
+    expect(renderer, {0, 255, 0}, "a null dirty image keeps the previous GPU pixel", 16, 48);
+    require(ranges.length() == 1 && ranges.get("0").sameValue(missingRange) &&
+        state.get("calls").strictEquals(2) && renderer.getInfo().textureUploads == uploads + 2,
+        "a null dirty image leaves its range and callback pending");
+    loaded.set("image", image);
+    renderer.render(scene, view);
+    expect(renderer, {0, 0, 255}, "restoring the image uploads its pending range", 16, 48);
+    expect(renderer, {255, 0, 0}, "restoring the image preserves pixels outside its pending range", 48, 48);
+    require(ranges.length() == 0 && state.get("calls").strictEquals(3) &&
+        renderer.getInfo().textureUploads == uploads + 3, "restoring the image commits the pending range once");
+    validation(renderer);
+}
 void recordedImageLifetime(bool enabled){
     VulkanRenderer r({64,64,enabled});linear(r);auto t=texture(bytes({255,0,0,255})),scene=nativeSceneConstructor().construct(),view=camera();
     auto geometry=nativePlaneGeometryConstructor().construct({.8,1.5});auto left=nativeMeshConstructor().construct({geometry,paint(t)}),right=nativeMeshConstructor().construct({geometry,paint(t)});
@@ -491,7 +622,7 @@ void mutableOddMipGpu(bool enabled){
 }
 int main(int argc,char** argv){
     bool enabled=false;for(int i=1;i<argc;++i)if(std::string(argv[i])=="--validation")enabled=true;
-    try{versionAndDisposal(enabled);partialRowsAndFlip(enabled);formatsAndUnpack(enabled);alphaAndPremultiply(enabled);decodedImagePixelStore(enabled);generatedMipmaps(enabled);loaderMipmaps(enabled);loaderTextureInTypedMaterial(enabled);loaderTextureUpdateRanges(enabled);recordedImageLifetime(enabled);mutableOddMipGpu(enabled);endJSJob();
+    try{versionAndDisposal(enabled);partialRowsAndFlip(enabled);formatsAndUnpack(enabled);alphaAndPremultiply(enabled);decodedImagePixelStore(enabled);generatedMipmaps(enabled);loaderMipmaps(enabled);loaderTextureInTypedMaterial(enabled);loaderTextureUpdateRanges(enabled);loaderTextureShortView(enabled);loaderTextureImageReadiness(enabled);recordedImageLifetime(enabled);mutableOddMipGpu(enabled);endJSJob();
         std::cout<<"Vulkan managed textures: "<<assertions<<" assertions passed"<<'\n';return 0;
     }catch(const std::exception& error){std::cerr<<"Vulkan managed textures failure: "<<error.what()<<'\n';return 1;}
 }
