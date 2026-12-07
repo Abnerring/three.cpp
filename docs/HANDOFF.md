@@ -1,3 +1,7 @@
+# 2026-12-08 TSL TransitionNode
+
+转场节点已接入 `threecpp::addons`。64 个固定版差分场景和 Windows Vulkan 的遮罩、无贴图及 alpha 读回均已通过，见 `docs/VALIDATION.md`。自有扩展还剩 237 个缺对应 C++ 文件。
+
 # 2026-12-08 TSL ChromaticAberrationNode
 
 色差节点的构造与节点求值已对齐固定版。使用显式中心的 Vulkan 像素回归及 59 个扩展差分场景通过，见 `docs/VALIDATION.md`。自有扩展还剩 238 个缺对应 C++ 文件。

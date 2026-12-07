@@ -23,6 +23,7 @@
 #include "tsl/display/hashBlur.h"
 #include "tsl/display/lensDirt.h"
 #include "tsl/display/radialBlur.h"
+#include "tsl/display/TransitionNode.h"
 #include "tsl/utils/GroundedSkybox.h"
 #include "tsl/utils/Raymarching.h"
 #include "tsl/utils/SoftParticles.h"
@@ -687,6 +688,105 @@ JSValue displayEffect(const std::string& kind, const JSValue& mode) {
     return Graph(true)(out);
 }
 
+JSValue transitionEffect(const JSValue& mode) {
+    const auto module = nativeTransitionNodeModule();
+    if (module.ownPropertyNames() != std::vector<std::string>{"default", "transition"})
+        throw std::runtime_error("Unexpected TransitionNode exports");
+    const auto ctor = nativeTransitionNodeConstructor();
+    const auto factory = nativeTransitionNodeBinding("transition");
+    const auto coordA = node("vec2", {.125, .875});
+    const auto coordMask = node("vec2", {.3, .65});
+    const auto newCoordA = node("vec2", {.25, .5});
+    const auto newCoordMask = node("vec2", {.75, .5});
+    const auto ratio = node("float", {.375});
+    const auto threshold = node("float", {.25});
+    const auto useTexture = node("int", {1});
+    const auto calls = JSValue::array();
+    const auto sampled = [&](const char* name, const JSValue& coord) {
+        const auto source = texture(name);
+        const auto callback = JSValue::function([](const JSValue&, const Args& args, const Args& captures) {
+            push(captures[0], array({captures[1], arg(args, 0)}));
+            return invoke(captures[2], "sample")({arg(args, 0)});
+        }, {calls, name, source}, "", 1);
+        return nativeSampleNodeConstructor().construct({callback, coord});
+    };
+    const auto a = sampled("a", coordA);
+    const auto b = sampled("b", {});
+    const auto mask = sampled("mask", coordMask);
+    Args args{a, b, mask, ratio, threshold, useTexture};
+    if (mode.strictEquals("converted")) {
+        args[0] = node("vec4", {.18, .39, .74, .61});
+        const auto pass = [&](const char* name, const JSValue& input) {
+            const auto value = JSValue::object();
+            own(value, "isPassNode", true);
+            own(value, "getTextureNode", JSValue::function([](const JSValue&, const Args&, const Args& captures) {
+                push(captures[0], captures[1]);
+                return captures[2];
+            }, {calls, name, input}, "getTextureNode", 0));
+            return value;
+        };
+        args[1] = pass("b pass", b);
+        args[2] = pass("mask pass", mask);
+    } else if (mode.strictEquals("numeric")) {
+        args[3] = 0.0;
+        args[4] = 0.0;
+        args[5] = 0;
+    } else if (mode.strictEquals("omitted")) {
+        args.resize(3);
+    }
+    JSValue effect = mode.strictEquals("nodes") ? ctor.construct(args) : factory.call({}, args);
+    auto selectedA = effect.get("textureNodeA");
+    auto selectedMask = effect.get("mixTextureNode");
+    const auto out = JSValue::object();
+    own(out, "classInfo", array({ctor.get("type"), ctor.get("length"), factory.get("length"), effect.get("setup").get("length"),
+        effect.instanceOf(ctor), effect.instanceOf(nativeNodeConstructor()), effect.get("nodeType")}));
+    own(out, "identity", array({selectedA.sameValue(a), effect.get("textureNodeB").sameValue(b), selectedMask.sameValue(mask),
+        effect.get("mixRatioNode").sameValue(ratio), effect.get("thresholdNode").sameValue(threshold),
+        effect.get("useTextureNode").sameValue(useTexture)}));
+    own(out, "coordinates", array({coordA, coordMask, newCoordA, newCoordMask}));
+    own(out, "textures", array({selectedA, effect.get("textureNodeB"), selectedMask}));
+    own(out, "parameters", array({effect.get("mixRatioNode"), effect.get("thresholdNode"), effect.get("useTextureNode")}));
+    const auto invocation = invoke(effect, "setup")();
+    own(out, "invocation", invocation);
+    const auto outer = invocation.get("node").get("shaderNode");
+    if (mode.strictEquals("changed")) {
+        effect.set("textureNodeA", texture("replacement A"));
+        effect.set("textureNodeB", texture("replacement B"));
+        effect.set("mixTextureNode", texture("replacement mask"));
+        effect.set("mixRatioNode", node("float", {.875}));
+        effect.set("thresholdNode", node("float", {.125}));
+        effect.set("useTextureNode", node("int", {0}));
+        selectedA.set("uvNode", newCoordA);
+    }
+    JSValue output;
+    try {
+        output = stacked([&] { return invoke(outer, "jsFunc")(); });
+    } catch (const JSTypeError&) {
+        if (!mode.strictEquals("omitted")) throw;
+        own(out, "error", "TypeError");
+        own(out, "calls", calls);
+        return Graph(true)(out);
+    }
+    own(out, "output", output);
+    own(out, "callsBeforeBranches", calls.length());
+    const auto condition = find(output.get("nodes"), [](const JSValue& value) {
+        return value.get("type").strictEquals("ConditionalNode");
+    }, "Transition branches missing");
+    if (mode.strictEquals("changed")) selectedMask.set("uvNode", newCoordMask);
+    const auto ifBody = condition.get("ifNode");
+    const auto elseBody = condition.get("elseNode");
+    own(out, "masked", stacked([&] { return invoke(ifBody, "jsFunc")(); }));
+    own(out, "linear", stacked([&] { return invoke(elseBody, "jsFunc")(); }));
+    if (mode.strictEquals("nodes")) {
+        const auto raw = ctor.construct({a, b, mask, 0, 0, 0});
+        own(out, "rawParameters", array({raw.get("mixRatioNode"), raw.get("thresholdNode"), raw.get("useTextureNode")}));
+        own(out, "sources", array({factory.toString(), outer.get("jsFunc").toString(),
+            ifBody.get("jsFunc").toString(), elseBody.get("jsFunc").toString()}));
+    }
+    own(out, "calls", calls);
+    return Graph(true)(out);
+}
+
 JSValue evaluate(const JSValue& request) {
     const auto kind = request.get("kind");
     const auto mode = request.get("mode");
@@ -698,6 +798,7 @@ JSValue evaluate(const JSValue& request) {
     if (kind.strictEquals("chromaticAberration")) return chromaticAberrationEffect(mode);
     if (kind.strictEquals("sobel")) return sobelEffect(mode);
     if (kind.strictEquals("sharpen")) return sharpenEffect(mode);
+    if (kind.strictEquals("transition")) return transitionEffect(mode);
     if (kind.strictEquals("circle") || kind.strictEquals("motionBlur") || kind.strictEquals("lensDirt") ||
         kind.strictEquals("hashBlur") || kind.strictEquals("boxBlur") || kind.strictEquals("radialBlur"))
         return displayEffect(kind.toString(), mode);

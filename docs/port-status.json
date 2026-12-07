@@ -266,9 +266,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 703,
+    "partial-unverified": 704,
     "vulkan-port-pending": 290,
-    "missing": 238,
+    "missing": 237,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -282,8 +282,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 238,
-        "partial-unverified": 238,
+        "missing": 237,
+        "partial-unverified": 239,
         "dependency-unverified": 20
       }
     }
@@ -650,7 +650,7 @@
       "path": "examples/jsm/tsl/display",
       "upstreamFiles": 49,
       "moduleCount": 49,
-      "modulesWithCppFiles": 15,
+      "modulesWithCppFiles": 16,
       "verifiedComplete": 0
     },
     {
@@ -34572,11 +34572,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "0511bf592bce1114af3026893708ea2abad18d30db7bf58012fdcb69aa3a8247",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/tsl/display/TransitionNode.h",
+      "implementation": "examples/jsm/tsl/display/TransitionNode.cpp",
       "expectedHeader": "examples/jsm/tsl/display/TransitionNode.h",
       "expectedImplementation": "examples/jsm/tsl/display/TransitionNode.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {

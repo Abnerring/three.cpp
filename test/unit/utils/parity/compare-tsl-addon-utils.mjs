@@ -28,6 +28,8 @@ const sobelModule = await load('examples/jsm/tsl/display/SobelOperatorNode.js');
 assert.deepEqual(Object.keys(sobelModule), ['default', 'sobel']);
 const sharpenModule = await load('examples/jsm/tsl/display/SharpenNode.js');
 assert.deepEqual(Object.keys(sharpenModule), ['default', 'sharpen']);
+const transitions = await load('examples/jsm/tsl/display/TransitionNode.js');
+assert.deepEqual(Object.keys(transitions), ['default', 'transition']);
 const displays = {};
 for (const [file, name] of [['Shape', 'circle'], ['MotionBlur', 'motionBlur'], ['lensDirt', 'lensDirt'], ['hashBlur', 'hashBlur'], ['boxBlur', 'boxBlur'], ['radialBlur', 'radialBlur']]) {
     const module = await load('examples/jsm/tsl/display/' + file + '.js');
@@ -392,6 +394,82 @@ function displayEffect(kind, mode) {
     return graph(output, true);
 }
 
+function transitionEffect(mode) {
+    const {default: TransitionNode, transition} = transitions;
+    const coordA = tsl.vec2(.125, .875), coordMask = tsl.vec2(.3, .65);
+    const newCoordA = tsl.vec2(.25, .5), newCoordMask = tsl.vec2(.75, .5);
+    const ratio = tsl.float(.375), threshold = tsl.float(.25), useTexture = tsl.int(1);
+    const calls = [];
+    function sampled(name, coord) {
+        const source = texture(name);
+        return new tsl.SampleNode(uv => { calls.push([name, uv]); return source.sample(uv); }, coord);
+    }
+    const a = sampled('a', coordA), b = sampled('b'), mask = sampled('mask', coordMask);
+    let args = [a, b, mask, ratio, threshold, useTexture];
+    if (mode === 'converted') {
+        function pass(name, input) {
+            return { isPassNode: true, getTextureNode() { calls.push(name); return input; } };
+        }
+        args = [tsl.vec4(.18, .39, .74, .61), pass('b pass', b), pass('mask pass', mask), ratio, threshold, useTexture];
+    } else if (mode === 'numeric') {
+        args = [a, b, mask, 0, 0, 0];
+    } else if (mode === 'omitted') {
+        args = [a, b, mask];
+    }
+    const effect = mode === 'nodes' ? new TransitionNode(...args) : transition(...args);
+    const selectedA = effect.textureNodeA, selectedMask = effect.mixTextureNode;
+    const out = {
+        classInfo: [TransitionNode.type, TransitionNode.length, transition.length, effect.setup.length,
+            effect instanceof TransitionNode, effect instanceof Node, effect.nodeType],
+        identity: [selectedA === a, effect.textureNodeB === b, selectedMask === mask,
+            effect.mixRatioNode === ratio, effect.thresholdNode === threshold, effect.useTextureNode === useTexture],
+        coordinates: [coordA, coordMask, newCoordA, newCoordMask],
+        textures: [selectedA, effect.textureNodeB, selectedMask],
+        parameters: [effect.mixRatioNode, effect.thresholdNode, effect.useTextureNode]
+    };
+    const invocation = effect.setup();
+    out.invocation = invocation;
+    const outer = invocation.node.shaderNode;
+    if (mode === 'changed') {
+        effect.textureNodeA = texture('replacement A');
+        effect.textureNodeB = texture('replacement B');
+        effect.mixTextureNode = texture('replacement mask');
+        effect.mixRatioNode = tsl.float(.875);
+        effect.thresholdNode = tsl.float(.125);
+        effect.useTextureNode = tsl.int(0);
+        selectedA.uvNode = newCoordA;
+    }
+    try {
+        out.output = stacked(() => outer.jsFunc());
+    } catch (error) {
+        if (mode !== 'omitted' || !(error instanceof TypeError)) throw error;
+        out.error = error.name;
+        out.calls = calls;
+        assert.equal(calls.length, 2);
+        return graph(out, true);
+    }
+    assert.notEqual(mode, 'omitted');
+    out.callsBeforeBranches = calls.length;
+    const condition = find(out.output.nodes, value => value.type === 'ConditionalNode');
+    assert(condition, 'Transition branches missing');
+    if (mode === 'changed') selectedMask.uvNode = newCoordMask;
+    out.masked = stacked(() => condition.ifNode.jsFunc());
+    out.linear = stacked(() => condition.elseNode.jsFunc());
+    if (mode === 'nodes') {
+        const raw = new TransitionNode(a, b, mask, 0, 0, 0);
+        out.rawParameters = [raw.mixRatioNode, raw.thresholdNode, raw.useTextureNode];
+        out.sources = [transition, outer.jsFunc, condition.ifNode.jsFunc, condition.elseNode.jsFunc]
+            .map(fn => fn.toString().replace(/\r?\n/g, '\r\n'));
+    }
+    out.calls = calls;
+    assert.equal(calls.length, out.callsBeforeBranches + 1);
+    assert.equal(calls.at(-1)[0], 'mask');
+    assert.equal(calls.at(-1)[1], mode === 'changed' ? newCoordMask : coordMask);
+    if (mode === 'converted') assert.deepEqual(calls.slice(0, 2), ['b pass', 'mask pass']);
+    else assert.equal(calls[0][1], mode === 'changed' ? newCoordA : coordA);
+    return graph(out, true);
+}
+
 function evaluate({ kind, mode }) {
     switch (kind) {
     case 'skybox': {
@@ -444,6 +522,7 @@ function evaluate({ kind, mode }) {
     case 'chromaticAberration': return chromaticAberrationEffect(mode);
     case 'sobel': return sobelEffect(mode);
     case 'sharpen': return sharpenEffect(mode);
+    case 'transition': return transitionEffect(mode);
     case 'circle': case 'motionBlur': case 'lensDirt': case 'hashBlur': case 'boxBlur': case 'radialBlur': return displayEffect(kind, mode);
     default: throw new Error('Unknown TSL addon scenario');
     }
@@ -463,7 +542,8 @@ const cases = [
     ...['default', 'explicit', 'pass', 'sample', 'converted', 'changed'].map(mode => ({kind: 'sobel', mode})),
     ...['default', 'nodes', 'zero', 'converted', 'changed'].map(mode => ({kind: 'sharpen', mode})),
     ...['hashBlur', 'boxBlur', 'radialBlur'].flatMap(kind =>
-        ['default', 'explicit', 'premultiplied', 'zero', 'converted'].map(mode => ({ kind, mode })))
+        ['default', 'explicit', 'premultiplied', 'zero', 'converted'].map(mode => ({ kind, mode }))),
+    ...['nodes', 'numeric', 'converted', 'changed', 'omitted'].map(mode => ({kind: 'transition', mode}))
 ];
 function normalizeLayoutNames(graphs) {
     const names = new Map();

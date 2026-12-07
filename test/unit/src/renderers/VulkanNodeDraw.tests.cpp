@@ -59,6 +59,7 @@
 #include "tsl/display/RGBShiftNode.h"
 #include "tsl/display/SharpenNode.h"
 #include "tsl/display/SobelOperatorNode.h"
+#include "tsl/display/TransitionNode.h"
 #include "tsl/display/MotionBlur.h"
 #include "tsl/display/Shape.h"
 #include "tsl/display/boxBlur.h"
@@ -1175,6 +1176,44 @@ void runDisplayAddons(bool validation) {
     expectPixel(lensPixels, 5, 12, {40, 16, 0}, "Lens dirt cropped left column and per-channel intensity", 1);
     expectPixel(lensPixels, 42, 12, {0, 48, 24}, "Lens dirt cropped right column and per-channel intensity", 1);
     expectPixel(lensPixels, 5, 36, black, "Lens dirt masked by dark input");
+
+    {
+        const auto transition = nativeTransitionNodeBinding("transition");
+        const auto sourceA = texture(1, 1, {red}, {223});
+        const auto sourceB = texture(1, 1, {blue}, {47});
+        const auto mask = texture(3, 1, {{0, 255, 120}, {64, 29, 230}, {255, 0, 120}}, {255, 0, 100});
+        auto options = JSValue::object();
+        options.set("colorSpace", LinearSRGBColorSpace);
+        const auto target = nativeRenderTargetConstructor().construct({size, size, options});
+        renderer.setRenderTarget(target);
+        // Readback from fixed three.js 11738a9d WebGPU includes both source alpha values and their interpolation.
+        using RGBA = std::array<std::uint8_t, 4>;
+        constexpr std::array<RGBA, 3> masked{{{255, 0, 0, 223}, {126, 0, 128, 134}, {0, 0, 255, 47}}};
+        constexpr RGBA linear{64, 0, 191, 91};
+        for (const auto useTexture : {1, 0, 2}) {
+            auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+            material.set("blending", NoBlending);
+            material.set("fragmentNode", transition.call({}, {sourceA, sourceB, mask, .25, .25, useTexture}));
+            renderer.render(textureScene(material), camera);
+            const auto pixels = await(renderer.readRenderTargetPixelsAsync(target, 0, 0, size, size));
+            for (unsigned i = 0; i < masked.size(); ++i) {
+                const auto x = 8 + 16 * i;
+                const auto offset = (size / 2 * size + x) * 4;
+                const auto& expected = useTexture == 1 ? masked[i] : linear;
+                for (unsigned channel = 0; channel < expected.size(); ++channel) {
+                    const auto value = pixels.get(JSValue(offset + channel)).toNumber();
+                    if (std::abs(value - expected[channel]) > 1) {
+                        throw std::runtime_error("Transition useTexture=" + std::to_string(useTexture) + " at x=" +
+                                                 std::to_string(x) + " channel " + std::to_string(channel) +
+                                                 " expected " + std::to_string(expected[channel]) + ", got " +
+                                                 std::to_string(value));
+                    }
+                }
+            }
+        }
+        renderer.setRenderTarget(nullptr);
+        call(target, "dispose");
+    }
 
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }

@@ -1,3 +1,9 @@
+# 2026-12-08 TSL TransitionNode
+
+固定版 three.js `11738a9d55e50` 的 TSL 扩展探针通过 64 个场景，其中 5 个覆盖转场节点。差分核对导出和参数、自定义 UV、纹理转换、遮罩与无贴图分支、节点属性替换。核心 PostProcessingUtils 差分和 1,251 个模块的源码审计也通过。
+
+Windows MSVC RelWithDebInfo 的 Vulkan 显示扩展套件通过 Khronos 同步验证。转场测试按固定版 Edge WebGPU 的线性 RGBA8 读回核对 9 组像素，覆盖 `useTexture` 为 1、0 和 2 时的颜色与 alpha 插值。每通道允许相差 1 个字节。遮罩半混合点的读回为 `(126, 0, 128, 134)`，无贴图分支为 `(64, 0, 191, 91)`。
+
 # 2026-12-08 TSL ChromaticAberrationNode
 
 固定版 three.js `11738a9d55e50` 的扩展探针通过 59 个差分场景，其中 7 个覆盖色差节点。探针核对默认值、纹理转换、节点求值、采样顺序及自定义 UV。固定版省略 `center` 时传入 `null`，延迟求值会抛出 `TypeError`。
