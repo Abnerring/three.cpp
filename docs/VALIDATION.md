@@ -1,3 +1,9 @@
+# 2026-12-08 现代 Vulkan 图形着色器缓存
+
+Windows Vulkan 在开启 Khronos 同步验证时通过 `VulkanDynamicLightingTests --validation`、`VulkanNodeDrawTests --validation --texture-filter-change` 和完整的 `VulkanNodeDrawTests --validation`。测试覆盖变更灯光数量和颜色时复用着色器，新灯型和材质释放触发重建，相同和不同类型的顶点属性替换，MRT 附件重排，以及同一纹理节点在最近邻、线性和最近邻之间切换时的像素结果。
+
+缓存随 RenderObject 和节点管理器释放。带纹理绑定的绘制重新生成 WGSL 和绑定，两个阶段的 WGSL 完全一致时复用 SPIR-V。ArrayCamera 和场景覆盖材质继续逐次构建。Linux 和 macOS 的 GPU 结果待实测。
+
 # 2026-12-08 SimplifyModifier
 
 固定版 three.js 差分覆盖 39 个场景，每个场景都核对原生 C++ 和托管入口，共 78 次。用例覆盖索引与非索引几何、属性和顶点重映射、交错缓冲的共享、morph target 焊接，以及自定义 `map()` 抛出的异常。完整扩展单测通过 1,481 个用例和 40,362 条断言。固定版审计核对 1,251 个模块，审计自测 5 项均通过。

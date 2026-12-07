@@ -52,6 +52,15 @@ void run(bool validation) {
     const auto camera = nativePerspectiveCameraConstructor().construct({70, 1, .1, 10});
     const auto material = nativeMeshLambertNodeMaterialConstructor().construct();
     const auto mesh = nativeMeshConstructor().construct({nativePlaneGeometryConstructor().construct({4, 4}), material});
+    auto builds = JSValue::array();
+    renderer.object().get("debug").set("onNodeBuilderCreated", JSValue::function(
+        +[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+            if (arg(args, 1).sameValue(captures[0])) {
+                auto builds = captures[1];
+                builds.set(builds.length(), true);
+            }
+            return {};
+        }, {mesh, builds}));
     invoke(mesh.get("position"), "set")({0, 0, -2});
     invoke(scene, "add")({mesh});
     const auto node = lighting.getNode(scene);
@@ -82,8 +91,32 @@ void run(bool validation) {
     sample({0, 64, 64}, "Recolored point light in the existing batch");
     invoke(scene, "remove")({red, green});
     sample({0, 0, 0}, "Empty but retained point batch");
+    if (builds.length() != 1)
+        throw std::runtime_error("Expected one mesh shader build over four point-light frames, got " +
+            std::to_string(builds.length()));
     if (!pointBatch.sameValue(batches.get("PointLight")) || !cacheKey.sameValue(invoke(node, "customCacheKey")()))
         throw std::runtime_error("Changing the point light count must retain the batch and shader cache key");
+
+    const auto addedType = nativeAmbientLightConstructor().construct({0xff0000, intensity});
+    invoke(scene, "add")({addedType});
+    sample({64, 0, 0}, "First ambient light after the point batch");
+    if (builds.length() != 2) throw std::runtime_error("A new light type must build a second mesh shader");
+    invoke(addedType.get("color"), "setHex")({0x0000ff});
+    sample({0, 0, 64}, "Updated ambient uniform");
+    if (builds.length() != 2) throw std::runtime_error("Updating the ambient color rebuilt the shader");
+    invoke(material, "dispose")();
+    sample({0, 0, 64}, "First draw after material disposal");
+    if (builds.length() != 3) throw std::runtime_error("Disposing the material must evict the mesh shader");
+
+    const auto geometry = mesh.get("geometry");
+    const auto initialPosition = invoke(geometry, "getAttribute")({"position"});
+    const auto shifted = nativePlaneGeometryConstructor().construct({4, 4});
+    invoke(shifted, "translate")({8, 0, 0});
+    invoke(geometry, "setAttribute")({"position", invoke(shifted, "getAttribute")({"position"})});
+    sample({0, 0, 0}, "Replacement vertex buffer moves the plane away from the sample");
+    invoke(geometry, "setAttribute")({"position", initialPosition});
+    sample({0, 0, 64}, "Restored vertex buffer");
+    if (builds.length() != 3) throw std::runtime_error("Replacing a vertex buffer of the same layout rebuilt the shader");
 
     // Use a fresh scene so the mixed-light shader fits the reference device's uniform buffer limit.
     scene = nativeSceneConstructor().construct();

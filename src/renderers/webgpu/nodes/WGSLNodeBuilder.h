@@ -60,14 +60,24 @@ struct WGSLVertexAttribute {
     std::uint32_t location;
     std::string name;
     std::string type;
-    JSValue attribute;
+    JSValue node; // Absent for attributes fetched by name from the current geometry.
+    std::string inferredType;
+
+    JSValue resolve(const JSValue& geometry) const;
+    static std::string inferType(const JSValue& attribute);
+};
+
+struct WGSLGraphicsStorageBinding {
+    std::uint32_t group;
+    std::uint32_t binding;
+    JSValue node;
 };
 
 struct WGSLGraphicsProgram {
     std::string vertexSource;
     std::string fragmentSource;
     std::vector<WGSLVertexAttribute> attributes;
-    std::vector<WGSLComputeStorageBinding> storageBindings;
+    std::vector<WGSLGraphicsStorageBinding> storageBindings;
     std::vector<WGSLComputeUniformBinding> uniformBindings;
     std::vector<WGSLTextureBinding> textureBindings;
     JSValue updateNodes;

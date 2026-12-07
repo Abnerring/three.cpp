@@ -1,5 +1,6 @@
 #include "cameras/ArrayCamera.h"
 #include "cameras/OrthographicCamera.h"
+#include "core/BufferAttribute.h"
 #include "core/JSGlobal.h"
 #include "core/JSPromise.h"
 #include "core/RenderTarget.h"
@@ -19,6 +20,7 @@
 #include "nodes/accessors/Texture3DNode.h"
 #include "nodes/accessors/TextureNode.h"
 #include "nodes/functions/BSDF/DFGLUT.h"
+#include "nodes/core/AttributeNode.h"
 #include "nodes/core/IndexNode.h"
 #include "nodes/core/MRTNode.h"
 #include "nodes/core/PropertyNode.h"
@@ -418,6 +420,44 @@ void runPositionNode(WebGPURenderer& renderer, const JSValue& camera) {
     pixels = renderer.vulkanBackend().readPixels();
     expectPixel(pixels, 12, black, "Left sample after the uniform changed");
     expectPixel(pixels, 34, blue, "positionNode used the updated uniform");
+}
+
+void runVertexAttributeTypeChange(WebGPURenderer& renderer, const JSValue& camera) {
+    const auto geometry = nativePlaneGeometryConstructor().construct({1, 1});
+    const auto setAttribute = [&](const JSValue& attributeCtor, int value) {
+        auto values = JSValue::array();
+        for (std::size_t i = 0; i < 4; ++i) values.set(i, value);
+        call(geometry, "setAttribute", {"level", attributeCtor.construct({values, 1})});
+    };
+    setAttribute(nativeFloat32BufferAttributeConstructor(), 1);
+
+    const auto tsl = nativeTSLBase();
+    const auto attribute = nativeAttributeNodeBinding("attribute").call({}, {"level"});
+    const auto value = tsl.get("float").call({}, {attribute});
+    const auto scene = nativeSceneConstructor().construct();
+    const auto fragment = tsl.get("vec4").call({}, {value, call(value, "oneMinus"), 0, 1});
+    const auto mesh = quad(geometry, fragment, .1, 0, 0);
+    call(scene, "add", {mesh});
+    auto debug = renderer.object().get("debug");
+    const auto previousCallback = debug.get("onNodeBuilderCreated");
+    const auto builds = JSValue::array();
+    debug.set("onNodeBuilderCreated", JSValue::function(
+        +[](const JSValue&, const Args& arguments, const Args& captures) -> JSValue {
+            if (arguments.size() > 1 && arguments[1].sameValue(captures[0])) {
+                auto builds = captures[1];
+                builds.set(builds.length(), true);
+            }
+            return {};
+        }, {mesh, builds}));
+    renderer.render(scene, camera);
+    expectPixel(renderer.vulkanBackend().readPixels(), size / 2, red, "Float vertex attribute");
+    require(builds.length() == 1, "The float vertex input did not build its shader");
+
+    setAttribute(nativeUint32BufferAttributeConstructor(), 0);
+    renderer.render(scene, camera);
+    expectPixel(renderer.vulkanBackend().readPixels(), size / 2, green, "Unsigned replacement vertex attribute");
+    require(builds.length() == 2, "Changing the vertex input from float to unsigned reused the float shader");
+    debug.set("onNodeBuilderCreated", previousCallback);
 }
 
 void runArrayCamera(WebGPURenderer& renderer, const JSValue& singleCamera) {
@@ -1171,6 +1211,30 @@ void runTextureLoad(WebGPURenderer& renderer, const JSValue& camera) {
     expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, magenta, "textureLoad after replacing its texture");
 }
 
+void runTextureFilterChange(WebGPURenderer& renderer, const JSValue& camera) {
+    const auto bytes = nativeGlobalBinding("Uint8Array").construct({8});
+    setTexel(bytes, 0, red);
+    setTexel(bytes, 1, blue);
+    auto texture = nativeDataTextureConstructor().construct({bytes, 2, 1});
+    const auto uv = nativeTSLBaseBinding("vec2").call({}, {.5, .5});
+    const auto sample = nativeTextureNodeBinding("texture").call({}, {texture, uv});
+    auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+    material.set("fragmentNode", sample);
+    const auto scene = textureScene(material);
+
+    // Keep the scene, material, and texture node on the same render object when changing the texture.
+    const auto draw = [&](double filter, RGB expected, const char* label) {
+        texture.set("minFilter", filter);
+        texture.set("magFilter", filter);
+        texture.set("needsUpdate", true);
+        renderer.render(scene, camera);
+        expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, expected, label, 1);
+    };
+    draw(NearestFilter, blue, "Nearest sample before changing the filters");
+    draw(LinearFilter, {128, 0, 128}, "Linear sample after changing the filters");
+    draw(NearestFilter, blue, "Nearest sample after restoring the filters");
+}
+
 void runSampledDataFormats(WebGPURenderer& renderer, const JSValue& camera) {
     // Read halfway between two texels using the same filters as the DFG lookup texture.
     const auto uv = nativeTSLBaseBinding("vec2").call({}, {.5, .5});
@@ -1837,8 +1901,8 @@ void runMultipleRenderTargets(WebGPURenderer& renderer, const JSValue& camera) {
         renderer.render(scene, camera);
         renderer.setMRT(nullptr).setRenderTarget(nullptr);
 
-        const auto expectAttachment = [&](std::uint32_t index, std::uint32_t row, RGB color) {
-            const auto bytes = await(renderer.readRenderTargetPixelsAsync(target, size / 2, row, 1, 1, index, layer));
+        const auto expectAttachment = [&](const JSValue& renderTarget, std::uint32_t index, std::uint32_t row, RGB color) {
+            const auto bytes = await(renderer.readRenderTargetPixelsAsync(renderTarget, size / 2, row, 1, 1, index, layer));
             if (!bytes.get("length").strictEquals(4) || !bytes.get("0").strictEquals(color[0]) ||
                 !bytes.get("1").strictEquals(color[1]) || !bytes.get("2").strictEquals(color[2]) ||
                 !bytes.get("3").strictEquals(255)) {
@@ -1846,19 +1910,27 @@ void runMultipleRenderTargets(WebGPURenderer& renderer, const JSValue& camera) {
                                          " with samples=" + std::to_string(samples) + " and layer=" + std::to_string(layer));
             }
         };
-        expectAttachment(0, size / 4, red);
-        expectAttachment(1, size / 4, green);
-        expectAttachment(1, size * 3 / 4, blue);
+        expectAttachment(target, 0, size / 4, red);
+        expectAttachment(target, 1, size / 4, green);
+        expectAttachment(target, 1, size * 3 / 4, blue);
 
         if (samples == 0) {
+            const auto reordered = nativeRenderTargetConstructor().construct({size, size, options});
+            reordered.get("textures").get(JSValue(0u)).set("name", "auxColor");
+            reordered.get("textures").get(JSValue(1u)).set("name", "output");
+            renderer.setMRT(mrt).setRenderTarget(reordered);
+            renderer.render(scene, camera);
+            expectAttachment(reordered, 0, size / 4, green);
+            expectAttachment(reordered, 1, size / 4, red);
+
             Color previousColor;
             renderer.getClearColor(previousColor);
             const auto previousAlpha = renderer.getClearAlpha();
             renderer.setClearColor(Color(0, 1, 0));
             renderer.setMRT(mrt).setRenderTarget(target, layer);
             renderer.clearColor();
-            expectAttachment(0, size / 4, green);
-            expectAttachment(1, size / 4, black);
+            expectAttachment(target, 0, size / 4, green);
+            expectAttachment(target, 1, size / 4, black);
             renderer.setMRT(nullptr).setRenderTarget(nullptr);
             renderer.setClearColor(previousColor, previousAlpha);
         }
@@ -3748,7 +3820,7 @@ void runSrgbTextureNode(WebGPURenderer& renderer, const JSValue& camera) {
     expectPixel(renderer.vulkanBackend().readPixels(), 24, 24, {55, 13, 134}, "Linear sample of an sRGB texture", 1);
 }
 
-void run(bool validation) {
+void run(bool validation, bool textureFilterChangeOnly = false) {
     WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
     // These readbacks compare raw shader outputs and screen depth. Output
     // conversion and blending in the intermediate are covered by RendererOutputTargetTests.
@@ -3760,6 +3832,12 @@ void run(bool validation) {
     const auto scene = nativeSceneConstructor().construct();
     const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
     call(camera.get("position"), "set", {.1, 0, 3});
+
+    runTextureFilterChange(renderer, camera);
+    if (textureFilterChangeOnly) {
+        for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
+        return;
+    }
 
     const auto geometry = nativePlaneGeometryConstructor().construct({.9, .8});
     const auto vec4 = nativeTSLBase().get("vec4");
@@ -3784,6 +3862,7 @@ void run(bool validation) {
     runBasicMaterial(renderer, camera);
     runCustomSort(renderer, camera);
     runPositionNode(renderer, camera);
+    runVertexAttributeTypeChange(renderer, camera);
     runArrayCamera(renderer, camera);
     runDecodedTextures(renderer, camera);
     runTextureMap(renderer, camera);
@@ -3833,6 +3912,7 @@ int main(int argc, char** argv) {
         bool reversedDepth = false;
         bool renderObjectFunction = false;
         bool overrideMaterial = false;
+        bool textureFilterChange = false;
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
         bool displayAddons = false;
         bool clusteredLights = false;
@@ -3845,6 +3925,7 @@ int main(int argc, char** argv) {
             else if (option == "--reversed-depth") reversedDepth = true;
             else if (option == "--render-object-function") renderObjectFunction = true;
             else if (option == "--override-material") overrideMaterial = true;
+            else if (option == "--texture-filter-change") textureFilterChange = true;
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
             else if (option == "--display-addons") displayAddons = true;
             else if (option == "--clustered-lights") clusteredLights = true;
@@ -3875,6 +3956,11 @@ int main(int argc, char** argv) {
             return 0;
         }
 #endif
+        if (textureFilterChange) {
+            run(validation, true);
+            std::cout << "Texture filter changes Vulkan pixels passed\n";
+            return 0;
+        }
         if (overrideMaterial) {
             runOverrideMaterial(validation);
             std::cout << "Native scene override material callbacks and pixels passed\n";

@@ -711,10 +711,129 @@ struct Renderer::State {
         call(renderer.get("backend"), "initRenderTarget", {context});
     }
 
+    using OutputLayout = std::vector<std::pair<std::string, std::string>>;
+
+    struct GraphicsProgram {
+        struct Shaders {
+            std::vector<std::uint32_t> vertex, fragment;
+        };
+
+        WGSLGraphicsProgram nodes;
+        std::shared_ptr<const Shaders> shaders;
+        OutputLayout outputs;
+        static constexpr auto tag = "Renderer.GraphicsProgram";
+
+        static std::vector<JSNativeOwnerNode> ownership(const JSValue& self) {
+            const auto compiled = std::static_pointer_cast<GraphicsProgram>(self.hostPayload(tag));
+            const auto& program = compiled->nodes;
+            JSNativeOwnerNode owner{compiled, {&program.updateNodes, &program.updateBeforeNodes, &program.updateAfterNodes}, {}};
+            for (const auto& input : program.attributes) owner.roots.push_back(&input.node);
+            for (const auto& binding : program.storageBindings) owner.roots.push_back(&binding.node);
+            for (const auto& binding : program.uniformBindings)
+                for (const auto& field : binding.fields) owner.roots.push_back(&field.node);
+            for (const auto& binding : program.textureBindings) owner.roots.push_back(&binding.node);
+            return {std::move(owner)};
+        }
+    };
+
+#ifdef THREECPP_HAS_NATIVE_TINT
+    static std::optional<OutputLayout> graphicsOutputLayout(const JSValue& renderer) {
+        const auto target = call(renderer, "getRenderTarget");
+        if (target.isNull()) return OutputLayout{};
+        if (!target.isObject()) return std::nullopt;
+        const auto textures = target.get("textures");
+        if (textures.type() != JSValue::Type::Array) return std::nullopt;
+
+        // MRTNode chooses WGSL output locations by attachment name. The context key only uses formats.
+        OutputLayout outputs;
+        outputs.reserve(textures.length());
+        const auto textureType = nativeNodeUtilsBinding("getTextureType");
+        for (std::uint32_t i = 0; i < textures.length(); ++i) {
+            const auto texture = textures.get(JSValue(i));
+            if (!texture.isObject()) return std::nullopt;
+            const auto name = texture.get("name");
+            if (name.type() != JSValue::Type::String) return std::nullopt;
+            const auto type = textureType.call({}, {texture});
+            if (type.type() != JSValue::Type::String) return std::nullopt;
+            outputs.emplace_back(name.string(), type.string());
+        }
+        return outputs;
+    }
+
+    static bool matchesVertexAttributes(const WGSLGraphicsProgram& program, const JSValue& geometry) {
+        return std::all_of(program.attributes.begin(), program.attributes.end(), [&](const auto& input) {
+            // The geometry key records attribute size and normalization, but does not cover array types.
+            return !input.inferredType.empty() &&
+                input.inferredType == WGSLVertexAttribute::inferType(input.resolve(geometry));
+        });
+    }
+
+    static std::shared_ptr<GraphicsProgram> graphicsProgramFor(const JSValue& renderObject, const JSValue& object,
+        const JSValue& renderer, const JSValue& scene, const JSValue& camera, const JSValue& lights,
+        const JSValue& material, const JSValue& clippingContext) {
+        // Array camera accessors currently allocate or replace shared matrix arrays during build.
+        // Overrides temporarily borrow node properties from the source material for each draw.
+        const auto outputs = renderObject.isObject() && !camera.get("isArrayCamera").toBoolean() &&
+            !material.strictEquals(scene.get("overrideMaterial")) ? graphicsOutputLayout(renderer) : std::nullopt;
+        const bool cacheable = outputs.has_value();
+        JSValue data, holder;
+        std::shared_ptr<GraphicsProgram> previous;
+        const auto geometryKey = cacheable ? call(renderObject, "getGeometryCacheKey") : JSValue{};
+        if (cacheable) {
+            data = call(renderer.get("_nodes"), "get", {renderObject});
+            holder = data.getInternalSlot(GraphicsProgram::tag);
+            if (holder.isObject() && holder.get("camera").strictEquals(camera) &&
+                holder.get("scene").strictEquals(scene) && holder.get("geometryKey").strictEquals(geometryKey) &&
+                holder.get("side").strictEquals(material.get("side")) &&
+                holder.get("fragmentNode").strictEquals(material.get("fragmentNode")) &&
+                holder.get("vertexNode").strictEquals(material.get("vertexNode"))) {
+                const auto cached = std::static_pointer_cast<GraphicsProgram>(holder.hostPayload(GraphicsProgram::tag));
+                if (cached->outputs == *outputs && matchesVertexAttributes(cached->nodes, object.get("geometry"))) {
+                    if (cached->nodes.textureBindings.empty()) return cached;
+                    // Texture properties can change the generated shader and binding layout independently of the material.
+                    previous = cached;
+                }
+            }
+        }
+        auto compiled = std::make_shared<GraphicsProgram>();
+        auto& nodes = compiled->nodes;
+        nodes = buildWGSLGraphicsProgram(object, renderer, scene, camera, lights, material, clippingContext);
+        if (previous && previous->nodes.vertexSource == nodes.vertexSource &&
+                        previous->nodes.fragmentSource == nodes.fragmentSource) {
+            compiled->shaders = previous->shaders;
+        } else {
+            auto vertex = VulkanWgslCompiler::compile(nodes.vertexSource, "main", "TSL vertex");
+            if (!vertex.compiled) throw std::runtime_error(vertex.diagnostics);
+            auto fragment = VulkanWgslCompiler::compile(nodes.fragmentSource, "main", "TSL fragment");
+            if (!fragment.compiled) throw std::runtime_error(fragment.diagnostics);
+            compiled->shaders = std::make_shared<GraphicsProgram::Shaders>(GraphicsProgram::Shaders{
+                std::move(vertex.spirv), std::move(fragment.spirv)});
+        }
+        if (cacheable && outputs == graphicsOutputLayout(renderer) && matchesVertexAttributes(nodes, object.get("geometry"))) {
+            compiled->outputs = *outputs;
+            holder = JSValue::hostObject(compiled, compiled.get(), GraphicsProgram::tag);
+            static const auto hooks = [] {
+                auto methods = std::make_shared<JSHostObjectHooks>();
+                methods->nativeOwnership = GraphicsProgram::ownership;
+                return methods;
+            }();
+            holder.setHostHooks(hooks);
+            holder.set("camera", camera);
+            holder.set("scene", scene);
+            holder.set("geometryKey", geometryKey);
+            holder.set("side", material.get("side"));
+            holder.set("fragmentNode", material.get("fragmentNode"));
+            holder.set("vertexNode", material.get("vertexNode"));
+            data.setInternalSlot(GraphicsProgram::tag, holder);
+        }
+        return compiled;
+    }
+#endif
+
     // A draw can be submitted immediately or kept alive until its array layer is rendered.
     struct PreparedDraw {
         VulkanNodeRender::Draw command;
-        std::vector<std::uint32_t> vertex, fragment;
+        std::shared_ptr<const GraphicsProgram> program;
         std::vector<VulkanNodeRender::Attribute> attributes;
         std::vector<std::vector<std::byte>> uniformData;
         std::vector<VulkanNodeRender::UniformBinding> uniforms;
@@ -727,8 +846,8 @@ struct Renderer::State {
             for (const auto& [uniform, offset] : cameraIndexes)
                 std::memcpy(uniformData[uniform].data() + offset, &cameraIndex, sizeof(cameraIndex));
             for (std::size_t i = 0; i < uniforms.size(); ++i) uniforms[i].bytes = uniformData[i];
-            command.vertex = vertex;
-            command.fragment = fragment;
+            command.vertex = program->shaders->vertex;
+            command.fragment = program->shaders->fragment;
             command.attributes = attributes;
             command.uniforms = uniforms;
             command.storage = storage;
@@ -1277,11 +1396,10 @@ struct Renderer::State {
         end = std::min(end, count);
 
         if (end >= start) {
-            const auto program = buildWGSLGraphicsProgram(drawObjectValue, renderer, scene, camera, lights, drawMaterial, clippingContext);
-            auto vertex = VulkanWgslCompiler::compile(program.vertexSource, "main", "TSL vertex");
-            if (!vertex.compiled) throw std::runtime_error(vertex.diagnostics);
-            auto fragment = VulkanWgslCompiler::compile(program.fragmentSource, "main", "TSL fragment");
-            if (!fragment.compiled) throw std::runtime_error(fragment.diagnostics);
+            PreparedDraw draw;
+            draw.program = graphicsProgramFor(renderObject, drawObjectValue, renderer, scene, camera, lights,
+                                              drawMaterial, clippingContext);
+            const auto& program = draw.program->nodes;
 
             const auto update = [&](const JSValue& nodes, void (NodeFrame::*method)(JSValue)) {
                 forEach(nodes, [&](const JSValue& node) {
@@ -1303,13 +1421,10 @@ struct Renderer::State {
             update(program.updateBeforeNodes, &NodeFrame::updateBeforeNode);
             update(program.updateNodes, &NodeFrame::updateNode);
 
-            PreparedDraw draw;
-            draw.vertex = std::move(vertex.spirv);
-            draw.fragment = std::move(fragment.spirv);
             for (const auto& binding : program.storageBindings)
-                draw.storage.push_back({binding.group, binding.binding, binding.attribute});
+                draw.storage.push_back({binding.group, binding.binding, binding.node.get("value")});
             for (const auto& attribute : program.attributes)
-                draw.attributes.push_back({attribute.location, attribute.name, attribute.attribute});
+                draw.attributes.push_back({attribute.location, attribute.name, attribute.resolve(geometry)});
             const bool arrayCamera = camera.get("isArrayCamera").toBoolean();
             draw.uniformData.reserve(program.uniformBindings.size());
             draw.uniforms.reserve(program.uniformBindings.size());

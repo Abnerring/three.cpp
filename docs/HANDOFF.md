@@ -1,3 +1,7 @@
+# 2026-12-08 现代 Renderer 复用图形着色器
+
+现代 Vulkan Renderer 现在随 RenderObject 保存 WGSL 图和 SPIR-V，稳定的动态灯光批次可继续更新数据并复用着色器。缓存核对顶点输入类型和 MRT 附件顺序。纹理绘制逐次更新节点构建和绑定，两个阶段的 WGSL 一致时沿用已编译代码。Windows 动态光照、纹理过滤和完整节点绘制均通过 Khronos 同步验证，覆盖范围见 `docs/VALIDATION.md`。
+
 # 2026-12-08 SimplifyModifier 与扩展工作量
 
 `examples/jsm/modifiers/SimplifyModifier` 使用锁定的 meshoptimizer v1.1 实现简化和顶点重映射，保留固定版非索引几何焊接、支持的属性和托管入口的异步行为。源码和许可证按 SHA-256 锁定，离线构建可指定本地归档。固定版差分的 39 个场景在两个入口全部通过，扩展单测与进度审计均通过。476 个自有扩展中尚缺 242 个对应文件。两种估算和范围见 `docs/NEXT-STEPS.md`。
