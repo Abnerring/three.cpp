@@ -39,6 +39,18 @@ struct ManagedProgramPrepared {
     std::vector<TextureRef> textures;
     VkDescriptorPool descriptorPool = VK_NULL_HANDLE;
     std::vector<VkDescriptorSet> descriptors;
+
+    void retainNodeBuffers() {
+        for (const auto& buffer : buffers) ++buffer->pendingNodeDrawUses;
+        retainedNodeBuffers = true;
+    }
+    ~ManagedProgramPrepared() {
+        if (retainedNodeBuffers)
+            for (const auto& buffer : buffers) --buffer->pendingNodeDrawUses;
+    }
+
+private:
+    bool retainedNodeBuffers = false;
 };
 std::vector<std::shared_ptr<ManagedProgramGpu>> managedProgramGpus;
 std::vector<std::shared_ptr<ManagedProgramPrepared>> managedProgramPrepared;
@@ -621,7 +633,7 @@ BufferRef managedProgramUniform(ManagedProgramGpu& gpu, VulkanProgramUniforms::K
     if (bytes.empty()) throw std::logic_error("Empty reflected uniform block");
     auto& cached = gpu.uniforms[key];
     if (!cached.resource || cached.bytes != bytes) {
-        if (!cached.resource || cached.resource->size != bytes.size() ||
+        if (!cached.resource || cached.resource->size != bytes.size() || cached.resource->pendingNodeDrawUses ||
             (recording && cached.resource->usedEpoch == recordingEpoch))
             cached.resource = sharedBuffer(bytes.size(), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, bytes.data());
         else {

@@ -3,6 +3,7 @@
 #include "renderers/vulkan/VulkanCompute.h"
 #include "math/Vector4.h"
 #include <array>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -33,8 +34,10 @@ struct VulkanNodeRender {
         std::optional<std::uint32_t> stencil;
         bool color;
     };
-    // One renderer pass can span multiple Vulkan command buffers.
+    // Prepare commands in draw order and submit them only once the pass finishes.
     struct PassState {
+        std::vector<std::function<void(PassState&)>> commands;
+        std::weak_ptr<void> attachment;
         std::array<float, 4> blendConstants{};
         std::optional<AttachmentClear> pendingClear;
         JSValue framebuffer;

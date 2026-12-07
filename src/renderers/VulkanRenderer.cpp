@@ -530,6 +530,7 @@ struct VulkanRenderer::Impl {
         VkDeviceMemory memory = VK_NULL_HANDLE;
         VkDeviceSize size = 0;
         std::uint64_t usedEpoch = 0;
+        std::size_t pendingNodeDrawUses = 0;
     } readback;
     // The PMREM box positions, uploaded once at construction.
     Buffer pmremVertices;
@@ -1814,7 +1815,7 @@ struct VulkanRenderer::Impl {
                       VkBufferUsageFlags usage) {
         if (!buffer)
             return;
-        if (values.size() > buffer->size / sizeof(T) ||
+        if (values.size() > buffer->size / sizeof(T) || buffer->pendingNodeDrawUses ||
             (recording && buffer->usedEpoch == recordingEpoch)) {
             // Grow replaced native storage; retain earlier draws' pre-update data.
             buffer = sharedBuffer(std::max<std::size_t>(values.size(), 1) * sizeof(T), usage,
@@ -2361,7 +2362,22 @@ struct VulkanRenderer::Impl {
         api.vkCmdBeginRenderPass(commandBuffer, &render, VK_SUBPASS_CONTENTS_INLINE);
         applyViewportAndScissor();
     }
-    TextureRef renderTargetTexture(const std::shared_ptr<Texture>& texture) {
+    void sampleRenderTarget(const TextureRef& resource) {
+        auto* target = resource->target.get();
+        if (!target || target == active.get()) return;
+        if (std::find(sampledTargets.begin(), sampledTargets.end(), target) == sampledTargets.end()) {
+            if (!recording) throw std::logic_error("Render target sampling requires an active draw recording");
+            api.vkCmdEndRenderPass(commandBuffer);
+            imageBarrier(target->color.image, VK_IMAGE_ASPECT_COLOR_BIT,
+                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+            sampledTargets.push_back(target);
+            resumeRenderPass();
+        }
+    }
+    TextureRef renderTargetTexture(const std::shared_ptr<Texture>& texture, bool deferSampling = false) {
         pruneRenderTargets();
         std::shared_ptr<RenderTarget> owner;
         for (const auto& [key, registration] : targetRegistrations)
@@ -2386,20 +2402,9 @@ struct VulkanRenderer::Impl {
             // The target keeps only a weak alias, so there is no ownership cycle.
             target->sampledTexture = resource;
         }
-        // Active-attachment feedback is a rejected draw, not a Vulkan read/write hazard.
-        if (target == active.get()) return resource;
-        if (!target->initialized) return fallbackTexture(false);
-        if (std::find(sampledTargets.begin(), sampledTargets.end(), target) == sampledTargets.end()) {
-            if (!recording) throw std::logic_error("Render target sampling requires an active draw recording");
-            api.vkCmdEndRenderPass(commandBuffer);
-            imageBarrier(target->color.image, VK_IMAGE_ASPECT_COLOR_BIT,
-                VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-                VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-                VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
-            sampledTargets.push_back(target);
-            resumeRenderPass();
-        }
+        // Active-attachment feedback is rejected by the draw's binding validation.
+        if (target != active.get() && !target->initialized) return fallbackTexture(false);
+        if (!deferSampling) sampleRenderTarget(resource);
         return resource;
     }
     template <typename Ranges, typename CopyRange>
@@ -3663,10 +3668,9 @@ struct VulkanRenderer::Impl {
         return {{static_cast<std::int32_t>(left), static_cast<std::int32_t>(nodeCoordinates || active->managedAttachment ? bottom : height - top)},
                 {static_cast<std::uint32_t>(right - left), static_cast<std::uint32_t>(top - bottom)}};
     }
-    void applyViewportAndScissor(bool nodeCoordinates = false,
-                                 const VulkanNodeRender::Viewport* overrideViewport = nullptr,
-                                 const Vector4* overrideScissor = nullptr) {
-        if (!recording) return;
+    std::pair<VkViewport, VkRect2D> framebufferViewportAndScissor(
+            bool nodeCoordinates, const VulkanNodeRender::Viewport* overrideViewport,
+            const Vector4* overrideScissor) const {
         const auto rectangleValues = overrideViewport ? overrideViewport->rectangle :
             std::array<double, 4>{gpuViewport.x, gpuViewport.y, gpuViewport.z, gpuViewport.w};
         const auto x = std::trunc(rectangleValues[0]), bottom = std::trunc(rectangleValues[1]);
@@ -3694,8 +3698,13 @@ struct VulkanRenderer::Impl {
             // the same rasterization result while clears retain their own box.
             rectangle = {};
         }
+        return {viewport, rectangle};
+    }
+    void applyViewportAndScissor() {
+        if (!recording) return;
+        const auto [viewport, scissor] = framebufferViewportAndScissor(false, nullptr, nullptr);
         api.vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
-        api.vkCmdSetScissor(commandBuffer, 0, 1, &rectangle);
+        api.vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
     }
     void beginGraphicsStorageAccess() {
         VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
@@ -3831,9 +3840,7 @@ struct VulkanRenderer::Impl {
         }
         collectRetiredTargets();
     }
-    void endFrame(GpuTarget* sampledCube = nullptr) {
-        if (active->managedAttachment) { endManagedFramebufferFrame(); return; }
-        api.vkCmdEndRenderPass(commandBuffer);
+    void restoreSampledRenderTargets() {
         for (auto* target : sampledTargets)
             imageBarrier(target->color.image, VK_IMAGE_ASPECT_COLOR_BIT,
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
@@ -3842,6 +3849,11 @@ struct VulkanRenderer::Impl {
                 VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
                 VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
         sampledTargets.clear();
+    }
+    void endFrame(GpuTarget* sampledCube = nullptr) {
+        if (active->managedAttachment) { endManagedFramebufferFrame(); return; }
+        api.vkCmdEndRenderPass(commandBuffer);
+        restoreSampledRenderTargets();
         if (sampledCube)
             for (std::uint32_t layer = 0; layer < sampledCube->layers; ++layer)
                 imageBarrier(sampledCube->color.image, VK_IMAGE_ASPECT_COLOR_BIT,
@@ -3982,6 +3994,7 @@ void VulkanNodeRender::finish(VulkanRenderer& renderer, const JSValue& target, P
 
 void VulkanNodeRender::cancel(VulkanRenderer& renderer, PassState& pass) {
     renderer.impl->closeNodeRenderPass(pass);
+    pass.commands.clear();
     pass.pendingClear.reset();
 }
 

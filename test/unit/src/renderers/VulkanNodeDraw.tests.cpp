@@ -3522,6 +3522,94 @@ void runTextureUpdateReentry(bool validation) {
         require(state.get("calls").strictEquals(2) && backend.getInfo().textureUploads == beforeUpload + 2,
                 "The next draw reuses the retried texture without entering onUpdate");
     }
+
+    {
+        // A later object uploads a texture after the first draw has been encoded.
+        // Throwing from the upload callback discards that outer pass, but B submits independently.
+        call(runtime, "setScissorTest", {false});
+        const auto targetA = nativeRenderTargetConstructor().construct({24, 16, options});
+        const auto targetB = nativeRenderTargetConstructor().construct({40, 22, options});
+        auto map = makeMap(red);
+        renderer.setRenderTarget(targetA);
+        renderer.render(makeOuterScene(map), camera);
+        renderer.setClearColor(Color(0, 0, 1));
+        renderer.clearColor();
+        renderer.setRenderTarget(targetB);
+        renderer.setClearColor(Color(1, 0, 1));
+        renderer.clearColor();
+        renderer.setRenderTarget(targetA);
+
+        auto leftMaterial = nativeMeshBasicNodeMaterialConstructor().construct();
+        leftMaterial.set("color", nativeColorConstructor().construct({0xff0000}));
+        auto rightMaterial = nativeMeshBasicNodeMaterialConstructor().construct();
+        rightMaterial.set("map", map);
+        const auto makeHalf = [](const JSValue& material, double x, int order) {
+            const auto geometry = nativePlaneGeometryConstructor().construct({1, 2});
+            call(geometry, "translate", {x, 0, 0});
+            auto mesh = nativeMeshConstructor().construct({geometry, material});
+            mesh.set("renderOrder", order);
+            return mesh;
+        };
+        auto left = makeHalf(leftMaterial, -.5, 0);
+        const auto right = makeHalf(rightMaterial, .5, 1);
+        const auto outerScene = nativeSceneConstructor().construct();
+        call(outerScene, "add", {left, right});
+        auto innerMaterial = nativeMeshBasicNodeMaterialConstructor().construct();
+        innerMaterial.set("color", nativeColorConstructor().construct({0xffff00}));
+        const auto innerScene = textureScene(innerMaterial);
+
+        auto state = JSValue::object();
+        state.set("leftDraws", 0);
+        state.set("calls", 0);
+        left.set("onAfterRender", JSValue::function(+[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+            auto callbackState = captures[0];
+            callbackState.set("leftDraws", callbackState.get("leftDraws").toNumber() + 1);
+            return {};
+        }, {state}));
+        const auto pixels = map.get("image").get("data");
+        setTexel(pixels, 0, blue);
+        map.set("needsUpdate", true);
+        const auto version = map.get("version");
+        const auto error = JSValue::object();
+        map.set("onUpdate", JSValue::function(+[](const JSValue& texture, const Args& args, const Args& captures) -> JSValue {
+            require(args.size() == 1 && args[0].strictEquals(texture), "onUpdate receives the uploaded texture as this and its argument");
+            auto callbackState = captures[1];
+            const auto calls = callbackState.get("calls").toNumber() + 1;
+            callbackState.set("calls", calls);
+            require(callbackState.get("leftDraws").strictEquals(calls), "The left object draws before the right object's texture upload");
+            if (calls == 1) {
+                const auto& nativeRenderer = captures[0];
+                call(nativeRenderer, "setRenderTarget", {captures[2]});
+                call(nativeRenderer, "render", {captures[3], captures[4]});
+                call(nativeRenderer, "setRenderTarget", {captures[5]});
+                throw JSThrownValue(captures[6]);
+            }
+            return {};
+        }, {runtime, state, targetB, innerScene, camera, targetA, error}));
+
+        bool caught = false;
+        try {
+            renderer.render(outerScene, camera);
+        } catch (const JSThrownValue& thrown) {
+            require(thrown.value.sameValue(error), "The late callback propagates the original onUpdate exception");
+            caught = true;
+        }
+        require(caught && state.get("calls").strictEquals(1), "The late callback runs once before throwing");
+        require(renderer.getRenderTarget().strictEquals(targetA), "The late callback leaves the restored public target selected");
+        expectTargetPixel(targetA, 6, 8, blue, "The failed outer pass discards its earlier left draw");
+        expectTargetPixel(targetA, 18, 8, blue, "The failed outer pass preserves A's right side");
+        expectTargetPixel(targetB, 10, 11, yellow, "The nested draw remains visible on B's left side");
+        expectTargetPixel(targetB, 30, 11, yellow, "The nested draw remains visible on B's right side");
+
+        setTexel(pixels, 0, green);
+        renderer.render(outerScene, camera);
+        require(map.get("version").sameValue(version) && state.get("calls").strictEquals(2),
+                "The right object retries its upload and calls onUpdate at the same texture version");
+        expectTargetPixel(targetA, 6, 8, red, "The retry submits the left draw to A");
+        expectTargetPixel(targetA, 18, 8, green, "The retry samples the current texture bytes on A's right side");
+        expectTargetPixel(targetB, 10, 11, yellow, "The retry preserves B's nested draw on the left");
+        expectTargetPixel(targetB, 30, 11, yellow, "The retry preserves B's nested draw on the right");
+    }
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }
 

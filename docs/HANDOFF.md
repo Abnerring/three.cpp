@@ -1,3 +1,7 @@
+# 2026-12-08 现代 Vulkan 回调与绘制提交时机
+
+现代 Vulkan 在 `finish()` 提交准备好的绘制和帧缓冲复制。固定版 WebGPU 与 Vulkan 像素回归均确认，第二个对象的纹理回调渲染到另一目标再抛错时，外层保留上一帧，内层保留新像素，同版本可以重试。Windows 的八组同步验证通过。共享纹理的后续版本是否可见、共享顶点属性的上传时机及提交阶段失败各自继续验收，详见 `docs/VALIDATION.md`。
+
 # 2026-12-08 TSL TransitionNode
 
 转场节点已接入 `threecpp::addons`。64 个固定版差分场景和 Windows Vulkan 的遮罩、无贴图及 alpha 读回均已通过，见 `docs/VALIDATION.md`。自有扩展还剩 237 个缺对应 C++ 文件。

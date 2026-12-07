@@ -491,6 +491,7 @@ void beginManagedFramebufferFrame(bool clearColor,bool clearDepth,const Color& c
 }
 void endManagedFramebufferFrame(){
     api.vkCmdEndRenderPass(commandBuffer);
+    restoreSampledRenderTargets();
     if(active->depth.image&&active->managedDepthTexture)
         managedFramebufferBarrier(active->depth.image,active->managedDepthAspects,VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT,

@@ -181,6 +181,7 @@ TextureRef nodeGraphicsTexture(const JSValue& texture) {
     if (!texture.isHostObject("three.Texture"))
         throw std::invalid_argument("Node Vulkan texture binding requires a native texture");
     auto typed = std::static_pointer_cast<Texture>(texture.hostPayload("three.Texture"));
+    if (typed->isRenderTargetTexture) return renderTargetTexture(typed, true);
     std::shared_ptr<TextureEntry> binding;
     return updateTexture(typed, binding, currentCommonRenderer);
 }
@@ -1280,9 +1281,16 @@ void closeNodeRenderPass(VulkanNodeRender::PassState& pass) {
     pass.previousPassOpen.reset();
 }
 
+void requireNodeRenderPassAttachment(const VulkanNodeRender::PassState& pass) {
+    if (pass.attachment.lock() != active)
+        throw std::logic_error("The Vulkan node render pass attachment changed before submission");
+}
+
 void beginNodeRenderPass(VulkanNodeRender::PassState& pass, bool color, bool depth, bool stencil,
                          const JSValue& mrt, const std::array<double, 4>& clearColor,
                          double clearDepth, std::uint32_t clearStencil) {
+    ensureBoundTarget();
+    pass.attachment = active;
     std::vector<std::array<HIGH_PRECISION, 4>> attachmentColors;
     if (!nodeRenderFramebuffer.isNull()) {
         const auto framebuffer = nodeRenderFramebuffer;
@@ -1817,6 +1825,15 @@ VulkanNodeRender::FramebufferCopy prepareNodeFramebufferCopy(
         texture.get("mipmapsAutoUpdate").strictEquals(true)};
 }
 
+struct PreparedNodeFramebufferCopy {
+    VulkanNodeRender::FramebufferCopy copy;
+    std::shared_ptr<GpuTarget> sourceSurface;
+    VkImage sourceImage;
+    std::uint32_t sourceLayer;
+    int sourceZ;
+    bool sourceVolume, resolveColor;
+};
+
 void copyNodeFramebufferToTexture(const VulkanNodeRender::FramebufferCopy& copy, std::uint32_t layer,
                                   bool resolveColor, VulkanNodeRender::PassState* activePass) {
     if (recording || rendering || computing || disposing)
@@ -1876,7 +1893,30 @@ void copyNodeFramebufferToTexture(const VulkanNodeRender::FramebufferCopy& copy,
         throw std::invalid_argument("Framebuffer depth and multisampled copies require the full source and destination");
     if (!copyWidth || !copyHeight) return;
 
-    // Apply the pass clear and any color resolve before reading a valid copy source.
+    PreparedNodeFramebufferCopy prepared{copy, sourceSurface, sourceImage, sourceLayer, sourceZ,
+                                         sourceVolume, resolveColor};
+    if (activePass) {
+        requireNodeRenderPassAttachment(*activePass);
+        activePass->commands.emplace_back([this, prepared = std::move(prepared)](auto& pass) {
+            submitNodeFramebufferCopy(prepared, &pass);
+        });
+    } else {
+        submitNodeFramebufferCopy(prepared);
+    }
+}
+
+void submitNodeFramebufferCopy(const PreparedNodeFramebufferCopy& prepared,
+                               VulkanNodeRender::PassState* activePass = nullptr) {
+    const auto& [copy, sourceSurface, sourceImage, sourceLayer, sourceZ, sourceVolume, resolveColor] = prepared;
+    const auto destination = std::static_pointer_cast<TextureResource>(copy.destination);
+    const auto sourceTexture = std::static_pointer_cast<TextureResource>(copy.source);
+    const auto aspect = managedTextureAspect(destination->config.format);
+    const bool depth = aspect & VK_IMAGE_ASPECT_DEPTH_BIT;
+    const bool isScreen = !sourceTexture;
+    const auto [x, y, copyWidth, copyHeight] = copy.rectangle;
+    // Updating the screen depth format can replace its image within the same surface.
+    if (isScreen && sourceImage != (depth ? sourceSurface->depth.image : sourceSurface->color.image))
+        throw std::logic_error("The Vulkan screen framebuffer changed before a deferred copy");
     if (activePass) flushNodeRenderClear(*activePass);
     if (sourceTexture && resolveColor && !depth) {
         ensureBoundTarget();
@@ -1966,6 +2006,10 @@ void copyNodeFramebufferToTexture(const VulkanNodeRender::FramebufferCopy& copy,
 }
 
 void finishNodeRenderTarget(const JSValue& target, VulkanNodeRender::PassState& pass, bool generateMipmaps) {
+    ensureBoundTarget();
+    requireNodeRenderPassAttachment(pass);
+    for (const auto& command : pass.commands) command(pass);
+    pass.commands.clear();
     // Even an empty pass clears the selected attachments.
     flushNodeRenderClear(pass);
     closeNodeRenderPass(pass);
@@ -2181,11 +2225,63 @@ std::optional<VkStencilOpState> nodeStencilState(const JSValue& material) const 
     };
 }
 
+struct PreparedNodeDraw {
+    std::shared_ptr<ManagedProgramPrepared> draw;
+    BufferRef index;
+    std::vector<VkBuffer> vertices;
+    std::vector<VkDeviceSize> offsets;
+    VkRenderPass renderPass;
+    VkPipeline pipeline;
+    VkViewport viewport;
+    VkRect2D scissor;
+    std::optional<std::uint32_t> stencilReference;
+    std::array<float, 4> blendConstants;
+    std::uint32_t count, instances, start;
+    bool storageAccess;
+};
+
+void submitNodeDraw(const PreparedNodeDraw& prepared, VulkanNodeRender::PassState& pass) {
+    if (activeRenderPass() != prepared.renderPass)
+        throw std::logic_error("The Vulkan node render pass format changed before submission");
+    try {
+        beginFrame(false, false, activeClearColor, activeClearAlpha, false, nullptr,
+                   prepared.storageAccess, DepthInitialization::Zero);
+        for (const auto& texture : prepared.draw->textures) sampleRenderTarget(texture);
+        api.vkCmdSetViewport(commandBuffer, 0, 1, &prepared.viewport);
+        api.vkCmdSetScissor(commandBuffer, 0, 1, &prepared.scissor);
+        api.vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, prepared.pipeline);
+        if (prepared.stencilReference)
+            api.vkCmdSetStencilReference(commandBuffer, VK_STENCIL_FACE_FRONT_AND_BACK, *prepared.stencilReference);
+        api.vkCmdSetBlendConstants(commandBuffer, prepared.blendConstants.data());
+        if (!prepared.vertices.empty())
+            api.vkCmdBindVertexBuffers(commandBuffer, 0, std::uint32_t(prepared.vertices.size()),
+                                       prepared.vertices.data(), prepared.offsets.data());
+        const auto& draw = *prepared.draw;
+        if (!draw.descriptors.empty())
+            api.vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.gpu->layout->handle(),
+                                       0, std::uint32_t(draw.descriptors.size()), draw.descriptors.data(), 0, nullptr);
+        if (pass.pendingClear) recordNodeAttachmentClear(*pass.pendingClear);
+        if (prepared.index) {
+            api.vkCmdBindIndexBuffer(commandBuffer, prepared.index->buffer, 0, VK_INDEX_TYPE_UINT32);
+            api.vkCmdDrawIndexed(commandBuffer, prepared.count, prepared.instances, prepared.start, 0, 0);
+        } else {
+            api.vkCmdDraw(commandBuffer, prepared.count, prepared.instances, prepared.start, 0);
+        }
+        endFrame();
+        pass.pendingClear.reset();
+    } catch (...) {
+        abortFrame();
+        sampledTargets.clear();
+        throw;
+    }
+}
+
 void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::PassState& pass) {
     if (!command.instanceCount) return;
     if (rendering || recording || computing || disposing)
         throw std::logic_error("Cannot interrupt a Vulkan pass to draw a node program");
     if (nodeRenderFramebuffer.isNull()) requireTypedFramebuffer();
+    requireNodeRenderPassAttachment(pass);
     struct ResetRendering {
         bool& value;
         ~ResetRendering() { value = false; }
@@ -2352,52 +2448,38 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::P
             throw std::invalid_argument("Node Vulkan textures require separate image and sampler bindings");
         }
     }
-    try {
-        beginFrame(false, false, activeClearColor, activeClearAlpha, false, nullptr,
-                   !snapshot.storage.empty() || !snapshot.storageImages.empty(), DepthInitialization::Zero);
-        for (const auto* texture : typedTextures) addTexture(*texture, nodeGraphicsTexture(texture->texture));
-        if (command.mode == 2) throw std::invalid_argument("WebGPU node graphics has no line-loop topology");
-        snapshot.nodeStencil = nodeStencilState(command.material);
-        managedProgramDescriptors(snapshot, *draw);
-        const auto pipeline = managedProgramPipeline(snapshot, *draw->gpu, command.mode, vertexBindings, vertexAttributes);
-        managedProgramPrepared.push_back(draw);
-        for (const auto& buffer : draw->buffers) buffer->usedEpoch = recordingEpoch;
-        applyViewportAndScissor(true, command.viewport ? &*command.viewport : nullptr,
-                                command.scissor ? &*command.scissor : nullptr);
-        api.vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-        if (snapshot.nodeStencil)
-            api.vkCmdSetStencilReference(commandBuffer, VK_STENCIL_FACE_FRONT_AND_BACK, snapshot.nodeStencil->reference);
-        // Reapply the renderer pass value because each draw records a new Vulkan pass.
-        auto blendConstants = pass.blendConstants;
-        if (command.material.isObject() && command.material.get("blending").strictEquals(CustomBlending)) {
-            const auto color = command.material.get("blendColor");
-            const auto alpha = command.material.get("blendAlpha");
-            blendConstants = {};
-            if (color.isObject()) {
-                blendConstants[0] = float(color.get("r").toNumber());
-                blendConstants[1] = float(color.get("g").toNumber());
-                blendConstants[2] = float(color.get("b").toNumber());
-            }
-            if (!alpha.isUndefined()) blendConstants[3] = float(alpha.toNumber());
+    for (const auto* texture : typedTextures) addTexture(*texture, nodeGraphicsTexture(texture->texture));
+    requireNodeRenderPassAttachment(pass);
+    if (command.mode == 2) throw std::invalid_argument("WebGPU node graphics has no line-loop topology");
+    snapshot.nodeStencil = nodeStencilState(command.material);
+    managedProgramDescriptors(snapshot, *draw);
+    const auto pipeline = managedProgramPipeline(snapshot, *draw->gpu, command.mode, vertexBindings, vertexAttributes);
+    const auto [viewport, scissor] = framebufferViewportAndScissor(true, command.viewport ? &*command.viewport : nullptr,
+                                                                 command.scissor ? &*command.scissor : nullptr);
+    auto blendConstants = pass.blendConstants;
+    if (command.material.isObject() && command.material.get("blending").strictEquals(CustomBlending)) {
+        const auto color = command.material.get("blendColor");
+        const auto alpha = command.material.get("blendAlpha");
+        blendConstants = {};
+        if (color.isObject()) {
+            blendConstants[0] = float(color.get("r").toNumber());
+            blendConstants[1] = float(color.get("g").toNumber());
+            blendConstants[2] = float(color.get("b").toNumber());
         }
-        api.vkCmdSetBlendConstants(commandBuffer, blendConstants.data());
-        if (!vertexBuffers.empty()) api.vkCmdBindVertexBuffers(commandBuffer, 0, std::uint32_t(vertexBuffers.size()),
-            vertexBuffers.data(), offsets.data());
-        if (!draw->descriptors.empty()) api.vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-            draw->gpu->layout->handle(), 0, std::uint32_t(draw->descriptors.size()), draw->descriptors.data(), 0, nullptr);
-        // A binding or pipeline failure before the first draw leaves the previous target contents intact.
-        if (pass.pendingClear) recordNodeAttachmentClear(*pass.pendingClear);
-        if (indexBuffer) {
-            api.vkCmdBindIndexBuffer(commandBuffer, indexBuffer->buffer, 0, VK_INDEX_TYPE_UINT32);
-            api.vkCmdDrawIndexed(commandBuffer, command.count, command.instanceCount, command.start, 0, 0);
-        } else api.vkCmdDraw(commandBuffer, command.count, command.instanceCount, command.start, 0);
-        endFrame();
-        pass.pendingClear.reset();
-        pass.blendConstants = blendConstants;
-        clearManagedProgramFrame();
-    } catch (...) {
-        abortFrame();
-        clearManagedProgramFrame();
-        throw;
+        if (!alpha.isUndefined()) blendConstants[3] = float(alpha.toNumber());
     }
+    draw->retainNodeBuffers();
+    PreparedNodeDraw prepared{
+        .draw = std::move(draw), .index = std::move(indexBuffer), .vertices = std::move(vertexBuffers),
+        .offsets = std::move(offsets), .renderPass = activeRenderPass(), .pipeline = pipeline,
+        .viewport = viewport, .scissor = scissor,
+        .stencilReference = snapshot.nodeStencil ? std::optional(snapshot.nodeStencil->reference) : std::nullopt,
+        .blendConstants = blendConstants,
+        .count = command.count, .instances = command.instanceCount, .start = command.start,
+        .storageAccess = !snapshot.storage.empty() || !snapshot.storageImages.empty()
+    };
+    pass.commands.emplace_back([this, prepared = std::move(prepared)](auto& pass) {
+        submitNodeDraw(prepared, pass);
+    });
+    pass.blendConstants = blendConstants;
 }
