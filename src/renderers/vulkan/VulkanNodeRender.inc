@@ -2237,10 +2237,21 @@ std::optional<VkStencilOpState> nodeStencilState(const JSValue& material) const 
 }
 
 struct PreparedNodeDraw {
+    struct IndexSource {
+        JSValue buffer;
+        double type;
+        std::uint64_t revision;
+    };
+    struct VertexBinding {
+        VulkanBindingCommands::Attribute pointer;
+        VkBuffer buffer;
+        std::uint64_t revision;
+        unsigned components;
+    };
     std::shared_ptr<ManagedProgramPrepared> draw;
     BufferRef index;
-    std::vector<VkBuffer> vertices;
-    std::vector<VkDeviceSize> offsets;
+    std::optional<IndexSource> indexSource;
+    std::vector<VertexBinding> vertices;
     VkRenderPass renderPass;
     VkPipeline pipeline;
     VkViewport viewport;
@@ -2254,6 +2265,29 @@ struct PreparedNodeDraw {
 void submitNodeDraw(const PreparedNodeDraw& prepared, VulkanNodeRender::PassState& pass) {
     if (activeRenderPass() != prepared.renderPass)
         throw std::logic_error("The Vulkan node render pass format changed before submission");
+    // WebGPU writes attributes on the queue before submitting the recorded pass.
+    // A nested render can write this source after an outer draw was prepared.
+    // Resolve changed sources here, including views the nested draw did not bind.
+    const auto changed = [&](const JSValue& source, std::uint64_t revision) {
+        return attributeCommands->hasStorage(source) && attributeCommands->revision(source) != revision;
+    };
+    auto index = prepared.index;
+    if (const auto& source = prepared.indexSource; source && changed(source->buffer, source->revision))
+        index = managedIndex(source->buffer, source->type).resource;
+    std::vector<BufferRef> updatedVertices;
+    std::vector<VkBuffer> vertexBuffers;
+    vertexBuffers.reserve(prepared.vertices.size());
+    for (const auto& binding : prepared.vertices) {
+        if (changed(binding.pointer.buffer, binding.revision)) {
+            auto buffer = binding.pointer.integer ? managedIntegerInput(binding.pointer, binding.components).buffer :
+                boundInput(binding.pointer, binding.components)->vertices[false];
+            vertexBuffers.push_back(buffer->buffer);
+            updatedVertices.push_back(std::move(buffer));
+        } else {
+            vertexBuffers.push_back(binding.buffer);
+        }
+    }
+    const std::vector<VkDeviceSize> offsets(vertexBuffers.size(), 0);
     try {
         beginFrame(false, false, activeClearColor, activeClearAlpha, false, nullptr,
                    prepared.storageAccess, DepthInitialization::Zero);
@@ -2264,16 +2298,16 @@ void submitNodeDraw(const PreparedNodeDraw& prepared, VulkanNodeRender::PassStat
         if (prepared.stencilReference)
             api.vkCmdSetStencilReference(commandBuffer, VK_STENCIL_FACE_FRONT_AND_BACK, *prepared.stencilReference);
         api.vkCmdSetBlendConstants(commandBuffer, prepared.blendConstants.data());
-        if (!prepared.vertices.empty())
-            api.vkCmdBindVertexBuffers(commandBuffer, 0, std::uint32_t(prepared.vertices.size()),
-                                       prepared.vertices.data(), prepared.offsets.data());
+        if (!vertexBuffers.empty())
+            api.vkCmdBindVertexBuffers(commandBuffer, 0, std::uint32_t(vertexBuffers.size()),
+                                       vertexBuffers.data(), offsets.data());
         const auto& draw = *prepared.draw;
         if (!draw.descriptors.empty())
             api.vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, draw.gpu->layout->handle(),
                                        0, std::uint32_t(draw.descriptors.size()), draw.descriptors.data(), 0, nullptr);
         if (pass.pendingClear) recordNodeAttachmentClear(*pass.pendingClear);
-        if (prepared.index) {
-            api.vkCmdBindIndexBuffer(commandBuffer, prepared.index->buffer, 0, VK_INDEX_TYPE_UINT32);
+        if (index) {
+            api.vkCmdBindIndexBuffer(commandBuffer, index->buffer, 0, VK_INDEX_TYPE_UINT32);
             api.vkCmdDrawIndexed(commandBuffer, prepared.count, prepared.instances, prepared.start, 0, 0);
         } else {
             api.vkCmdDraw(commandBuffer, prepared.count, prepared.instances, prepared.start, 0);
@@ -2315,23 +2349,26 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::P
     const auto geometry = command.geometry;
     const auto index = geometry.isObject() ? geometry.get("index") : JSValue{};
     BufferRef indexBuffer;
+    std::optional<PreparedNodeDraw::IndexSource> indexSource;
     std::uint64_t vertexRows = command.count ? std::uint64_t(command.start) + command.count : 0;
     if (!index.isNull() && !index.isUndefined()) {
         const auto data = uploadNodeAttribute(index, 0x8893, info);
         if (data.isUndefined()) throw std::logic_error("Node index upload did not retain its buffer");
-        auto& cached = managedIndex(data.get("buffer"), data.get("type").toNumber());
+        auto source = data.get("buffer");
+        const auto type = data.get("type").toNumber();
+        auto& cached = managedIndex(source, type);
         if (command.start > cached.values.size() || command.count > cached.values.size() - command.start)
             throw std::out_of_range("Node graphics index draw range exceeds the geometry");
         const auto selected = std::span<const std::uint32_t>(cached.values).subspan(command.start, command.count);
         if (!selected.empty()) vertexRows = std::uint64_t(*std::ranges::max_element(selected)) + 1;
         indexBuffer = cached.resource;
+        indexSource = {std::move(source), type, cached.revision};
         draw->buffers.push_back(indexBuffer);
     }
 
     std::vector<VkVertexInputBindingDescription> vertexBindings;
     std::vector<VkVertexInputAttributeDescription> vertexAttributes;
-    std::vector<VkBuffer> vertexBuffers;
-    std::vector<VkDeviceSize> offsets;
+    std::vector<PreparedNodeDraw::VertexBinding> vertexBuffers;
     for (const auto& input : interfaces[0].inputs) {
         if (input.builtIn >= 0 || input.location == UINT32_MAX) continue;
         const auto mapped = std::ranges::find(command.attributes, input.location, &VulkanNodeRender::Attribute::location);
@@ -2352,10 +2389,12 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::P
         const auto required = pointer.divisor && command.count ? std::uint64_t(command.instanceCount) : vertexRows;
         VkFormat format;
         BufferRef buffer;
+        std::uint64_t revision;
         if (scalar == Scalar::FloatingPoint) {
             const auto bound = boundInput(pointer, components);
             if (double(required) > bound->snapshot->count) throw std::out_of_range("Node vertex attribute is too short");
             buffer = bound->vertices[false];
+            revision = bound->revision;
             format = managedFloatVertexFormat(components);
         } else {
             const bool isSigned = scalar == Scalar::SignedInteger;
@@ -2365,6 +2404,7 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::P
             auto& bound = managedIntegerInput(pointer, components);
             if (required > bound.rows) throw std::out_of_range("Node integer vertex attribute is too short");
             buffer = bound.buffer;
+            revision = bound.revision;
             format = managedIntegerVertexFormat(components, isSigned);
         }
         const auto binding = std::uint32_t(vertexBindings.size());
@@ -2373,8 +2413,7 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::P
         vertexBindings.push_back({binding, 4 * components,
             pointer.divisor ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX});
         vertexAttributes.push_back({input.location, binding, format, 0});
-        vertexBuffers.push_back(buffer->buffer);
-        offsets.push_back(0);
+        vertexBuffers.push_back({std::move(pointer), buffer->buffer, revision, components});
         draw->buffers.push_back(std::move(buffer));
     }
     for (const auto& uniform : command.uniforms) {
@@ -2481,8 +2520,8 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::P
     }
     draw->retainNodeBuffers();
     PreparedNodeDraw prepared{
-        .draw = std::move(draw), .index = std::move(indexBuffer), .vertices = std::move(vertexBuffers),
-        .offsets = std::move(offsets), .renderPass = activeRenderPass(), .pipeline = pipeline,
+        .draw = std::move(draw), .index = std::move(indexBuffer), .indexSource = std::move(indexSource),
+        .vertices = std::move(vertexBuffers), .renderPass = activeRenderPass(), .pipeline = pipeline,
         .viewport = viewport, .scissor = scissor,
         .stencilReference = snapshot.nodeStencil ? std::optional(snapshot.nodeStencil->reference) : std::nullopt,
         .blendConstants = blendConstants,

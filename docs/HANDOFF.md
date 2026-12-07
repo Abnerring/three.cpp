@@ -1,3 +1,7 @@
+# 2026-12-08 现代 Vulkan 嵌套渲染中的顶点缓冲
+
+内层渲染上传共享属性后，外层已准备的绘制读取新内容。内层返回后写入的下一版本留待下一次渲染。固定版 WebGPU 与 Windows Vulkan 同步验证均覆盖普通属性和共享交错缓冲。见 `docs/VALIDATION.md`。
+
 # 2026-12-08 TSL CRT
 
 CRT 的五个 TSL 函数已接入 `threecpp::addons`。87 个固定版差分场景及 84 组 Windows Vulkan 与 Edge WebGPU 像素采样通过。自有扩展中还剩 235 个缺对应 C++ 文件，见 `docs/NEXT-STEPS.md` 与 `docs/VALIDATION.md`。

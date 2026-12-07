@@ -488,6 +488,111 @@ void runSharedVertexAttributes(WebGPURenderer& renderer, const JSValue& camera) 
     }
 }
 
+void runNestedSharedVertexAttribute(bool validation) {
+    WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
+    auto runtime = renderer.object();
+    runtime.set("outputColorSpace", LinearSRGBColorSpace);
+    await(renderer.init());
+    auto& backend = renderer.vulkanBackend();
+    require(!validation || backend.getInfo().validationEnabled, "Khronos validation is inactive");
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+    call(camera.get("position"), "set", {0, 0, 3});
+    const auto stats = runtime.get("info").get("render");
+    const auto node = nativeAttributeNodeBinding("attribute").call({}, {"color", "vec3"});
+    const auto fragment = nativeTSLBase().get("vec4").call({}, {node, 1});
+    const auto sample = [&](const JSValue& target, int x) {
+        const auto pixel = await(renderer.readRenderTargetPixelsAsync(target, x, 8, 1, 1));
+        require(pixel.get("length").strictEquals(4) && pixel.get("3").strictEquals(255), "Invalid probe pixel");
+        return RGB{std::uint8_t(pixel.get("0").toNumber()), std::uint8_t(pixel.get("1").toNumber()), std::uint8_t(pixel.get("2").toNumber())};
+    };
+    const auto describe = [](const RGB& color) {
+        return std::to_string(color[0]) + "," + std::to_string(color[1]) + "," + std::to_string(color[2]);
+    };
+    bool parity = true;
+    for (const bool interleaved : {false, true}) {
+        const auto outerTarget = nativeRenderTargetConstructor().construct({32, 16});
+        const auto innerTarget = nativeRenderTargetConstructor().construct({32, 16});
+        const auto outer = nativeSceneConstructor().construct();
+        const auto inner = nativeSceneConstructor().construct();
+        const auto state = JSValue::object();
+        auto init = nativeGlobalBinding("Float32Array").construct({interleaved ? 24 : 12});
+        for (std::size_t i = 0; i < init.get("length").toNumber(); i += 3) init.set(i, 1);
+        auto source = interleaved ? InterleavedBuffer::constructor().construct({init, 6}) :
+            nativeFloat32BufferAttributeConstructor().construct({init, 3});
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        material.set("fragmentNode", fragment);
+        material.set("blending", NoBlending);
+        const auto makeDraw = [&](const JSValue& scene, double x, int order, int offset) {
+            const auto geometry = nativePlaneGeometryConstructor().construct({.52, 1.5});
+            const auto view = interleaved ? InterleavedBufferAttribute::constructor().construct({source, 3, offset}) : source;
+            call(geometry, "setAttribute", {"color", view});
+            auto object = nativeMeshConstructor().construct({geometry, material});
+            call(object.get("position"), "set", {x, 0, 0});
+            object.set("renderOrder", order);
+            call(scene, "add", {object});
+            return object;
+        };
+        makeDraw(outer, .65, 3, 3);
+        auto trigger = makeDraw(outer, 0, 2, 3);
+        auto queued = makeDraw(outer, -.65, 1, 0);
+        auto nested = makeDraw(inner, 0, 1, 3);
+        renderer.setRenderTarget(outerTarget);
+        renderer.render(outer, camera);
+        for (int x : {5, 16, 26}) require(sample(outerTarget, x) == red, "Seed draws should use red");
+
+        const auto mutate = JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+            auto source = captures.at(0);
+            auto values = source.get("array");
+            const auto length = values.get("length").toNumber();
+            const auto channel = std::size_t(args.at(0).toNumber());
+            for (std::size_t i = 0; i < length; ++i) values.set(i, i % 3 == channel ? 1 : 0);
+            call(source, "addUpdateRange", {0, length});
+            source.set("needsUpdate", true);
+            return {};
+        }, {source});
+        queued.set("onAfterRender", JSValue::function(+[](const JSValue&, const Args&, const Args& capture) -> JSValue {
+            auto state = capture.at(0);
+            state.set("queuedCalls", capture.at(1).get("calls"));
+            return {};
+        }, {state, stats}));
+        nested.set("onBeforeRender", JSValue::function(+[](const JSValue&, const Args&, const Args& capture) -> JSValue {
+            auto state = capture.at(0);
+            state.set("nestedCalls", capture.at(1).get("calls"));
+            capture.at(2).call({}, {1});
+            return {};
+        }, {state, stats, mutate}));
+        trigger.set("onBeforeRender", JSValue::function(+[](const JSValue&, const Args&, const Args& capture) -> JSValue {
+            const auto backend = capture.at(0);
+            call(backend, "setRenderTarget", {capture.at(1)});
+            call(backend, "render", {capture.at(2), capture.at(3)});
+            call(backend, "setRenderTarget", {capture.at(4)});
+            require(capture.at(5).get("updateRanges").length() == 0, "Nested upload should clear the green range");
+            capture.at(6).call({}, {2});
+            return {};
+        }, {runtime, innerTarget, inner, camera, outerTarget, source, mutate}));
+        const auto callsBefore = stats.get("calls").toNumber();
+        renderer.render(outer, camera);
+        const auto queuedPixel = sample(outerTarget, 5);
+        const auto triggerPixel = sample(outerTarget, 16);
+        const auto laterPixel = sample(outerTarget, 26);
+        const auto nestedPixel = sample(innerTarget, 16);
+        const auto pendingAfterNested = source.get("updateRanges").length();
+        std::cout << (interleaved ? "interleaved" : "plain") << ": queued=" << describe(queuedPixel) << " trigger=" << describe(triggerPixel)
+                  << " later=" << describe(laterPixel) << " nested=" << describe(nestedPixel)
+                  << " pending=" << pendingAfterNested << " calls=" << state.get("queuedCalls").toString() << "/" << state.get("nestedCalls").toString() << '\n';
+        require(state.get("queuedCalls").strictEquals(callsBefore + 1) && state.get("nestedCalls").strictEquals(callsBefore + 2)
+            && stats.get("calls").strictEquals(callsBefore + 2) && pendingAfterNested == 1,
+            "The nested render advances the counter and the outer continuation retains the blue update");
+        trigger.set("onBeforeRender", JSValue::function(+[](const JSValue&, const Args&, const Args&) -> JSValue { return {}; }));
+        renderer.render(outer, camera);
+        for (int x : {5, 16, 26}) require(sample(outerTarget, x) == blue, "The next render uploads blue");
+        require(source.get("updateRanges").length() == 0, "The blue upload clears the range");
+        parity = parity && queuedPixel == green && triggerPixel == green && laterPixel == green && nestedPixel == green;
+    }
+    for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
+    require(parity, "Outer draws recorded before the nested write must also read the updated data");
+}
+
 void runVertexAttributeTypeChange(WebGPURenderer& renderer, const JSValue& camera) {
     const auto geometry = nativePlaneGeometryConstructor().construct({1, 1});
     const auto setAttribute = [&](const JSValue& attributeCtor, int value) {
@@ -5371,6 +5476,7 @@ int main(int argc, char** argv) {
         bool sharedTextureVersionUpdate = false;
         bool deferredAutoClear = false;
         bool sharedVertexAttributes = false;
+        bool nestedSharedVertexAttribute = false;
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
         bool displayAddons = false;
         bool clusteredLights = false;
@@ -5391,6 +5497,7 @@ int main(int argc, char** argv) {
             else if (option == "--shared-texture-version-update") sharedTextureVersionUpdate = true;
             else if (option == "--deferred-auto-clear") deferredAutoClear = true;
             else if (option == "--shared-vertex-attributes") sharedVertexAttributes = true;
+            else if (option == "--nested-shared-vertex-attribute") nestedSharedVertexAttribute = true;
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
             else if (option == "--display-addons") displayAddons = true;
             else if (option == "--clustered-lights") clusteredLights = true;
@@ -5446,6 +5553,10 @@ int main(int argc, char** argv) {
             std::cout << "Texture onUpdate reentry Vulkan pixels passed\n";
             return 0;
         }
+        if (nestedSharedVertexAttribute) {
+            runNestedSharedVertexAttribute(validation);
+            return 0;
+        }
         if (sharedVertexAttributes) {
             WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
             renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
@@ -5492,6 +5603,7 @@ int main(int argc, char** argv) {
         runSharedTextureVersionUpdate(validation);
         runTextureUpdateReentry(validation);
         runDeferredAutoClear(validation);
+        runNestedSharedVertexAttribute(validation);
         run(validation);
         std::cout << "Native TSL Vulkan draw scenarios passed\n";
         return 0;
