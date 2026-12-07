@@ -1,3 +1,7 @@
+# 2026-12-08 STL 导出
+
+固定版 STLExporter 的 24 次对照全部通过。ASCII 文本和二进制逐字节比较，覆盖索引与非索引几何、世界矩阵、骨骼变换、缺少位置、未成组的三角形以及超出 Float32 有限范围的数据。完整扩展单测也通过。
+
 # 2026-12-08 深度感知模糊与三角形细分
 
 - depthAwareBlur 对照固定版 WebGPU 的 25 个采样点，覆盖横向和纵向模糊、关闭深度抑制、改变相机近远面、原生渲染目标的 DepthTexture 和对数深度。Windows Vulkan 的 RGB 通道误差均在一个量化单位以内，测试开启 Khronos 同步验证。参考页为 test/unit/utils/parity/depth-aware-blur-pixels.html。Linux 和 macOS 仍待实测。

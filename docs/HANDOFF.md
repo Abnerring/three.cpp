@@ -1,3 +1,7 @@
+# 2026-12-08 STL 导出行为对齐
+
+STLExporter 在世界矩阵变换前应用骨骼变换，按固定版规则计算 ASCII 与二进制输出，并保留不完整几何和 Float32 溢出的上游行为。完整扩展单测和 STL、OBJ、TessellateModifier 固定版差分均通过。
+
 # 2026-12-08 深度感知模糊与三角形细分
 
 新增 depthAwareBlur 和 TessellateModifier。深度感知模糊在 Windows Vulkan 上核对 25 处颜色采样，通过 Khronos 同步验证。细分修改器与固定版 three.js 对照 33 组输入，C++ 对象和托管对象两个入口均通过。固定版本的源码审计覆盖 1,251 个模块，476 个自有扩展中还有 243 个缺少同路径 C++ 文件。历史扩展文件覆盖速度和其适用范围见 docs/NEXT-STEPS.md。

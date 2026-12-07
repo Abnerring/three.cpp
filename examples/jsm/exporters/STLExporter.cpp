@@ -2,160 +2,136 @@
 
 #include "core/BufferGeometry.h"
 #include "core/JSValue.h"
-#include "core/VertexAttribute.h"
+#include "core/TypedArray.h"
 #include "math/Vector3.h"
 #include "objects/Mesh.h"
+#include "objects/SkinnedMesh.h"
 
-#include <cstring>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <limits>
 #include <memory>
+#include <new>
 #include <stdexcept>
-#include <string>
 #include <vector>
 
 namespace {
-// String concatenation of a number in the pinned exporter; this runtime formats numbers with the
-// JavaScript number to string algorithm.
-std::string formatNumber(double value) { return JSValue(value).toString(); }
+std::string components(const Vector3& vector) {
+    return JSValue(vector.x).toString() + " " + JSValue(vector.y).toString() + " " +
+           JSValue(vector.z).toString();
+}
+
+std::uint32_t triangleCountBits(double count) {
+    if (!std::isfinite(count)) return 0;
+    constexpr double modulus = 4294967296.0;
+    const double reduced = std::fmod(std::trunc(count), modulus);
+    return static_cast<std::uint32_t>(reduced < 0 ? reduced + modulus : reduced);
+}
+
+std::uint32_t float32Bits(double value) {
+    // DataView rounds to float32, including values between the largest finite float and infinity.
+    constexpr double max = std::numeric_limits<float>::max();
+    constexpr double overflow = 0x1.ffffffp127;
+    constexpr float infinity = std::numeric_limits<float>::infinity();
+    if (value > max) return std::bit_cast<std::uint32_t>(value >= overflow ? infinity : float(max));
+    if (value < -max) return std::bit_cast<std::uint32_t>(value <= -overflow ? -infinity : -float(max));
+    return std::bit_cast<std::uint32_t>(static_cast<float>(value));
+}
 }  // namespace
 
 std::string STLExporter::parse(const Object3D& scene, bool binary) const {
-    std::vector<const Mesh*> meshes;
-    // The traversal API is not const in C++; the exporter only reads the graph.
-    const_cast<Object3D&>(scene).traverse([&meshes](Object3D& object) {
+    struct Entry {
+        const Mesh* mesh;
+        std::shared_ptr<BufferGeometry> geometry;
+    };
+    std::vector<Entry> meshes;
+    double triangles = 0;
+    const_cast<Object3D&>(scene).traverse([&](Object3D& object) {
         if (!object.isMesh) return;
-        const auto mesh = dynamic_cast<Mesh*>(&object);
-        if (mesh && mesh->geometry) meshes.push_back(mesh);
+        const auto* mesh = dynamic_cast<const Mesh*>(&object);
+        if (!mesh) throw JSTypeError("Cannot read properties of undefined (reading 'index')");
+        const auto geometry = mesh->geometry;
+        if (!geometry) throw JSTypeError("Cannot read properties of null (reading 'index')");
+        const auto index = geometry->getIndex();
+        const auto position = geometry->getAttribute("position");
+        if (!index && !position) throw JSTypeError("Cannot read properties of undefined (reading 'count')");
+        triangles += (index ? index->getCount() : position->getCount()) / 3;
+        meshes.push_back({mesh, geometry});
     });
 
+    std::string output;
+    std::size_t offset = 80;
+    const auto writeLittleEndian = [&](std::uint32_t bits, unsigned width) {
+        if (offset > output.size() || width > output.size() - offset) {
+            throw JSRangeError("Offset is outside the bounds of the DataView");
+        }
+        for (unsigned i = 0; i < width; ++i) {
+            output[offset++] = static_cast<char>((bits >> (i * 8)) & 0xff);
+        }
+    };
+    const auto writeVector = [&](const Vector3& vector) {
+        for (const double value : {vector.x, vector.y, vector.z}) {
+            writeLittleEndian(float32Bits(value), 4);
+        }
+    };
     if (binary) {
-        // Binary flavour: 80 byte header, uint32 triangle count, then per triangle the normal and
-        // three vertices as float32 little endian plus a zero uint16 attribute byte count.
-        double triangleCount = 0;
-        for (const auto* mesh : meshes) {
-            const auto position =
-                mesh->geometry ? mesh->geometry->getAttribute("position") : nullptr;
-            const auto index = mesh->geometry ? mesh->geometry->getIndex() : nullptr;
-            if (index) {
-                triangleCount += index->getCount() / 3;
-            } else if (position) {
-                triangleCount += position->getCount() / 3;
-            }
+        // Keep fractional counts until allocation. Writing a partial final facet can run past the buffer.
+        const double byteLength = triangles * 2 + triangles * 3 * 4 * 4 + 80 + 4;
+        const auto size = TypedArray_detail::toIndex(byteLength);
+        try {
+            output.resize(size);
+        } catch (const std::length_error&) {
+            throw JSRangeError("Array buffer allocation failed");
+        } catch (const std::bad_alloc&) {
+            throw JSRangeError("Array buffer allocation failed");
         }
-        std::string bytes(80, '\0');
-        const auto appendUint32 = [&bytes](unsigned value) {
-            for (int shift = 0; shift < 32; shift += 8) {
-                bytes.push_back(static_cast<char>((value >> shift) & 0xFF));
-            }
-        };
-        const auto appendUint16 = [&bytes](unsigned value) {
-            bytes.push_back(static_cast<char>(value & 0xFF));
-            bytes.push_back(static_cast<char>((value >> 8) & 0xFF));
-        };
-        const auto appendFloat = [&appendUint32](double value) {
-            const float narrowed = static_cast<float>(value);
-            unsigned raw = 0;
-            std::memcpy(&raw, &narrowed, 4);
-            appendUint32(raw);
-        };
-        appendUint32(static_cast<unsigned>(triangleCount));
-        Vector3 a;
-        Vector3 b;
-        Vector3 c;
-        Vector3 cross;
-        Vector3 edge;
-        Vector3 facetNormal;
-        for (const auto* mesh : meshes) {
-            const auto position = mesh->geometry->getAttribute("position");
-            if (!position) continue;
-            const auto index = mesh->geometry->getIndex();
-            const auto writeFace = [&](double ia, double ib, double ic) {
-                a.fromBufferAttribute(*position, ia);
-                b.fromBufferAttribute(*position, ib);
-                c.fromBufferAttribute(*position, ic);
-                a.applyMatrix4(mesh->matrixWorld);
-                b.applyMatrix4(mesh->matrixWorld);
-                c.applyMatrix4(mesh->matrixWorld);
-                cross.subVectors(c, b);
-                edge.subVectors(a, b);
-                cross.cross(edge).normalize();
-                facetNormal.copy(cross).normalize();
-                appendFloat(facetNormal.x);
-                appendFloat(facetNormal.y);
-                appendFloat(facetNormal.z);
-                for (const Vector3* vertex : {&a, &b, &c}) {
-                    appendFloat(vertex->x);
-                    appendFloat(vertex->y);
-                    appendFloat(vertex->z);
-                }
-                appendUint16(0);
-            };
-            if (index) {
-                for (double j = 0; j < index->getCount(); j += 3) {
-                    writeFace(index->getX(j + 0), index->getX(j + 1), index->getX(j + 2));
-                }
-            } else {
-                for (double j = 0; j < position->getCount(); j += 3) {
-                    writeFace(j + 0, j + 1, j + 2);
-                }
-            }
-        }
-        return bytes;
+        writeLittleEndian(triangleCountBits(triangles), 4);
+    } else {
+        output = "solid exported\n";
     }
 
-    std::string output = "solid exported\n";
-    Vector3 vertexA;
-    Vector3 vertexB;
-    Vector3 vertexC;
-    Vector3 cb;
-    Vector3 ab;
-    Vector3 normal;
-
-    const auto writeVertex = [&output](const Vector3& vertex) {
-        output += "\t\t\tvertex " + formatNumber(vertex.x) + " " + formatNumber(vertex.y) + " " +
-                  formatNumber(vertex.z) + "\n";
-    };
-    const auto writeFace = [&](double a, double b, double c, const VertexAttribute& position,
-                               const Mesh& object) {
-        vertexA.fromBufferAttribute(position, a);
-        vertexB.fromBufferAttribute(position, b);
-        vertexC.fromBufferAttribute(position, c);
-        vertexA.applyMatrix4(object.matrixWorld);
-        vertexB.applyMatrix4(object.matrixWorld);
-        vertexC.applyMatrix4(object.matrixWorld);
-
-        // cb.subVectors( vC, vB ); ab.subVectors( vA, vB ); cb.cross( ab ).normalize(); normal.copy( cb ).normalize()
-        cb.subVectors(vertexC, vertexB);
-        ab.subVectors(vertexA, vertexB);
-        cb.cross(ab).normalize();
-        normal.copy(cb).normalize();
-
-        output += "\tfacet normal " + formatNumber(normal.x) + " " + formatNumber(normal.y) + " " +
-                  formatNumber(normal.z) + "\n";
-        output += "\t\touter loop\n";
-        writeVertex(vertexA);
-        writeVertex(vertexB);
-        writeVertex(vertexC);
-        output += "\t\tendloop\n";
-        output += "\tendfacet\n";
-    };
-
-    for (const auto* mesh : meshes) {
-        const auto geometry = mesh->geometry;
-        const auto position = geometry->getAttribute("position");
-        if (!position) continue;
+    std::array<Vector3, 3> vertices;
+    Vector3 cb, ab, normal;
+    for (const auto& [mesh, geometry] : meshes) {
         const auto index = geometry->getIndex();
-        if (index) {
-            for (double j = 0; j < index->getCount(); j += 3) {
-                writeFace(index->getX(j + 0), index->getX(j + 1), index->getX(j + 2), *position,
-                          *mesh);
+        const auto position = geometry->getAttribute("position");
+        if (!index && !position) throw JSTypeError("Cannot read properties of undefined (reading 'count')");
+        for (double i = 0; i < (index ? index->getCount() : position->getCount()); i += 3) {
+            std::array<double, 3> indices{i, i + 1, i + 2};
+            if (index) {
+                for (double& vertexIndex : indices) vertexIndex = index->getX(vertexIndex);
             }
-        } else {
-            for (double j = 0; j < position->getCount(); j += 3) {
-                writeFace(j + 0, j + 1, j + 2, *position, *mesh);
+            if (!position) throw JSTypeError("Cannot read properties of undefined (reading 'getX')");
+            for (std::size_t j = 0; j < vertices.size(); ++j) {
+                vertices[j].fromBufferAttribute(*position, indices[j]);
+            }
+            if (mesh->isSkinnedMesh) {
+                const auto* skin = dynamic_cast<const SkinnedMesh*>(mesh);
+                if (!skin) throw JSTypeError("object.applyBoneTransform is not a function");
+                for (std::size_t j = 0; j < vertices.size(); ++j) {
+                    skin->applyBoneTransform(indices[j], vertices[j]);
+                }
+            }
+            for (auto& vertex : vertices) vertex.applyMatrix4(mesh->matrixWorld);
+            cb.subVectors(vertices[2], vertices[1]);
+            ab.subVectors(vertices[0], vertices[1]);
+            cb.cross(ab).normalize();
+            normal.copy(cb).normalize();
+            if (binary) {
+                writeVector(normal);
+                for (const auto& vertex : vertices) writeVector(vertex);
+                writeLittleEndian(0, 2);
+            } else {
+                output += "\tfacet normal " + components(normal) + "\n\t\touter loop\n";
+                for (const auto& vertex : vertices) {
+                    output += "\t\t\tvertex " + components(vertex) + "\n";
+                }
+                output += "\t\tendloop\n\tendfacet\n";
             }
         }
     }
-
-    output += "endsolid exported\n";
+    if (!binary) output += "endsolid exported\n";
     return output;
 }
