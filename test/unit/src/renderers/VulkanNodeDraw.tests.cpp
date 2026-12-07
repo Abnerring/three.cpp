@@ -4169,6 +4169,185 @@ void runTextureUpdateReentry(bool validation) {
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }
 
+void runInitialTextureBindingOrder(bool validation) {
+    enum class Scenario { Cold, Warm, Retry };
+    for (const auto scenario : {Scenario::Cold, Scenario::Warm, Scenario::Retry}) {
+        WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
+        auto runtime = renderer.object();
+        runtime.set("outputColorSpace", LinearSRGBColorSpace);
+        await(renderer.init());
+        auto& backend = renderer.vulkanBackend();
+        require(!validation || backend.getInfo().validationEnabled, "Khronos validation is inactive");
+
+        const auto targetA = nativeRenderTargetConstructor().construct({24, 16});
+        const auto targetB = nativeRenderTargetConstructor().construct({24, 16});
+        const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+        call(camera.get("position"), "set", {0, 0, 3});
+        auto bytes = nativeGlobalBinding("Uint8Array").construct({4});
+        setTexel(bytes, 0, red);
+        auto map = nativeDataTextureConstructor().construct({bytes, 1, 1});
+        map.set("needsUpdate", true);
+        auto outerMaterial = nativeMeshBasicNodeMaterialConstructor().construct();
+        outerMaterial.set("map", map);
+        const auto outerScene = textureScene(outerMaterial);
+        auto innerMaterial = nativeMeshBasicNodeMaterialConstructor().construct();
+        innerMaterial.set("color", nativeColorConstructor().construct({0x00ff00}));
+        const auto innerScene = textureScene(innerMaterial);
+
+        const auto expectCenter = [&](const JSValue& target, RGB color, const char* message) {
+            const auto pixel = await(renderer.readRenderTargetPixelsAsync(target, 12, 8, 1, 1));
+            require(pixel.get("length").strictEquals(4), "Unexpected texture binding order readback length");
+            for (std::size_t channel = 0; channel < color.size(); ++channel)
+                require(pixel.get(JSValue(channel)).strictEquals(color[channel]), message);
+            require(pixel.get(3).strictEquals(255), message);
+        };
+        // Allocate both targets and keep the clear distinct from both possible results.
+        renderer.setClearColor(Color(0, 0, 1));
+        renderer.setRenderTarget(targetB);
+        renderer.clearColor();
+        renderer.setRenderTarget(targetA);
+        renderer.clearColor();
+        if (scenario == Scenario::Warm) {
+            renderer.render(outerScene, camera);
+            expectCenter(targetA, red, "The first draw initializes the bindings and samples red");
+            map.set("needsUpdate", true);
+        }
+
+        auto state = JSValue::object();
+        state.set("calls", 0);
+        const auto error = JSValue::object();
+        const auto version = map.get("version");
+        map.set("onUpdate", JSValue::function(+[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+            const auto& renderer = captures[0];
+            auto state = captures[1];
+            const auto calls = state.get("calls").toNumber() + 1;
+            state.set("calls", calls);
+            call(renderer, "setRenderTarget", {captures[2]});
+            call(renderer, "render", {captures[3], captures[4]});
+            call(renderer, "setRenderTarget", {captures[5]});
+            if (captures[6].toBoolean() && calls == 1) throw JSThrownValue(captures[7]);
+            return {};
+        }, {runtime, state, targetB, innerScene, camera, targetA, scenario == Scenario::Retry, error}));
+
+        if (scenario == Scenario::Retry) {
+            bool caught = false;
+            try {
+                renderer.render(outerScene, camera);
+            } catch (const JSThrownValue& thrown) {
+                require(thrown.value.sameValue(error), "The first binding propagates the original callback error");
+                caught = true;
+            }
+            require(caught && state.get("calls").strictEquals(1), "The first upload throws once");
+            expectCenter(targetA, blue, "The failed outer draw preserves the seeded target");
+            expectCenter(targetB, green, "The nested draw completes before the first binding fails");
+        }
+
+        renderer.render(outerScene, camera);
+        require(state.get("calls").strictEquals(scenario == Scenario::Retry ? 2 : 1) &&
+                map.get("version").sameValue(version), "The callback count matches the number of upload attempts at the same texture version");
+        expectCenter(targetB, green, "The upload callback renders the green material to the second target");
+        if (scenario == Scenario::Warm) {
+            expectCenter(targetA, red, "Existing bindings read white before the upload callback changes the shared color");
+        } else {
+            expectCenter(targetA, black, "Initial bindings read green after the callback and multiply it by the red texture");
+        }
+        for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
+    }
+}
+
+void runInitialTextureUniformGetter(bool validation) {
+    enum class Scenario { SwitchTarget, NestedRender, Throw, ThrowWithNewVersion };
+    for (const auto scenario : {Scenario::SwitchTarget, Scenario::NestedRender, Scenario::Throw,
+                               Scenario::ThrowWithNewVersion}) {
+        WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
+        auto runtime = renderer.object();
+        runtime.set("outputColorSpace", LinearSRGBColorSpace);
+        await(renderer.init());
+        const auto& backend = renderer.vulkanBackend();
+        require(!validation || backend.getInfo().validationEnabled, "Khronos validation is inactive");
+
+        const auto targetA = nativeRenderTargetConstructor().construct({24, 16});
+        const auto targetB = nativeRenderTargetConstructor().construct({24, 16});
+        const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+        call(camera.get("position"), "set", {0, 0, 3});
+        const auto bytes = nativeGlobalBinding("Uint8Array").construct({4});
+        setTexel(bytes, 0, red);
+        auto map = nativeDataTextureConstructor().construct({bytes, 1, 1});
+        map.set("needsUpdate", true);
+        auto gain = nativeUniformFactory().call({}, {1, "float"});
+        const auto sampled = nativeTextureNodeBinding("texture").call({}, {map});
+        auto outerMaterial = nativeMeshBasicNodeMaterialConstructor().construct();
+        outerMaterial.set("fragmentNode", nativeTSLBaseBinding("vec4").call({}, {call(sampled.get("rgb"), "mul", {gain}), 1}));
+        const auto outer = textureScene(outerMaterial);
+        auto innerMaterial = nativeMeshBasicNodeMaterialConstructor().construct();
+        innerMaterial.set("color", nativeColorConstructor().construct({0x00ff00}));
+        const auto inner = textureScene(innerMaterial);
+
+        renderer.setClearColor(Color(1, 0, 1));
+        renderer.setRenderTarget(targetB);
+        renderer.clearColor();
+        renderer.setClearColor(Color(0, 0, 1));
+        renderer.setRenderTarget(targetA);
+        renderer.clearColor();
+        const auto expectCenter = [&](const JSValue& target, RGB color, const char* message) {
+            const auto pixel = await(renderer.readRenderTargetPixelsAsync(target, 12, 8, 1, 1));
+            require(pixel.get("length").strictEquals(4), "Unexpected uniform getter readback length");
+            for (std::size_t channel = 0; channel < color.size(); ++channel)
+                require(pixel.get(JSValue(channel)).strictEquals(color[channel]), message);
+            require(pixel.get(3).strictEquals(255), message);
+        };
+
+        const bool shouldRender = scenario != Scenario::SwitchTarget;
+        const bool shouldThrow = scenario == Scenario::Throw || scenario == Scenario::ThrowWithNewVersion;
+        const auto failure = JSValue::object();
+        auto state = JSValue::object();
+        state.set("uploads", 0);
+        map.set("onUpdate", JSValue::function(+[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+            auto state = captures[0];
+            state.set("uploads", state.get("uploads").toNumber() + 1);
+            return {};
+        }, {state}));
+        JSPropertyDescriptor getter;
+        getter.getter = JSValue::function(+[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+            auto state = captures[0];
+            const auto uploads = state.get("uploads").toNumber();
+            if (uploads > 0 && !state.get("entered").toBoolean()) {
+                state.set("entered", true);
+                const auto& runtime = captures[1];
+                require(call(runtime, "getRenderTarget").strictEquals(captures[2]), "The initial uniform getter starts in A");
+                call(runtime, "setRenderTarget", {captures[3]});
+                if (captures[6].toBoolean()) call(runtime, "render", {captures[4], captures[5]});
+                if (captures[7].toBoolean()) throw JSThrownValue(captures[8]);
+            }
+            return uploads > 1 ? 0 : 1;
+        }, {state, runtime, targetA, targetB, inner, camera, shouldRender, shouldThrow, failure});
+        gain.defineProperty("value", getter);
+
+        bool caught = false;
+        try {
+            renderer.render(outer, camera);
+        } catch (const JSThrownValue& thrown) {
+            require(thrown.value.sameValue(failure), "The initial uniform getter retains its thrown value");
+            caught = true;
+        }
+        require(caught == shouldThrow && state.get("entered").toBoolean() && state.get("uploads").strictEquals(1),
+            "The initial uniform getter runs after the first upload");
+        require(call(runtime, "getRenderTarget").strictEquals(targetB), "The getter leaves B as the public target");
+        expectCenter(targetA, shouldThrow ? blue : red, "The outer target retains the seed on error or gets the red draw");
+        expectCenter(targetB, shouldRender ? green : RGB{255, 0, 255}, "B contains only its seed or its nested green draw");
+
+        if (shouldThrow) {
+            const bool uploadAgain = scenario == Scenario::ThrowWithNewVersion;
+            renderer.setRenderTarget(targetA);
+            if (uploadAgain) map.set("needsUpdate", true);
+            renderer.render(outer, camera);
+            require(state.get("uploads").strictEquals(uploadAgain ? 2 : 1), "Retry uploads only when the texture version changes");
+            expectCenter(targetA, uploadAgain ? black : red, "Retry reads the uniform after any initial texture upload");
+            expectCenter(targetB, green, "Retry preserves the green draw in B");
+        }
+        for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
+    }
+}
 void runDeferredAutoClear(bool validation) {
     WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
     renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
@@ -5742,6 +5921,8 @@ int main(int argc, char** argv) {
         }
         if (textureUpdateReentry) {
             runTextureUpdateReentry(validation);
+            runInitialTextureBindingOrder(validation);
+            runInitialTextureUniformGetter(validation);
             std::cout << "Texture onUpdate reentry Vulkan pixels passed\n";
             return 0;
         }
@@ -5791,6 +5972,8 @@ int main(int argc, char** argv) {
         runOverrideMaterial(validation);
         runSharedLoaderTexture(validation);
         runTexturePartialMipFlipY(validation);
+        runInitialTextureBindingOrder(validation);
+        runInitialTextureUniformGetter(validation);
         runTextureImageReadiness(validation);
         runSharedTextureVersionUpdate(validation);
         runTextureUpdateReentry(validation);

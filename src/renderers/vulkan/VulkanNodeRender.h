@@ -60,6 +60,8 @@ struct VulkanNodeRender {
         JSValue geometry, material;
         std::span<const Attribute> attributes;
         std::span<const UniformBinding> uniforms;
+        // First use of a textured binding reads the uniform values after texture uploads and their callbacks.
+        std::function<std::span<const UniformBinding>()> readInitialUniforms;
         std::span<const StorageBinding> storage;
         std::span<const TextureBinding> textures;
         std::uint32_t start = 0, count = 0, instanceCount = 1;

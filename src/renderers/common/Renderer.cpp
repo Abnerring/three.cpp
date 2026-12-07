@@ -718,8 +718,13 @@ struct Renderer::State {
             std::vector<std::uint32_t> vertex, fragment;
         };
 
+        struct BindingState {
+            bool initialized = false;
+        };
+
         WGSLGraphicsProgram nodes;
         std::shared_ptr<const Shaders> shaders;
+        std::shared_ptr<BindingState> bindings;
         OutputLayout outputs;
         static constexpr auto tag = "Renderer.GraphicsProgram";
 
@@ -801,6 +806,7 @@ struct Renderer::State {
         if (previous && previous->nodes.vertexSource == nodes.vertexSource &&
                         previous->nodes.fragmentSource == nodes.fragmentSource) {
             compiled->shaders = previous->shaders;
+            compiled->bindings = previous->bindings;
         } else {
             auto vertex = VulkanWgslCompiler::compile(nodes.vertexSource, "main", "TSL vertex");
             if (!vertex.compiled) throw std::runtime_error(vertex.diagnostics);
@@ -810,6 +816,8 @@ struct Renderer::State {
                 std::move(vertex.spirv), std::move(fragment.spirv)});
         }
         if (cacheable && outputs == graphicsOutputLayout(renderer) && matchesVertexAttributes(nodes, object.get("geometry"))) {
+            if (!compiled->bindings && !nodes.textureBindings.empty() && !nodes.uniformBindings.empty())
+                compiled->bindings = std::make_shared<GraphicsProgram::BindingState>();
             compiled->outputs = *outputs;
             holder = JSValue::hostObject(compiled, compiled.get(), GraphicsProgram::tag);
             static const auto hooks = [] {
@@ -841,16 +849,36 @@ struct Renderer::State {
         std::vector<std::pair<std::size_t, std::size_t>> cameraIndexes;
         std::vector<VulkanNodeRender::TextureBinding> textures;
         std::vector<JSValue> attachmentBlendModes;
+        bool initializeBindings = false;
 
-        void submit(VulkanRenderer& backend, VulkanNodeRender::PassState& pass, const JSValue& renderer,
-                    std::uint32_t cameraIndex = 0) {
+        void readUniforms() {
+            uniformData.reserve(program->nodes.uniformBindings.size());
+            for (const auto& uniform : program->nodes.uniformBindings) uniformData.push_back(uniform.bytes());
+        }
+
+        std::span<const VulkanNodeRender::UniformBinding> uniformViews(std::uint32_t cameraIndex) {
             for (const auto& [uniform, offset] : cameraIndexes)
                 std::memcpy(uniformData[uniform].data() + offset, &cameraIndex, sizeof(cameraIndex));
             for (std::size_t i = 0; i < uniforms.size(); ++i) uniforms[i].bytes = uniformData[i];
+            return uniforms;
+        }
+
+        void submit(VulkanRenderer& backend, VulkanNodeRender::PassState& pass, const JSValue& renderer,
+                    std::uint32_t cameraIndex = 0) {
+            if (initializeBindings) {
+                command.readInitialUniforms = [this, cameraIndex] {
+                    readUniforms();
+                    program->bindings->initialized = true;
+                    initializeBindings = false;
+                    return uniformViews(cameraIndex);
+                };
+            } else {
+                command.readInitialUniforms = {};
+                command.uniforms = uniformViews(cameraIndex);
+            }
             command.vertex = program->shaders->vertex;
             command.fragment = program->shaders->fragment;
             command.attributes = attributes;
-            command.uniforms = uniforms;
             command.storage = storage;
             command.textures = textures;
             command.attachmentBlendModes = attachmentBlendModes;
@@ -1428,7 +1456,9 @@ struct Renderer::State {
             for (const auto& attribute : program.attributes)
                 draw.attributes.push_back({attribute.location, attribute.name, attribute.resolve(geometry)});
             const bool arrayCamera = camera.get("isArrayCamera").toBoolean();
-            draw.uniformData.reserve(program.uniformBindings.size());
+            // Layered draws keep the uniforms recorded for each object until the layers are drawn.
+            draw.initializeBindings = !views.layered && draw.program->bindings && !draw.program->bindings->initialized;
+            if (!draw.initializeBindings) draw.readUniforms();
             draw.uniforms.reserve(program.uniformBindings.size());
             for (const auto& uniform : program.uniformBindings) {
                 if (arrayCamera) {
@@ -1436,7 +1466,6 @@ struct Renderer::State {
                         if (field.cameraIndex) draw.cameraIndexes.emplace_back(draw.uniforms.size(), field.offset);
                     }
                 }
-                draw.uniformData.push_back(uniform.bytes());
                 draw.uniforms.push_back({uniform.group, uniform.binding, {}});
             }
             draw.textures.reserve(program.textureBindings.size() * 2);

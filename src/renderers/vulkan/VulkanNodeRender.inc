@@ -1513,7 +1513,7 @@ TextureUpload nodeExternalImageUpload(const JSValue& image, const TextureConfig&
     return {level, width, height, std::move(data)};
 }
 
-void withNodeTextureUpdate(const auto& update) {
+void withNodeBindingCallback(const auto& update) {
     if (!rendering || recording || computing || disposing) {
         update();
         return;
@@ -1538,11 +1538,11 @@ void withNodeTextureUpdate(const auto& update) {
     const auto restore = [&] {
         if (managedTextureCommands->framebufferRevision(draw) != drawRevision ||
             managedTextureCommands->framebufferRevision(read) != readRevision)
-            throw std::logic_error("A Vulkan node framebuffer changed during a texture update");
+            throw std::logic_error("A Vulkan node framebuffer changed during a binding callback");
         nodeFramebufferCall(gl, "bindFramebuffer", {drawTarget, draw});
         nodeFramebufferCall(gl, "bindFramebuffer", {readTarget, read});
         if (!selectManagedFramebuffer() || active != attachment)
-            throw std::logic_error("Cannot resume the Vulkan node render target after a texture update");
+            throw std::logic_error("Cannot resume the Vulkan node render target after a binding callback");
         nodeRenderFramebuffer = nodeFramebuffer;
         currentViewport = viewport;
         currentScissor = scissor;
@@ -1652,7 +1652,7 @@ TextureRef nodeDataTextureImage(const JSValue& texture, const std::shared_ptr<No
     }
     if (ready) texture.get("clearUpdateRanges").call(texture);
     const auto onUpdate = texture.get("onUpdate");
-    if (onUpdate.toBoolean()) withNodeTextureUpdate([&] { onUpdate.call(texture, {texture}); });
+    if (onUpdate.toBoolean()) withNodeBindingCallback([&] { onUpdate.call(texture, {texture}); });
     return finishUpdate(true);
 }
 
@@ -2149,7 +2149,7 @@ TextureRef nodeRenderTargetColorImage(const JSValue& texture, NodeDataTexture& e
         if (texture.get(kind).strictEquals(true)) return {};
 
     TextureConfig config;
-    withNodeTextureUpdate([&] {
+    withNodeBindingCallback([&] {
         const auto size = VulkanNodeRender::getTextureSize(texture);
         config = managedTextureFormat(nodeColorTextureFormat(texture));
         config.width = nodeTextureDimension(size.width, maxTextureSize);
@@ -2457,13 +2457,16 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::P
         vertexBuffers.push_back({std::move(pointer), buffer->buffer, revision, components});
         draw->buffers.push_back(std::move(buffer));
     }
-    for (const auto& uniform : command.uniforms) {
-        if (uniform.bytes.size() > computeLimits.maxUniformBufferRange)
-            throw std::out_of_range("Node graphics uniform exceeds maxUniformBufferRange");
-        if (!snapshot.blocks.emplace(VulkanProgramUniforms::Key{uniform.set, uniform.binding},
-                std::vector<std::byte>(uniform.bytes.begin(), uniform.bytes.end())).second)
-            throw std::invalid_argument("Duplicate node graphics uniform binding");
-    }
+    const auto snapshotUniforms = [&](std::span<const VulkanNodeRender::UniformBinding> uniforms) {
+        for (const auto& uniform : uniforms) {
+            if (uniform.bytes.size() > computeLimits.maxUniformBufferRange)
+                throw std::out_of_range("Node graphics uniform exceeds maxUniformBufferRange");
+            if (!snapshot.blocks.emplace(VulkanProgramUniforms::Key{uniform.set, uniform.binding},
+                    std::vector<std::byte>(uniform.bytes.begin(), uniform.bytes.end())).second)
+                throw std::invalid_argument("Duplicate node graphics uniform binding");
+        }
+    };
+    snapshotUniforms(command.uniforms);
     for (const auto& storage : command.storage) {
         if (!snapshot.storage.emplace(VulkanProgramUniforms::Key{storage.set, storage.binding},
                 uploadComputeStorage(storage.attribute)).second)
@@ -2541,6 +2544,8 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::P
     }
     for (const auto* texture : typedTextures) addTexture(*texture, nodeGraphicsTexture(texture->texture));
     requireNodeRenderPassAttachment(pass);
+    if (command.readInitialUniforms)
+        withNodeBindingCallback([&] { snapshotUniforms(command.readInitialUniforms()); });
     if (command.mode == 2) throw std::invalid_argument("WebGPU node graphics has no line-loop topology");
     snapshot.nodeStencil = nodeStencilState(command.material);
     managedProgramDescriptors(snapshot, *draw);
