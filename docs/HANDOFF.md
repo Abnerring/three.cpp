@@ -1,3 +1,9 @@
+# 2026-12-08 MapControls
+
+新增 `examples/jsm/controls/MapControls`，复用 OrbitControls 的输入与更新逻辑。默认鼠标和触控映射、射线与相机平移平面的交点、屏幕空间回退均与固定版本对照通过。6 个场景、74 步操作以及同批 10 项 CTest 通过。直接传入类型化 C++ 相机的桥接缺口见 `docs/VALIDATION.md`。
+
+固定审计覆盖 1,251 个 JS 模块。476 个自有扩展还缺 240 个对应文件，补齐这些文件的进度外推为 94–183 个日历天。已有实现的行为、两条 Vulkan 渲染路径、三平台和 OpenXR 验收另见 `docs/NEXT-STEPS.md`。
+
 # 2026-12-08 修复 ArrayBuffer 所有权回归用例
 
 核心测试使用真实的 `ArrayBuffer` 存储验证非受信控制块的所有权行为。此前用裸字节向量冒充存储，误读了分离状态。两个相邻用例的清理回调现在也能安全跨过提前失败的作用域。Windows 专项测试通过 21 个用例和 3,271 条断言，范围见 `docs/VALIDATION.md`。

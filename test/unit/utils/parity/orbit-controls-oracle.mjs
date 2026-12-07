@@ -17,7 +17,7 @@ hook.deregister();
 const { PerspectiveCamera } = await upstreamModule('src/cameras/PerspectiveCamera.js');
 const { OrthographicCamera } = await upstreamModule('src/cameras/OrthographicCamera.js');
 
-function createHost() {
+function createHost(fixture) {
     let effects = [];
     const targetNames = new Map();
     const dispatchers = new Map();
@@ -52,13 +52,15 @@ function createHost() {
     const document = makeTarget('document');
     const root = makeTarget('root');
     function makeSurface(name) {
+        const { clientWidth = 800, clientHeight = 600, rect = { left: 20, top: 10, width: 800, height: 600 } }
+            = fixture[name] ?? {};
         return Object.assign(makeTarget(name), {
             style: { touchAction: '', cursor: '' },
-            clientWidth: 800,
-            clientHeight: 600,
+            clientWidth,
+            clientHeight,
             ownerDocument: document,
             getRootNode: () => root,
-            getBoundingClientRect: () => ({ left: 20, top: 10, width: 800, height: 600 }),
+            getBoundingClientRect: () => ({ ...rect }),
             setPointerCapture: pointerId => effects.push(['capture', name, pointerId]),
             releasePointerCapture: pointerId => effects.push(['release', name, pointerId])
         });
@@ -80,17 +82,18 @@ function createHost() {
     };
 }
 
-function runFixture(fixture) {
+function runFixture(fixture, Control, describe) {
     const { name, camera: cameraType = 'perspective', position = [4, 3, 9], up = [0, 1, 0], zoom = 1,
-        connected = true, steps } = fixture;
-    const host = createHost();
+        connected = true, syncCamera = false, steps } = fixture;
+    const host = createHost(fixture);
     const camera = cameraType === 'orthographic' ? new OrthographicCamera(-4, 4, 3, -3, 0.1, 1000)
         : new PerspectiveCamera(50, 4 / 3, 0.1, 1000);
     camera.position.set(...position);
     camera.up.set(...up);
     camera.zoom = zoom;
     camera.updateProjectionMatrix();
-    const control = new OrbitControls(camera, connected ? host.targets.surface : null);
+    const control = new Control(camera, connected ? host.targets.surface : null);
+    if (syncCamera) camera.updateMatrixWorld();
     for (const type of ['start', 'change', 'end']) {
         control.addEventListener(type, function (event) {
             host.observeControl(event.type, event.target === this);
@@ -104,7 +107,8 @@ function runFixture(fixture) {
             azimuth: control.getAzimuthalAngle(), distance: control.getDistance(), state: control.state,
             domElement: host.targetName(control.domElement),
             styles: { surface: styleOf(host.targets.surface), alternate: styleOf(host.targets.alternate) },
-            effects: host.takeEffects()
+            effects: host.takeEffects(),
+            ...(describe ? { control: describe(control) } : {})
         };
     }
     function runStep(step) {
@@ -128,13 +132,19 @@ function runFixture(fixture) {
     const initial = snapshot();
     return { name, initial, steps: steps.map((step, index) => {
         try {
-            return { result: runStep(step), snapshot: snapshot() };
+            const result = runStep(step);
+            if (syncCamera) camera.updateMatrixWorld();
+            return { result, snapshot: snapshot() };
         } catch (cause) {
-            throw new Error(`OrbitControls ${name}, step ${index + 1}: ${JSON.stringify(step)}`, { cause });
+            throw new Error(`${Control.name} ${name}, step ${index + 1}: ${JSON.stringify(step)}`, { cause });
         }
     }) };
 }
 
 export function runOrbitControlsFixtures(fixtures) {
-    return fixtures.map(runFixture);
+    return runControlsFixtures(fixtures, OrbitControls);
+}
+
+export function runControlsFixtures(fixtures, Control, describe) {
+    return fixtures.map(fixture => runFixture(fixture, Control, describe));
 }

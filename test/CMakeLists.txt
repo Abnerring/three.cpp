@@ -3455,7 +3455,7 @@ endif()
 
 # The controls probes link the addons and exercise the native input host.
 if(THREECPP_BUILD_ADDONS)
-    foreach(probe IN ITEMS FlyControls OrbitControls TypedControlsBridge NativeControlsHostOwner)
+    foreach(probe IN ITEMS FlyControls OrbitControls MapControls TypedControlsBridge NativeControlsHostOwner)
         add_executable(ThreeJs${probe}ParityProbe unit/utils/parity/${probe}ParityProbe.cpp)
         target_link_libraries(ThreeJs${probe}ParityProbe PRIVATE threecpp::addons)
     endforeach()
@@ -3472,9 +3472,10 @@ if(THREECPP_BUILD_ADDONS)
     if(THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)
         threecpp_add_alignment_parity(fly-controls-parity NAMED_UPSTREAM compare-fly-controls.mjs ThreeJsFlyControlsParityProbe)
         threecpp_add_alignment_parity(orbit-controls-parity NAMED_UPSTREAM compare-orbit-controls.mjs ThreeJsOrbitControlsParityProbe)
+        threecpp_add_alignment_parity(map-controls-parity NAMED_UPSTREAM compare-map-controls.mjs ThreeJsMapControlsParityProbe)
         threecpp_add_alignment_parity(typed-controls-bridge-parity NAMED_UPSTREAM compare-typed-controls-bridge.mjs ThreeJsTypedControlsBridgeParityProbe)
         threecpp_add_alignment_parity(native-controls-host-owner-parity NAMED_UPSTREAM compare-native-controls-host-owner.mjs ThreeJsNativeControlsHostOwnerParityProbe)
-        set_tests_properties(threecpp.fly-controls-parity threecpp.orbit-controls-parity threecpp.typed-controls-bridge-parity
+        set_tests_properties(threecpp.fly-controls-parity threecpp.orbit-controls-parity threecpp.map-controls-parity threecpp.typed-controls-bridge-parity
             threecpp.native-controls-host-owner-parity PROPERTIES LABELS "native;alignment;addons")
     endif()
 endif()

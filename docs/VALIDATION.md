@@ -1,8 +1,14 @@
+# 2026-12-08 MapControls
+
+固定版 three.js `11738a9d` 和原生 C++ 在 6 个场景、74 步操作中一致。覆盖透视与正交相机、倾斜的 `camera.up`、指针坐标换算、平移模式切换、射线未命中、触控和断开连接。Windows MSVC RelWithDebInfo 构建通过 10 项 CTest，覆盖 MapControls、OrbitControls、FlyControls、原生输入宿主、类型桥接、生命周期和固定版源码审计。OrbitControls 仍通过 17 个场景、284 步操作。
+
+差分使用 C++ 实现的托管相机。直接通过 `nativeObject()` 包装类型化 C++ 相机时，控制器所需的 `lookAt()`、相机类型标记及 `zoom` 仍需补齐。
+
 # 2026-12-08 ArrayBuffer 所有权回归
 
 `ArrayBuffer` 引入可分离的存储后，一条所有权回归仍用裸字节向量冒充原生存储，构造视图时可能抛出 `ArrayBuffer is detached`。测试改用真实 `ArrayBuffer` 存储，并为同一地址创建独立控制块，继续验证重建、视图包装和回收时无法取得被动回收权限。两个相邻用例的删除器都改用共享计数和弱引用，避免在断言提前失败后引用已销毁的栈变量。
 
-Windows MSVC RelWithDebInfo 专项验证中，原先相继失败的两个用例通过 19 条断言。这份核心测试文件的 21 个用例通过 3,271 条断言，其中被动回收组的 8 个用例通过 3,204 条断言。完整 `threecpp.unit` 套件另行复验。
+Windows MSVC RelWithDebInfo 专项验证中，原先相继失败的两个用例通过 19 条断言。这份核心测试文件的 21 个用例通过 3,271 条断言，其中被动回收组的 8 个用例通过 3,204 条断言。在 `6957353c` 构建的完整 `threecpp.unit` 套件通过 1,799 个用例和 219,555 条断言，耗时 739.55 秒。
 
 # 2026-12-08 OrbitControls 与原生输入
 
