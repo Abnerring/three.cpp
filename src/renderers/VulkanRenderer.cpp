@@ -2320,6 +2320,18 @@ struct VulkanRenderer::Impl {
             std::vector<std::byte>(4, white ? std::byte{255} : std::byte{0})}}, {}, false);
         return texture;
     }
+    TextureRef opaqueBlackTexture() {
+        if (!incompleteTexture)
+            incompleteTexture = createTextureResource(TextureConfig{},
+                {{0, 1, 1, {std::byte{0}, std::byte{0}, std::byte{0}, std::byte{255}}}}, {}, false);
+        return incompleteTexture;
+    }
+    TextureRef resolveTextureBinding(const std::shared_ptr<TextureEntry>& binding, TextureRef selected) {
+        if (!binding || !binding->resource) return selected;
+        // Deleting the bound image unbinds it from the current draw. Earlier
+        // draws keep their own VkImage references until command completion.
+        return binding->usedTimes == 0 ? opaqueBlackTexture() : binding->resource;
+    }
     // A render target owns its texture storage. Sampling bypasses DataTexture
     // versions, CPU pixels and onUpdate, as WebGLTextures.setTexture2D does.
     void setupTargetTexture(GpuTarget& target, const Texture& texture) {
@@ -2464,7 +2476,7 @@ struct VulkanRenderer::Impl {
                     ThreeUtils::warn({"WebGLRenderer: Texture marked for update but no image data found."});
                     return bindCachedTexture();
                 }
-                if (!publicImage.isUndefined() && publicImage.get("complete").sameValue(JSValue(false))) {
+                if (publicImage.get("complete").sameValue(JSValue(false))) {
                     ThreeUtils::warn({"WebGLRenderer: Texture marked for update but image is incomplete"});
                     return bindCachedTexture();
                 }
@@ -4239,11 +4251,6 @@ void VulkanRenderer::renderEquirectangularToCube(const std::shared_ptr<Texture>&
     auto cube = std::dynamic_pointer_cast<WebGLCubeRenderTarget>(target);
     if (!cube) throw std::invalid_argument("only cube render targets have six faces");
     impl->validateTarget(*cube);
-    // Reuse the renderer's own upload, caching and mipmap path rather than assembling a
-    // texture config here.
-    std::shared_ptr<Impl::TextureEntry> binding;
-    const auto texture = impl->updateTexture(source, binding);
-    if (!texture) throw std::runtime_error("equirectangular source could not be uploaded");
     const auto previous = getRenderTarget();
     const auto previousFace = getActiveCubeFace();
     const auto previousMip = getActiveMipmapLevel();
@@ -4269,6 +4276,12 @@ void VulkanRenderer::renderEquirectangularToCube(const std::shared_ptr<Texture>&
         const auto projection = faceProjection.projectionMatrix.elements();
         for (int i = 0; i < 16; ++i) block[32 + i] = static_cast<float>(projection[static_cast<std::size_t>(i)]);
         setRenderTarget(cube, face);
+        // Each CubeCamera face binds the source anew. An upload callback can
+        // release it on one face and the next face can upload it again.
+        std::shared_ptr<Impl::TextureEntry> binding;
+        auto selectedTexture = impl->updateTexture(source, binding);
+        const auto texture = impl->resolveTextureBinding(binding, std::move(selectedTexture));
+        if (!texture) throw std::runtime_error("equirectangular source could not be uploaded");
         impl->beginFrame(false, false, impl->activeClearColor, impl->activeClearAlpha,
                          impl->activeClearSRGB);
         impl->drawPmremFace(texture, block);
@@ -4825,12 +4838,8 @@ void VulkanRenderer::render(Scene& scene, Camera& camera) {
             };
             const auto mapUv = uvAttribute(mapTexture), alphaUv = uvAttribute(alphaTexture);
             std::shared_ptr<Impl::TextureEntry> mapBinding, alphaBinding;
-            auto mapResource = impl->updateTexture(mapTexture, mapBinding);
-            auto alphaResource = impl->updateTexture(alphaTexture, alphaBinding);
-            // Uploading alphaMap may update the very same Source/cache-key storage bound as map.
-            if (mapBinding && mapBinding->resource) mapResource = mapBinding->resource;
-            if (alphaBinding && alphaBinding->resource) alphaResource = alphaBinding->resource;
-            if (morphBinding && morphBinding->resource) morphResource = morphBinding->resource;
+            const auto mapResource = impl->updateTexture(mapTexture, mapBinding);
+            const auto alphaResource = impl->updateTexture(alphaTexture, alphaBinding);
             const Matrix4& modelView = mesh.modelViewMatrix;
             const auto position = item.geometry->getAttribute("position");
             if (!position)
@@ -5155,10 +5164,12 @@ void VulkanRenderer::render(Scene& scene, Camera& camera) {
             draw.textureUniforms = impl->sharedBuffer(encodedTextureUniforms.bytes().size(),
                 VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT, encodedTextureUniforms.bytes().data());
             draw.clippingPlanes = impl->sharedBuffer(clippingData.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, clippingData.data());
-            // Upload/binding callbacks above can perform readPixels(), which
-            // submits the command buffer and restores sampled image layouts. They
-            // can also dispose a source. Resolve target bindings after all such
-            // callbacks, before writing descriptors for the current recording.
+            // A later callback can update or dispose a source already selected
+            // for this draw. Readback can also submit the command buffer and
+            // restore sampled layouts, so resolve bindings before descriptors.
+            draw.map = impl->resolveTextureBinding(mapBinding, std::move(draw.map));
+            draw.alpha = impl->resolveTextureBinding(alphaBinding, std::move(draw.alpha));
+            draw.morphWeights = impl->resolveTextureBinding(morphBinding, std::move(draw.morphWeights));
             const auto refreshTargetBinding = [&](const std::shared_ptr<Texture>& texture, const Impl::TextureRef& bound) {
                 if (!texture || !texture->isRenderTargetTexture) return bound;
                 const auto refreshed = impl->renderTargetTexture(texture);
@@ -5167,10 +5178,7 @@ void VulkanRenderer::render(Scene& scene, Camera& camera) {
                     // for this draw. GLES incomplete sampling is opaque black;
                     // a later draw explicitly binds three.js's zero-RGBA fallback.
                     // GLES 3.0.6 sections 3.8.1 and 3.9.2.1.
-                    if (!impl->incompleteTexture)
-                        impl->incompleteTexture = impl->createTextureResource(Impl::TextureConfig{},
-                            {{0, 1, 1, {std::byte{0}, std::byte{0}, std::byte{0}, std::byte{255}}}}, {}, false);
-                    return impl->incompleteTexture;
+                    return impl->opaqueBlackTexture();
                 }
                 return refreshed;
             };

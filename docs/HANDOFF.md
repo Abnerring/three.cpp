@@ -1,3 +1,7 @@
+# 2026-12-08 传统 Vulkan 纹理在上传回调中释放
+
+传统 Vulkan 在上传回调释放最后一个绑定后按不透明黑采样，并保留已录制绘制的资源。等距柱状图转立方体逐面绑定，第 0 面读到不透明黑，第 1 面在同一版本重新上传来源。固定版 WebGL2 回读和 Windows Vulkan 同步验证结果见 `docs/VALIDATION.md`。现代入口的加载器纹理使用独立的上传及释放规则。
+
 # 2026-12-08 传统 Vulkan 纹理的部分上传与图像就绪
 
 经加载器绑定的传统 Vulkan 纹理可从有行填充和非零视图偏移的短像素视图上传单个范围。`image` 为 `null` 或 `image.complete` 为 `false` 时保留绑定及待上传的版本和范围。固定版 Edge WebGL2 回读及 Windows Vulkan 同步验证通过，见 `docs/VALIDATION.md`。

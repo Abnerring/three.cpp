@@ -583,6 +583,16 @@ void loaderTextureImageReadiness(bool enabled) {
     require(ranges.length() == 1 && ranges.get("0").sameValue(missingRange) &&
         state.get("calls").strictEquals(2) && renderer.getInfo().textureUploads == uploads + 2,
         "a null dirty image leaves its range and callback pending");
+    loaded.set("image", JSValue{});
+    bool threw = false;
+    try {
+        renderer.render(scene, view);
+    } catch (const JSTypeError&) {
+        threw = true;
+    }
+    require(threw && ranges.length() == 1 && ranges.get("0").sameValue(missingRange) &&
+        state.get("calls").strictEquals(2) && renderer.getInfo().textureUploads == uploads + 2,
+        "an undefined dirty image throws before consuming its pending update");
     loaded.set("image", image);
     renderer.render(scene, view);
     expect(renderer, {0, 0, 255}, "restoring the image uploads its pending range", 16, 48);
@@ -590,6 +600,111 @@ void loaderTextureImageReadiness(bool enabled) {
     require(ranges.length() == 0 && state.get("calls").strictEquals(3) &&
         renderer.getInfo().textureUploads == uploads + 3, "restoring the image commits the pending range once");
     validation(renderer);
+}
+void loaderTextureDisposalDuringUpdate(bool enabled) {
+    const auto geometry = std::make_shared<PlaneGeometry>(0.58, 1.6);
+    const auto panel = [&](Scene& scene, const JSValue& texture, double x, double order) {
+        auto mesh = meshWithLoadedDataTexture(texture);
+        mesh->geometry = geometry;
+        mesh->material->alphaTest = 0.5;
+        mesh->position.x = x;
+        mesh->renderOrder = order;
+        scene.add(mesh);
+        return mesh;
+    };
+    const auto paintGreen = [](const JSValue& texture) {
+        auto data = texture.get("image").get("data");
+        data.set("0", 0);
+        data.set("1", 255);
+    };
+    OrthographicCamera view(-1, 1, 1, -1, .1, 10);
+    view.position.z = 3;
+
+    {
+        VulkanRenderer renderer({64, 64, enabled});
+        linear(renderer);
+        renderer.setClearColor(Color(0x0000ff));
+        Scene scene;
+        auto loaded = loadTestDataTexture(solidMip(1, {255, 0, 0}));
+        const auto version = loaded.get("version");
+        auto observed = JSValue::object();
+        observed.set("calls", 0);
+        loaded.set("onUpdate", JSValue::function(
+            +[](const JSValue& receiver, const Args& args, const Args& captures) -> JSValue {
+                auto observed = captures.at(0);
+                require(args.size() == 1 && args[0].sameValue(receiver),
+                    "loader onUpdate receives the public texture during disposal");
+                const auto calls = observed.get("calls").toNumber() + 1;
+                observed.set("calls", calls);
+                require(receiver.get("version").sameValue(captures.at(1)),
+                    "each reallocation uploads the same texture version");
+                if (calls == 2) call(receiver, "dispose");
+                return {};
+            }, {observed, version}));
+
+        auto left = panel(scene, loaded, -.65, 0);
+        panel(scene, loaded, 0, 1);
+        panel(scene, loaded, .65, 2);
+        left->onAfterRender = [loaded, paintGreen](VulkanRenderer&, Scene&, Camera&, BufferGeometry*,
+                                                  Material*, BufferGeometry::Group*) {
+            call(loaded, "dispose");
+            paintGreen(loaded);
+        };
+        const auto uploads = renderer.getInfo().textureUploads;
+        renderer.render(scene, view);
+
+        expect(renderer, {255, 0, 0}, "an earlier recorded draw retains its retired red image", 11, 32);
+        expect(renderer, {0, 0, 255}, "uncovered pixels retain the blue clear color", 1, 32);
+        require(pixel(renderer) == std::array<int, 4>{0, 0, 0, 255},
+            "disposing the last reference in onUpdate draws opaque black through alphaTest");
+        expect(renderer, {0, 255, 0}, "the next draw reacquires the disposed texture in the same frame", 53, 32);
+        require(observed.get("calls").strictEquals(3) &&
+                renderer.getInfo().textureUploads == uploads + 3 && loaded.get("version").sameValue(version),
+            "each acquisition uploads exactly once without requiring another version");
+        validation(renderer);
+    }
+
+    {
+        VulkanRenderer renderer({64, 64, enabled});
+        linear(renderer);
+        renderer.setClearColor(Color(0x0000ff));
+        Scene scene;
+        auto loaded = loadTestDataTexture(solidMip(1, {255, 0, 0}));
+        auto alias = loadTestDataTexture(solidMip(1, {255, 0, 0}));
+        alias.set("source", loaded.get("source"));
+        panel(scene, loaded, -.65, 0);
+        panel(scene, alias, .65, 1);
+        const auto uploads = renderer.getInfo().textureUploads;
+        renderer.render(scene, view);
+        expect(renderer, {255, 0, 0}, "the first loader texture draws its shared red source", 11, 32);
+        expect(renderer, {255, 0, 0}, "the second loader texture draws the same red source", 53, 32);
+        require(renderer.getInfo().textureUploads == uploads + 1,
+            "the two loader textures share one source upload");
+
+        auto observed = JSValue::object();
+        observed.set("calls", 0);
+        loaded.set("onUpdate", JSValue::function(
+            +[](const JSValue& receiver, const Args&, const Args& captures) -> JSValue {
+                auto observed = captures.at(0);
+                observed.set("calls", observed.get("calls").toNumber() + 1);
+                call(receiver, "dispose");
+                return {};
+            }, {observed}));
+        paintGreen(loaded);
+        loaded.set("needsUpdate", true);
+        renderer.render(scene, view);
+        expect(renderer, {0, 255, 0}, "onUpdate disposal leaves the current shared texture bound", 11, 32);
+        expect(renderer, {0, 255, 0}, "the alias samples the same updated resource", 53, 32);
+        require(observed.get("calls").strictEquals(1) && renderer.getInfo().textureUploads == uploads + 2,
+            "the shared source uploads exactly once after needsUpdate");
+
+        renderer.render(scene, view);
+        expect(renderer, {0, 255, 0}, "the disposed loader texture reattaches to the surviving source", 11, 32);
+        expect(renderer, {0, 255, 0}, "the alias remains bound after reattachment", 53, 32);
+        require(observed.get("calls").strictEquals(1) && renderer.getInfo().textureUploads == uploads + 2,
+            "reattaching to surviving storage skips upload and callback");
+        validation(renderer);
+    }
 }
 void recordedImageLifetime(bool enabled){
     VulkanRenderer r({64,64,enabled});linear(r);auto t=texture(bytes({255,0,0,255})),scene=nativeSceneConstructor().construct(),view=camera();
@@ -622,7 +737,7 @@ void mutableOddMipGpu(bool enabled){
 }
 int main(int argc,char** argv){
     bool enabled=false;for(int i=1;i<argc;++i)if(std::string(argv[i])=="--validation")enabled=true;
-    try{versionAndDisposal(enabled);partialRowsAndFlip(enabled);formatsAndUnpack(enabled);alphaAndPremultiply(enabled);decodedImagePixelStore(enabled);generatedMipmaps(enabled);loaderMipmaps(enabled);loaderTextureInTypedMaterial(enabled);loaderTextureUpdateRanges(enabled);loaderTextureShortView(enabled);loaderTextureImageReadiness(enabled);recordedImageLifetime(enabled);mutableOddMipGpu(enabled);endJSJob();
+    try{versionAndDisposal(enabled);partialRowsAndFlip(enabled);formatsAndUnpack(enabled);alphaAndPremultiply(enabled);decodedImagePixelStore(enabled);generatedMipmaps(enabled);loaderMipmaps(enabled);loaderTextureInTypedMaterial(enabled);loaderTextureUpdateRanges(enabled);loaderTextureShortView(enabled);loaderTextureImageReadiness(enabled);loaderTextureDisposalDuringUpdate(enabled);recordedImageLifetime(enabled);mutableOddMipGpu(enabled);endJSJob();
         std::cout<<"Vulkan managed textures: "<<assertions<<" assertions passed"<<'\n';return 0;
     }catch(const std::exception& error){std::cerr<<"Vulkan managed textures failure: "<<error.what()<<'\n';return 1;}
 }

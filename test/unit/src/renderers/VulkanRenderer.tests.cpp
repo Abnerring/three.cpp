@@ -797,7 +797,7 @@ void textureTests(bool validation) {
         texture->onUpdate=[&](Texture& value) { value.dispose(); value.onUpdate=nullptr; };
         texture->needsUpdate=true;
         renderHostTurn(renderer, scene,camera);
-        expectPixel(renderer,{255,0,0,255},"Disposing a texture from its upload callback keeps the current draw alive");
+        expectPixel(renderer,{0,0,0,255},"The current draw samples opaque black after its upload callback disposes the texture");
         require(renderer.getInfo().textureImages==0,"Upload callback disposal does not leave a reinserted cache entry");
         texture->needsUpdate=true; renderHostTurn(renderer, scene,camera);
         expectPixel(renderer,{255,0,0,255},"A texture disposed during upload can be used again");
@@ -997,7 +997,7 @@ void mipmapTests(bool validation) {
         sample(value,16,{0,255,0,255},"Callback version changes are recorded after the manual upload");
         require(updates==3,"A callback version change does not automatically reupload manual levels");
         value->onUpdate=[&](Texture& t){t.dispose();t.onUpdate=nullptr;};value->needsUpdate=true;
-        sample(value,16,{0,0,255,255},"Disposal from a manual mip callback keeps the current sampled image alive");
+        sample(value,16,{0,0,0,255},"Disposal from a manual mip callback unbinds the sampled image for the current draw");
     }
     {
         auto zero=texture();*zero->mipmaps={solid(0,1,{255,0,0,255})};material->map=zero;
@@ -2239,6 +2239,53 @@ void equirectangularToCubeTests(bool validation) {
 }
 
 
+void equirectangularDisposalTests(bool validation) {
+    VulkanRenderer renderer({64, 64, validation});
+    auto cube = std::make_shared<WebGLCubeRenderTarget>(16);
+    std::vector<std::uint8_t> pixels(8 * 4 * 4, 0);
+    for (std::size_t i = 0; i < pixels.size(); i += 4) {
+        pixels[i + 1] = 255;
+        pixels[i + 3] = 255;
+    }
+    auto source = std::make_shared<DataTexture>(Uint8Array(std::move(pixels)), 8, 4);
+    source->needsUpdate = true;
+    const double version = source->version;
+    std::vector<std::uint32_t> uploadFaces;
+    std::vector<double> uploadVersions;
+    source->onUpdate = [&](Texture& texture) {
+        uploadFaces.push_back(renderer.getActiveCubeFace());
+        uploadVersions.push_back(texture.version);
+        if (uploadFaces.size() == 1) texture.dispose();
+    };
+
+    renderer.setRenderTarget(cube, 0);
+    renderer.setClearColor(Color(0, 0, 1), 1);
+    renderer.clear(true, true);
+    constexpr std::uint32_t previousFace = 4;
+    renderer.setRenderTarget(cube, previousFace);
+    renderer.renderEquirectangularToCube(source, cube);
+    require(renderer.getRenderTarget() == cube && renderer.getActiveCubeFace() == previousFace,
+            "Equirectangular conversion restores the previously bound cube face");
+    require(uploadFaces == std::vector<std::uint32_t>{0, 1},
+            "After disposal on face zero, the next face uploads the source again");
+    require(uploadVersions == std::vector<double>{version, version},
+            "The second face uploads the same texture version");
+
+    const std::array<int, 4> opaqueBlack{0, 0, 0, 255};
+    const std::array<int, 4> green{0, 255, 0, 255};
+    for (std::uint32_t face = 0; face < 6; ++face) {
+        renderer.setRenderTarget(cube, face);
+        // Submit a pass that preserves the face and refreshes the target's CPU readback.
+        renderer.clear(false, false);
+        expectPixel(renderer, face == 0 ? opaqueBlack : green,
+                    face == 0 ? "The face that loses its source samples opaque black"
+                              : "Subsequent faces sample the reuploaded source", 8, 8, 0);
+    }
+    renderer.setRenderTarget(nullptr);
+    require(renderer.getInfo().validationEnabled == validation && renderer.getValidationMessages().empty(),
+            "Disposing an equirectangular source during upload produces no Vulkan validation messages");
+}
+
 void equirectangularDirectionTests(bool validation) {
     VulkanRenderer renderer({64, 64, validation});
     auto cube = std::make_shared<WebGLCubeRenderTarget>(16);
@@ -2396,7 +2443,26 @@ int main(int argc, char** argv) {
         if (argc > 1 && std::string(argv[1]) == "--viewport-scissor") { viewportScissorTests(validation); std::cout << "viewport/scissor group: " << assertions << " assertions\n"; return 0; }
         if (argc > 1 && std::string(argv[1]) == "--second") { unsupportedPrimitiveTests(validation); std::cout << "second group ok\n"; return 0; }
         if (argc > 1 && std::string(argv[1]) == "--target-textures") { targetTextureSamplingTests(validation); std::cout << "target texture group: " << assertions << " assertions\n"; return 0; }
-        if (argc > 1 && std::string(argv[1]) == "--cube") { std::cerr << "[group] renderTargetTests\n"; renderTargetTests(validation); std::cerr << "[group] cubeRenderTargetTests\n"; cubeRenderTargetTests(validation); std::cerr << "[group] cubeCameraUpdateTests\n"; cubeCameraUpdateTests(validation); std::cerr << "[group] equirectangularToCubeTests\n"; equirectangularToCubeTests(validation); std::cerr << "[group] equirectangularDirectionTests\n"; equirectangularDirectionTests(validation); std::cerr << "[group] blurCubeTests\n"; blurCubeTests(validation); std::cerr << "[group] parkRestoreTests\n"; parkRestoreTests(validation); std::cout << "cube group: " << assertions << " assertions\n"; return 0; }
+        if (argc > 1 && std::string(argv[1]) == "--cube") {
+            std::cerr << "[group] renderTargetTests\n";
+            renderTargetTests(validation);
+            std::cerr << "[group] cubeRenderTargetTests\n";
+            cubeRenderTargetTests(validation);
+            std::cerr << "[group] cubeCameraUpdateTests\n";
+            cubeCameraUpdateTests(validation);
+            std::cerr << "[group] equirectangularToCubeTests\n";
+            equirectangularToCubeTests(validation);
+            std::cerr << "[group] equirectangularDisposalTests\n";
+            equirectangularDisposalTests(validation);
+            std::cerr << "[group] equirectangularDirectionTests\n";
+            equirectangularDirectionTests(validation);
+            std::cerr << "[group] blurCubeTests\n";
+            blurCubeTests(validation);
+            std::cerr << "[group] parkRestoreTests\n";
+            parkRestoreTests(validation);
+            std::cout << "cube group: " << assertions << " assertions\n";
+            return 0;
+        }
         std::cerr << "[group] unsupportedMeshTests" << '\n';
         unsupportedMeshTests(validation);
         std::cerr << "[group] unsupportedPrimitiveTests" << '\n';
