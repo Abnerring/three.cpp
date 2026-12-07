@@ -1461,6 +1461,140 @@ void runSharedLoaderTexture(bool validation) {
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }
 
+void runTexturePartialMipFlipY(bool validation) {
+    VulkanRenderer backend({size, size, validation});
+    backend.srgbOutput = false;
+    backend.object().set("outputColorSpace", LinearSRGBColorSpace);
+    WebGPURenderer renderer(backend);
+    renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
+    await(renderer.init());
+    require(!validation || backend.getInfo().validationEnabled, "Khronos validation is inactive");
+
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+    auto position = camera.get("position");
+    position.set("z", 3);
+
+    using Rows = std::vector<std::string_view>;
+    const auto rgb = [](char letter) -> RGB {
+        switch (letter) {
+            case 'R': return red;
+            case 'G': return green;
+            case 'B': return blue;
+            case 'Y': return yellow;
+            case 'C': return {0, 255, 255};
+            case 'W': return {255, 255, 255};
+            case 'M': return magenta;
+            case 'K': return black;
+            default: throw std::invalid_argument("Unexpected mip fixture color");
+        }
+    };
+    const auto image = [&](const Rows& rows) {
+        const auto width = rows.front().size();
+        const auto height = rows.size();
+        auto bytes = nativeGlobalBinding("Uint8Array").construct({JSValue(width * height * 4)});
+        for (std::size_t y = 0; y < height; ++y)
+            for (std::size_t x = 0; x < width; ++x)
+                setTexel(bytes, y * width + x, rgb(rows[y][x]));
+        auto value = JSValue::object();
+        value.set("width", JSValue(width));
+        value.set("height", JSValue(height));
+        value.set("data", bytes);
+        return value;
+    };
+
+    struct Fixture {
+        const char* name;
+        bool oddMipCount;
+        Rows patch, expected;
+        bool retainsHigherMips = false;
+    };
+    // Pinned WebGPU writes each mip, then flips the entire level zero once per write.
+    const std::array fixtures{
+        Fixture{"Partial width and height", true, {"CC", "WW"}, {"YYYY", "BBBB", "WWGG", "CCRR"}},
+        Fixture{"Retained higher levels", true, {"CC", "WW"}, {"YYYY", "BBBB", "WWGG", "CCRR"}, true},
+        Fixture{"Partial width", true, {"CC", "WW", "MM", "KK"}, {"KKYY", "MMBB", "WWGG", "CCRR"}},
+        Fixture{"Partial height", true, {"CCCC", "WWWW"}, {"YYYY", "BBBB", "WWWW", "CCCC"}},
+        Fixture{"Even mip count", false, {"CC", "WW"}, {"CCRR", "WWGG", "BBBB", "YYYY"}},
+    };
+    const std::array targets{nativeRenderTargetConstructor().construct({4, 4}),
+                             nativeRenderTargetConstructor().construct({2, 2}),
+                             nativeRenderTargetConstructor().construct({1, 1})};
+    const Rows initial{"RRRR", "GGGG", "BBBB", "YYYY"};
+    for (const auto& fixture : fixtures) {
+        auto parsed = image(initial);
+        const auto initialMipmaps = JSValue::array();
+        call(initialMipmaps, "push", {parsed, image({"MM", "CC"})});
+        if (fixture.oddMipCount) call(initialMipmaps, "push", {image({"W"})});
+        // Keep the full image descriptor separate from the replaceable mip entries.
+        auto result = JSValue::object();
+        result.set("data", parsed.get("data"));
+        result.set("width", 4);
+        result.set("height", 4);
+        result.set("mipmaps", initialMipmaps);
+        result.set("flipY", false);
+        DataTextureLoader loader;
+        auto facade = loader.object();
+        facade.set("parse", JSValue::function(
+            +[](const JSValue&, const Args&, const Args& captures) -> JSValue { return captures.at(0); }, {result}));
+        auto texture = loader.createDataTexture(parsed.get("data").get("buffer"));
+
+        const auto coordinates = nativeTSLBase().get("ivec2").call({}, {nativeScreenNodeBinding("screenCoordinate")});
+        auto mip = nativeUniformFactory().call({}, {0, "int"});
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        material.set("fragmentNode", nativeTextureNodeBinding("textureLoad").call({}, {texture, coordinates, mip}));
+        const auto scene = textureScene(material);
+        const auto expectRows = [&](int level, const Rows& rows, const char* sample) {
+            const auto extent = 4u >> level;
+            const auto& target = targets.at(level);
+            mip.set("value", level);
+            renderer.setRenderTarget(target);
+            renderer.render(scene, camera);
+            const auto pixels = await(renderer.readRenderTargetPixelsAsync(target, 0, 0, extent, extent));
+            require(pixels.get("length").strictEquals(extent * extent * 4), "Unexpected partial mip readback size");
+            for (std::size_t y = 0; y < extent; ++y) {
+                for (std::size_t x = 0; x < extent; ++x) {
+                    const auto color = rgb(rows[y][x]);
+                    const auto pixel = (y * extent + x) * 4;
+                    for (std::size_t c = 0; c < 4; ++c) {
+                        if (!pixels.get(JSValue(pixel + c)).strictEquals(c == 3 ? 255 : color[c])) {
+                            throw std::runtime_error(std::string(fixture.name) + ", " + sample + " at (" +
+                                std::to_string(x) + ", " + std::to_string(y) + ")");
+                        }
+                    }
+                }
+            }
+        };
+        expectRows(0, initial, "initial base level");
+        auto mipmaps = texture.get("mipmaps");
+        mipmaps.set("0", image(fixture.patch));
+        if (fixture.retainsHigherMips) mipmaps.set("length", 1);
+        else mipmaps.set("1", image({"CM", "KC"}));
+        texture.set("flipY", true);
+        call(texture, "addUpdateRange", {0, 4});
+        const auto ranges = texture.get("updateRanges");
+        auto updates = JSValue::object();
+        updates.set("count", 0);
+        texture.set("onUpdate", JSValue::function(
+            +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+                auto count = captures.at(0);
+                count.set("count", count.get("count").toNumber() + 1);
+                return {};
+            }, {updates}));
+        texture.set("needsUpdate", true);
+        const auto uploads = backend.getInfo().textureUploads;
+        expectRows(0, fixture.expected, "retained base pixels after update");
+        if (fixture.retainsHigherMips) expectRows(1, {"MM", "CC"}, "retained mip one rows");
+        else expectRows(1, {"CM", "KC"}, "updated mip one rows");
+        if (fixture.oddMipCount) expectRows(2, {"W"}, "mip two");
+        require(backend.getInfo().textureUploads == uploads + 1 && updates.get("count").strictEquals(1) &&
+                texture.get("updateRanges").sameValue(ranges) && ranges.get("length").strictEquals(0),
+                "The partial manual mip update must upload and notify once and clear the original range array");
+        call(texture, "dispose");
+    }
+    renderer.setRenderTarget(nullptr);
+    for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
+}
+
 void runTextureImageReadiness(bool validation) {
     VulkanRenderer backend({size, size, validation});
     backend.srgbOutput = false;
@@ -4788,6 +4922,7 @@ int main(int argc, char** argv) {
         bool textureFilterChange = false;
         bool sharedLoaderTexture = false;
         bool textureImageReadiness = false;
+        bool texturePartialMipFlipY = false;
         bool textureUpdateReentry = false;
         bool deferredAutoClear = false;
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
@@ -4805,6 +4940,7 @@ int main(int argc, char** argv) {
             else if (option == "--texture-filter-change") textureFilterChange = true;
             else if (option == "--shared-loader-texture") sharedLoaderTexture = true;
             else if (option == "--texture-image-readiness") textureImageReadiness = true;
+            else if (option == "--texture-partial-mip-flip-y") texturePartialMipFlipY = true;
             else if (option == "--texture-update-reentry") textureUpdateReentry = true;
             else if (option == "--deferred-auto-clear") deferredAutoClear = true;
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
@@ -4840,6 +4976,11 @@ int main(int argc, char** argv) {
         if (sharedLoaderTexture) {
             runSharedLoaderTexture(validation);
             std::cout << "Shared Vulkan backend loader texture pixels passed\n";
+            return 0;
+        }
+        if (texturePartialMipFlipY) {
+            runTexturePartialMipFlipY(validation);
+            std::cout << "Partial manual mip flipY Vulkan pixels passed\n";
             return 0;
         }
         if (textureImageReadiness) {
@@ -4880,6 +5021,7 @@ int main(int argc, char** argv) {
         runRenderObjectFunction(validation);
         runOverrideMaterial(validation);
         runSharedLoaderTexture(validation);
+        runTexturePartialMipFlipY(validation);
         runTextureImageReadiness(validation);
         runTextureUpdateReentry(validation);
         runDeferredAutoClear(validation);

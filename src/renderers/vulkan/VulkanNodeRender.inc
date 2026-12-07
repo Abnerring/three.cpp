@@ -1600,8 +1600,16 @@ TextureRef nodeDataTextureImage(const JSValue& texture, const std::shared_ptr<No
         const bool raw = texture.get("isDataTexture").strictEquals(true);
         const bool premultiply = texture.get("premultiplyAlpha").strictEquals(true);
         const auto upload = [&](const JSValue& source, std::uint32_t level) {
-            uploads.push_back(raw ? nodeDataUpload(source, config, level, flipY)
-                                  : nodeExternalImageUpload(source, config, level, flipY, premultiply));
+            if (raw) {
+                // WebGPU flips the entire base level after each manual mip write.
+                // Two flips cancel, and writes to higher levels keep their input row order.
+                const bool flipBaseLevel = flipY && mipCount % 2 != 0 && level == 0;
+                auto pixels = nodeDataUpload(source, config, level, mipCount ? flipBaseLevel : flipY);
+                pixels.flipBaseLevel = flipBaseLevel;
+                uploads.push_back(std::move(pixels));
+            } else {
+                uploads.push_back(nodeExternalImageUpload(source, config, level, flipY, premultiply));
+            }
         };
         if (!mipCount) upload(image, 0);
         for (std::uint32_t level = 0; level < mipCount; ++level)

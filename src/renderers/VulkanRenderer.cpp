@@ -1002,6 +1002,7 @@ struct VulkanRenderer::Impl {
     struct TextureUpload {
         std::uint32_t level, width, height;
         std::vector<std::byte> pixels;
+        bool flipBaseLevel = false;
     };
     struct TextureEntry {
         TextureRef resource;
@@ -2217,11 +2218,16 @@ struct VulkanRenderer::Impl {
             result->sampler = createTextureSampler(config, config.mipFilter ? float(config.levels - 1) : 0);
         std::vector<std::byte> pixels;
         std::vector<VkBufferImageCopy> copies;
+        bool flipRetainedBaseLevel = false;
         const std::size_t alignment = std::max(4u, config.components * config.componentBytes);
         for (const auto& upload : uploads) {
             pixels.resize((pixels.size() + alignment - 1) / alignment * alignment);
             VkBufferImageCopy copy{}; copy.bufferOffset = pixels.size();
             copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, upload.level, 0, 1};
+            if (upload.flipBaseLevel) {
+                copy.imageOffset.y = int(config.height - upload.height);
+                flipRetainedBaseLevel = upload.width < config.width || upload.height < config.height;
+            }
             copy.imageExtent = {upload.width, upload.height, 1}; copies.push_back(copy);
             pixels.insert(pixels.end(), upload.pixels.begin(), upload.pixels.end());
         }
@@ -2256,7 +2262,17 @@ struct VulkanRenderer::Impl {
                 copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, level, 0, config.arrayLayers};
                 copy.extent = {std::max(1u, config.width >> level), std::max(1u, config.height >> level),
                                std::max(1u, config.imageDepth >> level)};
-                regions.push_back(copy);
+                if (level == 0 && flipRetainedBaseLevel) {
+                    // Transform the resident texels before the staging copy replaces its rectangle.
+                    copy.extent.height = 1;
+                    for (std::uint32_t row = 0; row < config.height; ++row) {
+                        copy.srcOffset.y = int(row);
+                        copy.dstOffset.y = int(config.height - row - 1);
+                        regions.push_back(copy);
+                    }
+                } else {
+                    regions.push_back(copy);
+                }
             }
             api.vkCmdCopyImage(textureCommandBuffer, previous->image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                                image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, std::uint32_t(regions.size()), regions.data());

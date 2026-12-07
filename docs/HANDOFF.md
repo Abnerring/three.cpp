@@ -1,3 +1,7 @@
+# 2026-12-08 现代 Vulkan 手动 mipmap 翻转
+
+DataTextureLoader 的手动 mipmap 已对齐固定版 WebGPU 的逐次翻转。局部更新保留第 0 级未覆盖的像素并按写入次数决定方向，同时保留未更新的高层 mip。固定版 WebGPU 和 Windows Vulkan 同步验证通过，见 docs/VALIDATION.md。
+
 # 2026-12-08 TSL radialBlur
 
 扩展保留固定版的默认参数、采样坐标、权重衰减和透明度计算。核心 interleavedGradientNoise 已恢复 vec2 到 float 的函数布局和节点求值顺序。源码差分与 Windows Vulkan 像素用例均通过，见 docs/VALIDATION.md。自有扩展仍有 239 个缺对应 C++ 文件。

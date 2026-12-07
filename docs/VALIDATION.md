@@ -1,3 +1,9 @@
+# 2026-12-08 现代 Vulkan 手动 mipmap 翻转
+
+固定版 three.js 11738a9d55e50 的 Edge WebGPU 回读覆盖上传矩形缩短宽度、高度及两者，缩短 mip 数组后保留高层，以及偶数次写入。每写入一个手动 mip 都会翻转整张第 0 级。奇数次写入翻转第 0 级的已有像素和本次上传数据，偶数次抵消。新写入的高层 mip 保持输入方向。
+
+Windows MSVC RelWithDebInfo 运行 VulkanNodeDrawTests --texture-partial-mip-flip-y --validation，通过全部五组像素比较。每组也确认上传与回调各执行一次，更新范围在原数组上清空。 同一构建的现代 Vulkan 绘制全套也通过 Khronos 同步验证。
+
 # 2026-12-08 TSL radialBlur
 
 用固定版 three.js 11738a9d55e50 核对 TSL 径向模糊。扩展探针通过 52 个差分场景，其中 5 个覆盖径向模糊。核心 PostProcessingUtils 差分与 1,251 个模块的移植审计也通过。
