@@ -1168,7 +1168,8 @@ void runSharedLoaderTexture(bool validation) {
     legacyCamera.position.z = 3;
 
     auto nodeMaterial = nativeMeshBasicNodeMaterialConstructor().construct();
-    nodeMaterial.set("map", nativeTexture(material->map));
+    const auto hostMap = nativeTexture(material->map);
+    nodeMaterial.set("map", hostMap);
     const auto geometry = nativePlaneGeometryConstructor().construct({1.8, 1.8});
     const auto commonScene = nativeSceneConstructor().construct();
     call(commonScene, "add", {nativeMeshConstructor().construct({geometry, nodeMaterial})});
@@ -1199,11 +1200,227 @@ void runSharedLoaderTexture(bool validation) {
     common.render(commonScene, commonCamera);
     checkPixels(green, blue, "Common full upload after legacy");
 
+    const auto ranges = loaded.get("updateRanges");
     edit(magenta, yellow);
     common.render(commonScene, commonCamera);
     checkPixels(magenta, yellow, "Common full upload before legacy");
+    require(loaded.get("updateRanges").sameValue(ranges) && ranges.get("length").strictEquals(0),
+            "Common upload clears the shared updateRanges array in place");
+    // Common consumed the pending range. Mark it again to exercise the separate legacy image.
+    call(loaded, "addUpdateRange", {0, 4});
     backend.render(legacyScene, legacyCamera);
     checkPixels(magenta, red, "Legacy partial upload after common");
+
+    auto observed = JSValue::object();
+    observed.set("calls", 0);
+    observed.set("expectedRanges", 1);
+    loaded.set("onUpdate", JSValue::function(
+        +[](const JSValue& receiver, const Args& args, const Args& captures) -> JSValue {
+            auto observed = captures.at(0);
+            require(receiver.sameValue(captures.at(1)) && args.size() == 1 && args.at(0).sameValue(receiver),
+                    "Common onUpdate receives the public loader texture as receiver and argument");
+            const auto ranges = receiver.get("updateRanges");
+            require(ranges.sameValue(captures.at(2)) && ranges.get("length").sameValue(observed.get("expectedRanges")),
+                    "Common onUpdate sees the original updateRanges array after any upload cleared it");
+            observed.set("calls", observed.get("calls").toNumber() + 1);
+            if (observed.get("throwOnce").strictEquals(true)) {
+                observed.set("throwOnce", false);
+                throw JSTypeError("Common loader onUpdate");
+            }
+            return {};
+        }, {observed, loaded, ranges}));
+
+    auto source = loaded.get("source");
+    source.set("dataReady", false);
+    edit(blue, green);
+    const auto beforeDeferred = backend.getInfo().textureUploads;
+    common.render(commonScene, commonCamera);
+    checkPixels(magenta, yellow, "Common upload deferred while source data is not ready");
+    require(observed.get("calls").strictEquals(1) && backend.getInfo().textureUploads == beforeDeferred,
+            "A deferred Common update calls onUpdate without uploading pixels");
+
+    source.set("dataReady", true);
+    common.render(commonScene, commonCamera);
+    checkPixels(magenta, yellow, "Common deferral persists without a version increment");
+    require(observed.get("calls").strictEquals(1) && ranges.get("length").strictEquals(1),
+            "A Common cache hit preserves the deferred range and skips onUpdate");
+
+    observed.set("expectedRanges", 0);
+    loaded.set("needsUpdate", true);
+    common.render(commonScene, commonCamera);
+    checkPixels(blue, green, "Common uploads the deferred image at its next version");
+    require(observed.get("calls").strictEquals(2) && backend.getInfo().textureUploads == beforeDeferred + 1,
+            "A ready Common update uploads and calls onUpdate once");
+
+    observed.set("throwOnce", true);
+    edit(green, red);
+    const auto retryVersion = loaded.get("version");
+    const auto beforeThrow = backend.getInfo().textureUploads;
+    bool callbackThrew = false;
+    try {
+        common.render(commonScene, commonCamera);
+    } catch (const JSTypeError& error) {
+        callbackThrew = std::string_view(error.what()) == "Common loader onUpdate";
+    }
+    require(callbackThrew && observed.get("calls").strictEquals(3) && ranges.get("length").strictEquals(0) &&
+                backend.getInfo().textureUploads == beforeThrow + 1,
+            "Common propagates a throwing onUpdate after uploading and clearing ranges");
+    const auto retryBytes = nativeGlobalBinding("Uint8Array").construct({8});
+    setTexel(retryBytes, 0, green);
+    setTexel(retryBytes, 1, magenta);
+    loaded.get("image").set("data", retryBytes);
+    common.render(commonScene, commonCamera);
+    checkPixels(green, magenta, "Common retry uploads current pixels at the same texture version");
+    require(loaded.get("version").sameValue(retryVersion) && observed.get("calls").strictEquals(4) &&
+                backend.getInfo().textureUploads == beforeThrow + 2,
+            "Common retries the whole update after onUpdate throws");
+
+    const auto otherBytes = nativeGlobalBinding("Uint8Array").construct({8});
+    setTexel(otherBytes, 0, yellow);
+    setTexel(otherBytes, 1, blue);
+    parsed.set("data", otherBytes);
+    textures.set("loaded", loader.createDataTexture(otherBytes.get("buffer")));
+    const auto other = std::dynamic_pointer_cast<MeshBasicMaterial>(materials.parseMaterial(materialJson));
+    require(other && other->map, "MaterialLoader did not expose the second typed loader texture");
+    nodeMaterial.set("map", nativeTexture(other->map));
+    common.render(commonScene, commonCamera);
+    checkPixels(yellow, blue, "Common resolves the current typed texture after the material map changes");
+    const auto cachedUploads = backend.getInfo().textureUploads;
+    nodeMaterial.set("map", hostMap);
+    common.render(commonScene, commonCamera);
+    checkPixels(green, magenta, "Common reuses the original public texture after restoring the map");
+    require(observed.get("calls").strictEquals(4) && backend.getInfo().textureUploads == cachedUploads,
+            "Switching back to a cached loader texture skips upload and onUpdate");
+
+    nodeMaterial.set("map", loaded);
+    common.render(commonScene, commonCamera);
+    checkPixels(green, magenta, "Common reuses the typed loader image when bound as a public texture");
+    require(observed.get("calls").strictEquals(4) && backend.getInfo().textureUploads == cachedUploads,
+            "The public and typed loader texture bindings share the Common upload cache");
+    nodeMaterial.set("map", hostMap);
+
+    const auto checkReupload = [&](RGB right, int expectedCalls, const char* sample) {
+        const auto before = backend.getInfo().textureUploads;
+        setTexel(retryBytes, 1, right);
+        common.render(commonScene, commonCamera);
+        checkPixels(green, right, sample);
+        require(loaded.get("version").sameValue(retryVersion) &&
+                    observed.get("calls").strictEquals(expectedCalls) && backend.getInfo().textureUploads == before + 1,
+                sample);
+    };
+    call(loaded, "dispose");
+    checkReupload(blue, 5, "Public loader disposal invalidates the Common cache at the same texture version");
+    material->map->dispose();
+    checkReupload(yellow, 6, "C++ loader disposal invalidates the Common cache at the same texture version");
+
+    const auto createLoaderTexture = [&](RGB left, RGB right) {
+        const auto pixels = nativeGlobalBinding("Uint8Array").construct({8});
+        setTexel(pixels, 0, left);
+        setTexel(pixels, 1, right);
+        parsed.set("data", pixels);
+        return loader.createDataTexture(pixels.get("buffer"));
+    };
+    const auto observePublicDisposals = [](const JSValue& texture) {
+        auto count = JSValue::object();
+        count.set("value", 0);
+        call(texture, "addEventListener", {"dispose", JSValue::function(
+            +[](const JSValue& receiver, const Args& args, const Args& captures) -> JSValue {
+                require(args.at(0).get("target").sameValue(receiver), "Public dispose event targets its texture");
+                auto counter = captures.at(0);
+                counter.set("value", counter.get("value").toNumber() + 1);
+                return {};
+            }, {count})});
+        return count;
+    };
+
+    {
+        const auto publicFirst = createLoaderTexture(red, yellow);
+        const auto publicDisposals = observePublicDisposals(publicFirst);
+        const auto publicVersion = publicFirst.get("version");
+        nodeMaterial.set("map", publicFirst);
+        common.render(commonScene, commonCamera);
+        checkPixels(red, yellow, "Common first uploads the loader's public texture");
+
+        textures.set("loaded", publicFirst);
+        const auto typed = std::dynamic_pointer_cast<MeshBasicMaterial>(materials.parseMaterial(materialJson));
+        require(typed && typed->map, "MaterialLoader adapts the already rendered public loader texture");
+        int nativeDisposals = 0;
+        const auto listener = typed->map->addEventListener("dispose", [&](const Event& event) {
+            require(event.target == typed->map.get(), "Native dispose event targets the typed loader texture");
+            ++nativeDisposals;
+        });
+        typed->map->dispose();
+        require(nativeDisposals == 1 && publicDisposals.get("value").strictEquals(0),
+                "Disposing the unbound C++ adapter dispatches one native event and no public event");
+
+        const auto beforePublicReupload = backend.getInfo().textureUploads;
+        setTexel(publicFirst.get("image").get("data"), 0, blue);
+        common.render(commonScene, commonCamera);
+        checkPixels(blue, yellow, "Disposing a new C++ adapter invalidates the existing public texture image");
+        require(publicFirst.get("version").sameValue(publicVersion) &&
+                    backend.getInfo().textureUploads == beforePublicReupload + 1,
+                "The public image uploads again at the same version before its first typed binding");
+
+        nodeMaterial.set("map", nativeTexture(typed->map));
+        common.render(commonScene, commonCamera);
+        checkPixels(blue, yellow, "The first typed binding uses the restored public image");
+        require(backend.getInfo().textureUploads == beforePublicReupload + 1 &&
+                    nativeDisposals == 1 && publicDisposals.get("value").strictEquals(0),
+                "The first typed binding shares the public cache without dispatching another event");
+        typed->map->removeEventListener("dispose", listener);
+    }
+
+    {
+        auto callbackMap = createLoaderTexture(red, blue);
+        const auto publicDisposals = observePublicDisposals(callbackMap);
+        auto callbackState = JSValue::object();
+        callbackState.set("calls", 0);
+        callbackState.set("disposeNext", true);
+        callbackMap.set("onUpdate", JSValue::function(
+            +[](const JSValue& receiver, const Args&, const Args& captures) -> JSValue {
+                auto state = captures.at(0);
+                state.set("calls", state.get("calls").toNumber() + 1);
+                if (state.get("disposeNext").strictEquals(true)) {
+                    state.set("disposeNext", false);
+                    call(receiver, "dispose");
+                }
+                return {};
+            }, {callbackState}));
+        nodeMaterial.set("map", callbackMap);
+        const auto beforeFirstUpload = backend.getInfo().textureUploads;
+        common.render(commonScene, commonCamera);
+        checkPixels(red, blue, "Disposal in the first Common onUpdate keeps the uploaded image");
+        common.render(commonScene, commonCamera);
+        checkPixels(red, blue, "Common reuses the first image after disposal during initial upload");
+        require(callbackState.get("calls").strictEquals(1) && publicDisposals.get("value").strictEquals(1) &&
+                    backend.getInfo().textureUploads == beforeFirstUpload + 1,
+                "Disposal in the first Common onUpdate emits one event and preserves the cache");
+
+        const auto callbackPixels = callbackMap.get("image").get("data");
+        setTexel(callbackPixels, 0, yellow);
+        callbackMap.set("needsUpdate", true);
+        const auto disposedVersion = callbackMap.get("version");
+        callbackState.set("disposeNext", true);
+        bool bindThrew = false;
+        try {
+            common.render(commonScene, commonCamera);
+        } catch (const JSTypeError& error) {
+            bindThrew = std::string_view(error.what()) == "Invalid value used as weak map key";
+        }
+        require(bindThrew && callbackState.get("calls").strictEquals(2) &&
+                    publicDisposals.get("value").strictEquals(2) &&
+                    backend.getInfo().textureUploads == beforeFirstUpload + 2,
+                "Disposal in a later Common onUpdate invalidates the image before binding it");
+        checkPixels(red, blue, "A failed Common render preserves the target pixels");
+
+        setTexel(callbackPixels, 1, magenta);
+        common.render(commonScene, commonCamera);
+        checkPixels(yellow, magenta, "Common rebuilds the disposed image on its next render");
+        require(callbackMap.get("version").sameValue(disposedVersion) &&
+                    callbackState.get("calls").strictEquals(3) && publicDisposals.get("value").strictEquals(2) &&
+                    backend.getInfo().textureUploads == beforeFirstUpload + 3,
+                "The next render uploads the disposed texture at the same version");
+    }
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }
 
@@ -2579,6 +2796,78 @@ void expectFramebufferCopyFormatMismatch(WebGPURenderer& renderer, const JSValue
     }
     ThreeUtils::setConsoleFunction(previousConsole);
     require(diagnostic.get("formatMismatch").strictEquals(true), message);
+}
+
+void runDeferredAutoClear(bool validation) {
+    WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
+    renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
+    await(renderer.init());
+    const auto& backend = renderer.vulkanBackend();
+    require(!validation || backend.getInfo().validationEnabled, "Khronos validation is inactive");
+
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+    call(camera.get("position"), "set", {0, 0, 3});
+    const auto scene = nativeSceneConstructor().construct();
+    const auto geometry = nativePlaneGeometryConstructor().construct({.8, .8});
+    const auto vec4 = nativeTSLBase().get("vec4");
+    auto mesh = quad(geometry, vec4.call({}, {0, 0, 1, 1}), -.5, 0, 0);
+    call(scene, "add", {mesh});
+
+    auto options = JSValue::object();
+    options.set("depthTexture", nativeDepthTextureConstructor().construct({16, 12, FloatType}));
+    const auto target = nativeRenderTargetConstructor().construct({16, 12, options});
+    renderer.setRenderTarget(target);
+    const auto expectTargetPixel = [&](std::uint32_t x, RGB expected, const char* message) {
+        const auto bytes = await(renderer.readRenderTargetPixelsAsync(target, x, 6, 1, 1));
+        require(bytes.get("length").strictEquals(4), "Unexpected auto-clear readback length");
+        for (std::size_t i = 0; i < expected.size(); ++i)
+            require(std::abs(bytes.get(JSValue(i)).toNumber() - expected[i]) <= 1, message);
+    };
+
+    call(renderer.object(), "setClearColor", {0xff0000, 1});
+    mesh.set("onBeforeRender", JSValue::function(+[](const JSValue&, const Args& args, const Args&) -> JSValue {
+        call(args[0], "setClearColor", {0x00ff00, 1});
+        call(args[0], "clearColor");
+        return {};
+    }));
+    renderer.render(scene, camera);
+    Color clearColor;
+    require(renderer.getClearColor(clearColor).g == 1, "The first object ran its explicit clear callback");
+    expectTargetPixel(2, blue, "The object draws after the clear in its onBeforeRender callback");
+    expectTargetPixel(12, red, "The outer auto-clear follows the explicit clear in onBeforeRender");
+
+    // Copying Depth32Float into a different depth format must leave the outer pass unsubmitted.
+    const auto wrongFormat = nativeDepthTextureConstructor().construct({16, 12, UnsignedIntType});
+    mesh.set("onBeforeRender", JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+        call(args[0], "copyFramebufferToTexture", {captures[0]});
+        throw JSTypeError("Fail after rejected framebuffer copy");
+    }, {wrongFormat}));
+    call(renderer.object(), "setClearColor", {0xff00ff, 1});
+    const auto previousConsole = ThreeUtils::getConsoleFunction();
+    const auto diagnostic = JSValue::object();
+    ThreeUtils::setConsoleFunction(JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+        if (args.size() >= 2 && args[0].strictEquals("error") &&
+            args[1].toString().find("framebuffer copy requires matching source and destination formats") != std::string::npos) {
+            auto state = captures[0];
+            state.set("formatMismatch", true);
+        }
+        return {};
+    }, {diagnostic}));
+    bool callbackThrew = false;
+    try {
+        renderer.render(scene, camera);
+    } catch (const JSTypeError& error) {
+        callbackThrew = std::string_view(error.what()) == "Fail after rejected framebuffer copy";
+    } catch (...) {
+        ThreeUtils::setConsoleFunction(previousConsole);
+        throw;
+    }
+    ThreeUtils::setConsoleFunction(previousConsole);
+    require(callbackThrew && diagnostic.get("formatMismatch").strictEquals(true),
+            "The callback throws after the framebuffer copy is rejected for a format mismatch");
+    expectTargetPixel(2, blue, "A rejected copy before a failed draw preserves the previous object pixels");
+    expectTargetPixel(12, red, "A rejected copy before a failed draw preserves the previous background");
+    for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }
 
 void runDefaultFramebufferStencil(bool validation) {
@@ -3994,6 +4283,7 @@ int main(int argc, char** argv) {
         bool overrideMaterial = false;
         bool textureFilterChange = false;
         bool sharedLoaderTexture = false;
+        bool deferredAutoClear = false;
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
         bool displayAddons = false;
         bool clusteredLights = false;
@@ -4008,6 +4298,7 @@ int main(int argc, char** argv) {
             else if (option == "--override-material") overrideMaterial = true;
             else if (option == "--texture-filter-change") textureFilterChange = true;
             else if (option == "--shared-loader-texture") sharedLoaderTexture = true;
+            else if (option == "--deferred-auto-clear") deferredAutoClear = true;
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
             else if (option == "--display-addons") displayAddons = true;
             else if (option == "--clustered-lights") clusteredLights = true;
@@ -4043,6 +4334,11 @@ int main(int argc, char** argv) {
             std::cout << "Shared Vulkan backend loader texture pixels passed\n";
             return 0;
         }
+        if (deferredAutoClear) {
+            runDeferredAutoClear(validation);
+            std::cout << "Deferred auto-clear Vulkan pixels passed\n";
+            return 0;
+        }
         if (textureFilterChange) {
             run(validation, true);
             std::cout << "Texture filter changes Vulkan pixels passed\n";
@@ -4066,6 +4362,7 @@ int main(int argc, char** argv) {
         runRenderObjectFunction(validation);
         runOverrideMaterial(validation);
         runSharedLoaderTexture(validation);
+        runDeferredAutoClear(validation);
         run(validation);
         std::cout << "Native TSL Vulkan draw scenarios passed\n";
         return 0;

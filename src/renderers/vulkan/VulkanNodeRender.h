@@ -6,6 +6,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <vector>
 
 // The backend reads the interface of both SPIR-V entry points. Attribute names
 // connect those locations to the geometry or to an explicit node attribute.
@@ -25,9 +26,19 @@ struct VulkanNodeRender {
         std::uint32_t mipLevel = 0;
         bool comparisonSampler = false;
     };
+    struct AttachmentClear {
+        std::array<double, 4> rgba;
+        std::vector<std::array<HIGH_PRECISION, 4>> attachmentColors;
+        std::optional<float> depth;
+        std::optional<std::uint32_t> stencil;
+        bool color;
+    };
     // One renderer pass can span multiple Vulkan command buffers.
     struct PassState {
         std::array<float, 4> blendConstants{};
+        std::optional<AttachmentClear> pendingClear;
+        JSValue framebuffer;
+        std::optional<bool> previousPassOpen;
         bool multisampled = false;
         bool discardColor = false, discardDepth = false, discardStencil = false;
     };
@@ -77,15 +88,15 @@ struct VulkanNodeRender {
                       double clearDepth = 1, std::uint32_t clearStencil = 0);
     static void clear(VulkanRenderer& renderer, const JSValue& target, bool color, bool depth, bool stencil,
                       const std::array<double, 4>& clearColor, double clearDepth, std::uint32_t clearStencil);
-    static void finish(VulkanRenderer& renderer, const JSValue& target, const PassState& pass,
-                       bool generateMipmaps = true);
+    static void finish(VulkanRenderer& renderer, const JSValue& target, PassState& pass, bool generateMipmaps = true);
+    static void cancel(VulkanRenderer& renderer, PassState& pass);
     static FramebufferCopy prepareFramebufferCopy(VulkanRenderer& renderer, const JSValue& texture,
                                                    const JSValue& renderTarget, const JSValue& attachment,
                                                    const JSValue& commonRenderer, std::array<std::uint32_t, 4> rectangle,
                                                    std::uint32_t currentSamples);
     static std::optional<std::uint32_t> textureSampleCount(VulkanRenderer& renderer, const JSValue& texture);
     static void copyFramebufferToTexture(VulkanRenderer& renderer, const FramebufferCopy& copy, std::uint32_t layer,
-                                         bool resolveColor);
+                                         bool resolveColor, PassState* activePass = nullptr);
     static JSValue readRenderTargetPixelsAsync(VulkanRenderer& renderer, const JSValue& target,
                                               std::uint32_t x, std::uint32_t y, std::uint32_t width,
                                               std::uint32_t height, std::uint32_t index, std::uint32_t face);

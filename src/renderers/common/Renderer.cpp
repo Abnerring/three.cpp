@@ -986,11 +986,12 @@ struct Renderer::State {
             auto& layered = *current->views.layered;
             layered.copies.push_back({layered.draws.size(), std::move(copy)});
         } else {
-            const bool resolve = !depth && target.isObject() && current && current->drawing &&
-                current->target.target.strictEquals(target) && current->target.face == 0 && current->target.mip == 0 &&
-                target.get("samples").toNumber() > 1;
-            if (resolve) bindTarget(renderer, current->target);
-            VulkanNodeRender::copyFramebufferToTexture(*backend, copy, 0, resolve);
+            auto* pass = current && current->drawing && current->target.target.strictEquals(target)
+                ? &current->commands : nullptr;
+            const bool resolve = !depth && target.isObject() && pass && current->target.face == 0 &&
+                current->target.mip == 0 && target.get("samples").toNumber() > 1;
+            if (target.isObject() && (resolve || (pass && pass->pendingClear))) bindTarget(renderer, current->target);
+            VulkanNodeRender::copyFramebufferToTexture(*backend, copy, 0, resolve, pass);
         }
         call(renderer.get("inspector"), "copyFramebufferToTexture", {texture});
     }
@@ -1760,9 +1761,16 @@ struct Renderer::State {
             (target.target.isObject() || renderer.get("stencil").toBoolean());
         const auto clearDepth = managedContext.get("clearDepthValue").toNumber();
         const auto clearStencil = stencilClearValue(managedContext.get("clearStencilValue"));
-        const auto beginPass = [&](VulkanNodeRender::PassState& pass) {
-            VulkanNodeRender::begin(*backend, pass, clearColorBuffer, clearDepthBuffer, clearStencilBuffer,
-                                    target.mrt, clearColor, clearDepth, clearStencil);
+        const auto runPass = [&](VulkanNodeRender::PassState& commands, const auto& draw, bool generateMipmaps = true) {
+            try {
+                VulkanNodeRender::begin(*backend, commands, clearColorBuffer, clearDepthBuffer, clearStencilBuffer,
+                                        target.mrt, clearColor, clearDepth, clearStencil);
+                draw();
+                VulkanNodeRender::finish(*backend, target.target, commands, generateMipmaps);
+            } catch (...) {
+                VulkanNodeRender::cancel(*backend, commands);
+                throw;
+            }
         };
         const auto lights = list.get("lightsNode");
         const auto drawItems = [&](const JSValue& items, const JSValue& passId = nullptr) {
@@ -1818,21 +1826,22 @@ struct Renderer::State {
                     const auto view = descriptors.toBoolean() ? descriptors.get(JSValue(layer)) : JSValue{};
                     bindTarget(renderer, selection, false, view);
                     VulkanNodeRender::PassState layerPass;
-                    beginPass(layerPass);
-                    auto next = layers[layer].begin();
-                    const auto drawUpTo = [&](std::size_t drawCount) {
-                        while (next != layers[layer].end() && *next < drawCount) {
-                            auto& draw = draws[*next++];
-                            draw.command.viewport = views.viewport;
-                            draw.submit(*backend, layerPass, layer);
+                    runPass(layerPass, [&] {
+                        auto next = layers[layer].begin();
+                        const auto drawUpTo = [&](std::size_t drawCount) {
+                            while (next != layers[layer].end() && *next < drawCount) {
+                                auto& draw = draws[*next++];
+                                draw.command.viewport = views.viewport;
+                                draw.submit(*backend, layerPass, layer);
+                            }
+                        };
+                        for (const auto& stage : copies) {
+                            drawUpTo(stage.drawCount);
+                            VulkanNodeRender::copyFramebufferToTexture(*backend, stage.copy, layer, target.mip == 0,
+                                                                      &layerPass);
                         }
-                    };
-                    for (const auto& stage : copies) {
-                        drawUpTo(stage.drawCount);
-                        VulkanNodeRender::copyFramebufferToTexture(*backend, stage.copy, layer, target.mip == 0);
-                    }
-                    drawUpTo(draws.size());
-                    VulkanNodeRender::finish(*backend, target.target, layerPass, layer + 1 == layerCount);
+                        drawUpTo(draws.size());
+                    }, layer + 1 == layerCount);
                 }
             } catch (...) {
                 try { bindTarget(renderer, target); } catch (...) {}
@@ -1840,10 +1849,10 @@ struct Renderer::State {
             }
             bindTarget(renderer, target);
         } else {
-            beginPass(pass);
-            drawList();
-            bindTarget(renderer, target);
-            VulkanNodeRender::finish(*backend, target.target, pass);
+            runPass(pass, [&] {
+                drawList();
+                bindTarget(renderer, target);
+            });
         }
         restore.finish();
         if (!buffer.isNull()) {

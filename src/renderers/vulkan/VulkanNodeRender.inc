@@ -168,12 +168,21 @@ ManagedProgramDrawSnapshot nodeGraphicsState(const VulkanNodeRender::Draw& comma
     return snapshot;
 }
 
+JSValue nodeTextureValue(const JSValue& texture) {
+    if (texture.isHostObject("three.Texture")) {
+        const auto typed = std::static_pointer_cast<Texture>(texture.hostPayload("three.Texture"));
+        const auto publicTexture = TextureRuntime::numericDataTextureValue(*typed);
+        if (!publicTexture.isUndefined()) return publicTexture;
+    }
+    return texture;
+}
+
 TextureRef nodeGraphicsTexture(const JSValue& texture) {
     if (!texture.isHostObject("three.Texture"))
         throw std::invalid_argument("Node Vulkan texture binding requires a native texture");
     auto typed = std::static_pointer_cast<Texture>(texture.hostPayload("three.Texture"));
     std::shared_ptr<TextureEntry> binding;
-    return updateTexture(typed, binding, currentCommonRenderer, TextureUploadPath::Common);
+    return updateTexture(typed, binding, currentCommonRenderer);
 }
 
 struct NodeDataTexture {
@@ -182,12 +191,20 @@ struct NodeDataTexture {
         std::array<double, 7> key{};
     };
     JSWeakValue owner, disposeListener;
+    std::weak_ptr<EventDispatcher> typedDisposals;
+    EventDispatcher::Listener typedDisposeListener;
     RendererUsers users;
     TextureRef image;
     std::array<Sampler, 2> samplers;
     JSValue depthImage, multisampleDepthImage;
     double version = -1;
     bool placeholder = true;
+    bool initialized = false;
+
+    ~NodeDataTexture() {
+        if (const auto dispatcher = typedDisposals.lock())
+            dispatcher->removeEventListener("dispose", typedDisposeListener);
+    }
 };
 std::vector<std::shared_ptr<NodeDataTexture>> nodeDataTextures;
 std::map<VkFormat, TextureRef> nodeDefaultImages;
@@ -287,15 +304,16 @@ void forgetNodeTargetColors(const NodeRenderTarget& target, RetiredTextureListen
     }
 }
 
-std::shared_ptr<NodeDataTexture> nodeDataTexture(const JSValue& texture) {
+void retireNodeDataTexture(const JSValue& texture, const std::shared_ptr<NodeDataTexture>& entry) {
     const auto found = findNodeDataTexture(texture);
-    if (found != nodeDataTextures.end()) {
-        (*found)->users.retain();
-        return *found;
-    }
+    if (found == nodeDataTextures.end() || *found != entry) return;
+    const auto listener = entry->disposeListener.lock();
+    nodeDataTextures.erase(found);
+    if (listener) texture.get("removeEventListener").call(texture, {"dispose", *listener});
+}
+
+void listenNodeDataTexture(const JSValue& texture, const std::shared_ptr<NodeDataTexture>& entry) {
     const auto token = JSValue::hostObject(lifecycle, lifecycle.get(), "VulkanRenderer.Lifecycle");
-    const auto entry = std::make_shared<NodeDataTexture>();
-    entry->owner = JSWeakValue(texture);
     auto listenerIdentity = JSValue::object(nullptr);
     const auto listener = JSValue::function(+[](const JSValue& texture, const auto&, const auto& captures) -> JSValue {
         const auto lifetime = std::static_pointer_cast<Lifecycle>(captures[0].hostPayload("VulkanRenderer.Lifecycle"));
@@ -306,18 +324,41 @@ std::shared_ptr<NodeDataTexture> nodeDataTexture(const JSValue& texture) {
         const auto entry = *found;
         const auto listener = entry->disposeListener.lock();
         if (!listener || !listener->strictEquals(captures[1].get("listener"))) return {};
-        renderer.nodeDataTextures.erase(found);
-        texture.get("removeEventListener").call(texture, {"dispose", *listener});
+        renderer.retireNodeDataTexture(texture, entry);
         return {};
     }, {token, listenerIdentity});
     listenerIdentity.set("listener", listener);
     entry->disposeListener = JSWeakValue(listener);
+    texture.get("addEventListener").call(texture, {"dispose", listener});
+    if (const auto dispatcher = TextureRuntime::numericDataTextureDisposals(texture)) {
+        entry->typedDisposals = dispatcher;
+        entry->typedDisposeListener = dispatcher->addEventListener("dispose",
+            [lifetime = std::weak_ptr(lifecycle), weakEntry = std::weak_ptr(entry)](Event&) {
+                const auto state = lifetime.lock();
+                const auto cached = weakEntry.lock();
+                if (!state || !state->owner || !cached) return;
+                if (const auto owner = cached->owner.lock()) state->owner->retireNodeDataTexture(*owner, cached);
+            });
+    }
+    entry->initialized = true;
+}
+
+std::shared_ptr<NodeDataTexture> nodeDataTexture(const JSValue& texture, bool listenImmediately = true) {
+    const auto found = findNodeDataTexture(texture);
+    if (found != nodeDataTextures.end()) {
+        (*found)->users.retain();
+        return *found;
+    }
+    const auto entry = std::make_shared<NodeDataTexture>();
+    entry->owner = JSWeakValue(texture);
     nodeDataTextures.push_back(entry);
-    try {
-        texture.get("addEventListener").call(texture, {"dispose", listener});
-    } catch (...) {
-        std::erase(nodeDataTextures, entry);
-        throw;
+    if (listenImmediately) {
+        try {
+            listenNodeDataTexture(texture, entry);
+        } catch (...) {
+            std::erase(nodeDataTextures, entry);
+            throw;
+        }
     }
     return entry;
 }
@@ -1196,24 +1237,47 @@ void resolveNodeRenderColor(const NodeRenderTarget& target) {
     }
 }
 
-void clearNodeRenderAttachments(bool color, bool depth, bool stencil, const std::array<double, 4>& clearColor,
-                                double clearDepth, std::uint32_t clearStencil, bool useScissor,
-                                std::span<const std::array<HIGH_PRECISION, 4>> attachmentColors = {}) {
-    const Color colorValue{clearColor[0], clearColor[1], clearColor[2]};
+static VulkanNodeRender::AttachmentClear makeNodeAttachmentClear(
+    bool color, bool depth, bool stencil, const std::array<double, 4>& clearColor, double clearDepth,
+    std::uint32_t clearStencil, std::vector<std::array<HIGH_PRECISION, 4>> attachmentColors) {
     const auto depthValue = static_cast<float>(clearDepth);
     if (depth && !(depthValue >= 0.f && depthValue <= 1.f))
         throw std::invalid_argument("Vulkan node clear depth must be between zero and one");
+    return {clearColor, std::move(attachmentColors), depth ? std::optional(depthValue) : std::nullopt,
+            stencil ? std::optional(clearStencil & 0xffu) : std::nullopt, color};
+}
+
+void recordNodeAttachmentClear(const VulkanNodeRender::AttachmentClear& clear) {
+    const auto& [r, g, b, a] = clear.rgba;
+    clearAttachments(clear.color, clear.depth.has_value(), Color{r, g, b}, a,
+                     !active->managedAttachment && activeClearSRGB, false, clear.depth, clear.stencil,
+                     clear.attachmentColors);
+}
+
+void clearNodeRenderAttachments(const VulkanNodeRender::AttachmentClear& clear) {
     try {
-        beginFrame(false, false, colorValue, clearColor[3], activeClearSRGB, nullptr, false, DepthInitialization::Zero);
-        clearAttachments(color, depth, colorValue, clearColor[3],
-                         !active->managedAttachment && activeClearSRGB, useScissor,
-                         depth ? std::optional(depthValue) : std::nullopt,
-                         stencil ? std::optional(clearStencil & 0xffu) : std::nullopt, attachmentColors);
+        beginFrame(false, false, activeClearColor, activeClearAlpha, false, nullptr, false, DepthInitialization::Zero);
+        recordNodeAttachmentClear(clear);
         endFrame();
     } catch (...) {
         abortFrame();
         throw;
     }
+}
+
+void flushNodeRenderClear(VulkanNodeRender::PassState& pass) {
+    if (!pass.pendingClear) return;
+    clearNodeRenderAttachments(*pass.pendingClear);
+    pass.pendingClear.reset();
+}
+
+void closeNodeRenderPass(VulkanNodeRender::PassState& pass) {
+    if (!pass.previousPassOpen.has_value()) return;
+    const auto current = std::ranges::find_if(nodeRenderTargets, [&](const auto& entry) {
+        return entry.ownsDrawFramebuffer(pass.framebuffer);
+    });
+    if (current != nodeRenderTargets.end()) current->passOpen = *pass.previousPassOpen;
+    pass.previousPassOpen.reset();
 }
 
 void beginNodeRenderPass(VulkanNodeRender::PassState& pass, bool color, bool depth, bool stencil,
@@ -1226,6 +1290,8 @@ void beginNodeRenderPass(VulkanNodeRender::PassState& pass, bool color, bool dep
             return entry.ownsDrawFramebuffer(framebuffer);
         });
         if (current != nodeRenderTargets.end()) {
+            pass.framebuffer = framebuffer;
+            pass.previousPassOpen = current->passOpen;
             current->passOpen = true;
             pass.multisampled = current->samples > 1;
             if (pass.multisampled) {
@@ -1262,9 +1328,9 @@ void beginNodeRenderPass(VulkanNodeRender::PassState& pass, bool color, bool dep
             }
         }
     }
-    if (!color && !depth && !stencil) return;
-    clearNodeRenderAttachments(color, depth, stencil, clearColor, clearDepth, clearStencil,
-                               false, attachmentColors);
+    if (color || depth || stencil)
+        pass.pendingClear = makeNodeAttachmentClear(color, depth, stencil, clearColor, clearDepth, clearStencil,
+                                                    std::move(attachmentColors));
 }
 
 void clearNodeRenderTarget(const JSValue& target, bool color, bool depth, bool stencil,
@@ -1293,7 +1359,8 @@ void clearNodeRenderTarget(const JSValue& target, bool color, bool depth, bool s
     // The offscreen clear pass still resolves its color attachments when it only loads them.
     const bool resolve = current != nodeRenderTargets.end() && current->samples > 1 && current->resolveColor;
     if (!color && !depth && !stencil && !resolve) return;
-    clearNodeRenderAttachments(color, depth, stencil, clearColor, clearDepth, clearStencil, false, attachmentColors);
+    clearNodeRenderAttachments(makeNodeAttachmentClear(color, depth, stencil, clearColor, clearDepth, clearStencil,
+                                                        std::move(attachmentColors)));
     if (resolve) resolveNodeRenderColor(*current);
 }
 
@@ -1422,9 +1489,10 @@ TextureUpload nodeExternalImageUpload(const JSValue& image, const TextureConfig&
     return {level, width, height, std::move(data)};
 }
 
-TextureRef nodeDataTextureImage(const JSValue& texture, NodeDataTexture& entry) {
+TextureRef nodeDataTextureImage(const JSValue& texture, const std::shared_ptr<NodeDataTexture>& data) {
+    auto& entry = *data;
     const auto version = texture.get("version").toNumber();
-    if (entry.image && entry.version == version) return entry.image;
+    if (entry.initialized && entry.image && entry.version == version) return entry.image;
     const auto image = texture.get("image");
     if (version <= 0 || image.isNull() || image.isUndefined() || image.get("complete").strictEquals(false)) {
         if (!entry.image) {
@@ -1433,6 +1501,7 @@ TextureRef nodeDataTextureImage(const JSValue& texture, NodeDataTexture& entry) 
             if (!fallback) fallback = createTextureResource(config, {}, {}, false, false);
             entry.image = fallback;
         }
+        if (!entry.initialized) listenNodeDataTexture(texture, data);
         entry.version = version;
         return entry.image;
     }
@@ -1477,6 +1546,11 @@ TextureRef nodeDataTextureImage(const JSValue& texture, NodeDataTexture& entry) 
     if (ready) texture.get("clearUpdateRanges").call(texture);
     const auto onUpdate = texture.get("onUpdate");
     if (onUpdate.toBoolean()) onUpdate.call(texture, {texture});
+    // Common Textures installs its dispose listener after the first upload callback.
+    if (!entry.initialized) listenNodeDataTexture(texture, data);
+    const auto current = findNodeDataTexture(texture);
+    if (current == nodeDataTextures.end() || *current != data)
+        throw JSTypeError("Invalid value used as weak map key");
     entry.version = texture.get("version").toNumber();
     return entry.image;
 }
@@ -1667,7 +1741,8 @@ VulkanNodeRender::FramebufferCopy prepareNodeFramebufferCopy(
         texture.get("mipmapsAutoUpdate").strictEquals(true)};
 }
 
-void copyNodeFramebufferToTexture(const VulkanNodeRender::FramebufferCopy& copy, std::uint32_t layer, bool resolveColor) {
+void copyNodeFramebufferToTexture(const VulkanNodeRender::FramebufferCopy& copy, std::uint32_t layer,
+                                  bool resolveColor, VulkanNodeRender::PassState* activePass) {
     if (recording || rendering || computing || disposing)
         throw std::logic_error("Cannot interrupt a Vulkan command recording to copy a framebuffer");
     const auto destination = std::static_pointer_cast<TextureResource>(copy.destination);
@@ -1675,8 +1750,8 @@ void copyNodeFramebufferToTexture(const VulkanNodeRender::FramebufferCopy& copy,
     const bool depth = aspect & VK_IMAGE_ASPECT_DEPTH_BIT;
     const auto [x, y, copyWidth, copyHeight] = copy.rectangle;
     const bool isScreen = !copy.source;
-    if (isScreen || resolveColor) ensureBoundTarget();
-    auto sourceSurface = active;
+    if (isScreen) ensureBoundTarget();
+    const auto sourceSurface = isScreen ? active : nullptr;
     const auto sourceTexture = std::static_pointer_cast<TextureResource>(copy.source);
     VkImage sourceImage = VK_NULL_HANDLE;
     VkFormat sourceFormat = VK_FORMAT_UNDEFINED;
@@ -1687,12 +1762,6 @@ void copyNodeFramebufferToTexture(const VulkanNodeRender::FramebufferCopy& copy,
     bool sourceVolume = false;
 
     if (sourceTexture) {
-        if (resolveColor && !depth) {
-            const auto entry = std::ranges::find_if(nodeRenderTargets, [&](const auto& candidate) {
-                return candidate.ownsDrawFramebuffer(nodeRenderFramebuffer);
-            });
-            if (entry != nodeRenderTargets.end() && entry->samples > 1) resolveNodeRenderColor(*entry);
-        }
         const auto& config = sourceTexture->config;
         sourceVolume = config.viewType == VK_IMAGE_VIEW_TYPE_3D;
         if (layer >= (sourceVolume ? config.imageDepth : config.arrayLayers))
@@ -1730,6 +1799,16 @@ void copyNodeFramebufferToTexture(const VulkanNodeRender::FramebufferCopy& copy,
          copyWidth != destination->config.width || copyHeight != destination->config.height))
         throw std::invalid_argument("Framebuffer depth and multisampled copies require the full source and destination");
     if (!copyWidth || !copyHeight) return;
+
+    // Apply the pass clear and any color resolve before reading a valid copy source.
+    if (activePass) flushNodeRenderClear(*activePass);
+    if (sourceTexture && resolveColor && !depth) {
+        ensureBoundTarget();
+        const auto entry = std::ranges::find_if(nodeRenderTargets, [&](const auto& candidate) {
+            return candidate.ownsDrawFramebuffer(nodeRenderFramebuffer);
+        });
+        if (entry != nodeRenderTargets.end() && entry->samples > 1) resolveNodeRenderColor(*entry);
+    }
 
     const bool initialized = !isScreen || (sourceSurface->initializedLayers & 1) ||
         (depth ? sourceSurface->screenDepthInitialized : sourceSurface->screenColorInitialized);
@@ -1810,14 +1889,16 @@ void copyNodeFramebufferToTexture(const VulkanNodeRender::FramebufferCopy& copy,
     if (copy.generateMipmaps) generateNodeMipmaps(*destination, {}, 0);
 }
 
-void finishNodeRenderTarget(const JSValue& target, const VulkanNodeRender::PassState& pass, bool generateMipmaps) {
+void finishNodeRenderTarget(const JSValue& target, VulkanNodeRender::PassState& pass, bool generateMipmaps) {
+    // Even an empty pass clears the selected attachments.
+    flushNodeRenderClear(pass);
+    closeNodeRenderPass(pass);
     if (!target.isObject()) return;
     const auto entry = std::ranges::find_if(nodeRenderTargets, [&](const auto& candidate) {
         const auto owner = candidate.owner.lock();
         return owner && owner->strictEquals(target);
     });
     if (entry == nodeRenderTargets.end()) return;
-    entry->passOpen = false;
 
     if (pass.multisampled) {
         // The renderer splits one logical pass into multiple Vulkan passes.
@@ -1926,16 +2007,17 @@ struct NodeTextureSnapshot {
     bool storage = false, sampled = false;
 };
 
-TextureRef nodeTextureBinding(const JSValue& texture, VkDescriptorType kind,
+TextureRef nodeTextureBinding(const JSValue& value, VkDescriptorType kind,
                              std::vector<NodeTextureSnapshot>& snapshots, bool comparisonSampler = false) {
+    const auto texture = nodeTextureValue(value);
     auto found = std::ranges::find_if(snapshots, [&](const auto& item) { return item.texture.strictEquals(texture); });
     if (found == snapshots.end()) {
+        if (!texture.isObject()) throw std::invalid_argument("Missing Vulkan node texture");
         const bool storage = isNodeStorageTexture(texture);
+        const bool attachment = texture.get("isRenderTargetTexture").strictEquals(true) ||
+            texture.get("isFramebufferTexture").strictEquals(true) || texture.get("isDepthTexture").strictEquals(true);
         if (!storage) {
-            if (!texture.isObject()) throw std::invalid_argument("Missing Vulkan node texture");
-            const bool managed = texture.get("isDataTexture").strictEquals(true) ||
-                texture.get("isRenderTargetTexture").strictEquals(true) ||
-                texture.get("isFramebufferTexture").strictEquals(true) || texture.get("isDepthTexture").strictEquals(true);
+            const bool managed = texture.get("isDataTexture").strictEquals(true) || attachment;
             if (!managed) {
                 if (!texture.get("isTexture").strictEquals(true))
                     throw std::invalid_argument("Vulkan sampling requires a Texture");
@@ -1946,7 +2028,7 @@ TextureRef nodeTextureBinding(const JSValue& texture, VkDescriptorType kind,
                 }
             }
         }
-        snapshots.push_back({texture, nodeDataTexture(texture), {}, storage});
+        snapshots.push_back({texture, nodeDataTexture(texture, storage || attachment), {}, storage});
         found = std::prev(snapshots.end());
     }
     auto& state = *found;
@@ -1965,7 +2047,7 @@ TextureRef nodeTextureBinding(const JSValue& texture, VkDescriptorType kind,
                 if (state.image->xrImage)
                     throw std::invalid_argument("Sampling external Vulkan XR color attachments is unsupported");
             } else {
-                state.image = nodeDataTextureImage(texture, *state.entry);
+                state.image = nodeDataTextureImage(texture, state.entry);
             }
             state.sampled = true;
         }
@@ -2169,22 +2251,25 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::P
             resource->storageMipmapsDirty = true;
     };
     const auto& sets = draw->gpu->layout->description().sets;
+    std::vector<const VulkanNodeRender::TextureBinding*> typedTextures;
     for (const auto& texture : command.textures) {
         // Tint can remove a sampler when the graph only reads explicit texels.
         if (texture.set >= sets.size()) continue;
         const auto& bindings = sets[texture.set];
         const auto binding = std::ranges::find_if(bindings, [&](const auto& entry) { return entry.binding == texture.binding; });
         if (binding == bindings.end()) continue;
-        if (texture.texture.isHostObject("three.Texture")) {
+        const auto value = nodeTextureValue(texture.texture);
+        if (value.isHostObject("three.Texture")) {
             if (binding->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
                 throw std::invalid_argument("A host texture cannot bind as a storage image");
+            typedTextures.push_back(&texture);
             continue;
         }
         if (binding->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
-            addStorageImage(texture, nodeTextureBinding(texture.texture, binding->descriptorType, textureResources));
+            addStorageImage(texture, nodeTextureBinding(value, binding->descriptorType, textureResources));
         } else if (binding->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
                    binding->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
-            addTexture(texture, nodeTextureBinding(texture.texture, binding->descriptorType, textureResources,
+            addTexture(texture, nodeTextureBinding(value, binding->descriptorType, textureResources,
                                                    texture.comparisonSampler));
         } else {
             throw std::invalid_argument("Node Vulkan textures require separate image and sampler bindings");
@@ -2193,9 +2278,7 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::P
     try {
         beginFrame(false, false, activeClearColor, activeClearAlpha, false, nullptr,
                    !snapshot.storage.empty() || !snapshot.storageImages.empty(), DepthInitialization::Zero);
-        for (const auto& texture : command.textures) {
-            if (texture.texture.isHostObject("three.Texture")) addTexture(texture, nodeGraphicsTexture(texture.texture));
-        }
+        for (const auto* texture : typedTextures) addTexture(*texture, nodeGraphicsTexture(texture->texture));
         if (command.mode == 2) throw std::invalid_argument("WebGPU node graphics has no line-loop topology");
         snapshot.nodeStencil = nodeStencilState(command.material);
         managedProgramDescriptors(snapshot, *draw);
@@ -2225,11 +2308,14 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::P
             vertexBuffers.data(), offsets.data());
         if (!draw->descriptors.empty()) api.vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
             draw->gpu->layout->handle(), 0, std::uint32_t(draw->descriptors.size()), draw->descriptors.data(), 0, nullptr);
+        // A binding or pipeline failure before the first draw leaves the previous target contents intact.
+        if (pass.pendingClear) recordNodeAttachmentClear(*pass.pendingClear);
         if (indexBuffer) {
             api.vkCmdBindIndexBuffer(commandBuffer, indexBuffer->buffer, 0, VK_INDEX_TYPE_UINT32);
             api.vkCmdDrawIndexed(commandBuffer, command.count, command.instanceCount, command.start, 0, 0);
         } else api.vkCmdDraw(commandBuffer, command.count, command.instanceCount, command.start, 0);
         endFrame();
+        pass.pendingClear.reset();
         pass.blendConstants = blendConstants;
         clearManagedProgramFrame();
     } catch (...) {

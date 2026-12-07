@@ -1024,19 +1024,8 @@ struct VulkanRenderer::Impl {
         std::string key;
         bool entryRetired = false;
     };
-    enum class TextureUploadPath { WebGL, Common };
-    struct TextureCacheKey {
-        std::uint64_t id;
-        TextureUploadPath path;
-        bool operator==(const TextureCacheKey&) const = default;
-    };
-    struct TextureCacheKeyHash {
-        std::size_t operator()(const TextureCacheKey& key) const noexcept {
-            return std::hash<std::uint64_t>{}(key.id) * 2 + static_cast<std::size_t>(key.path);
-        }
-    };
-    std::unordered_map<TextureCacheKey, std::shared_ptr<TextureCache>, TextureCacheKeyHash> textureCache;
-    std::unordered_map<TextureCacheKey, std::shared_ptr<SourceCache>, TextureCacheKeyHash> sourceCache;
+    std::unordered_map<std::uint64_t, std::shared_ptr<TextureCache>> textureCache;
+    std::unordered_map<std::uint64_t, std::shared_ptr<SourceCache>> sourceCache;
     TextureRef whiteTexture, emptyTexture, incompleteTexture;
     BufferRef zeroUv;
     struct TextureUniforms {
@@ -1916,7 +1905,7 @@ struct VulkanRenderer::Impl {
         // Explicit attribute/geometry disposal still removes the managed entry.
         for (const auto id : expired)
             attributeCache.erase(id);
-        std::vector<TextureCacheKey> expiredTextures;
+        std::vector<std::uint64_t> expiredTextures;
         for (const auto& [key, cached] : textureCache)
             if (cached->owner.expired()) expiredTextures.push_back(key);
         for (const auto& key : expiredTextures) removeTexture(key);
@@ -1946,7 +1935,7 @@ struct VulkanRenderer::Impl {
             found = instanceCache.emplace(mesh->id, std::move(entry)).first;
         }
     }
-    void removeTexture(TextureCacheKey key) {
+    void removeTexture(std::uint64_t key) {
         const auto found = textureCache.find(key);
         if (found == textureCache.end()) return;
         const auto cached = found->second;
@@ -2450,19 +2439,17 @@ struct VulkanRenderer::Impl {
     }
 
     TextureRef updateTexture(const std::shared_ptr<Texture>& texture, std::shared_ptr<TextureEntry>& binding,
-                             const void* user = nullptr, TextureUploadPath path = TextureUploadPath::WebGL) {
+                             const void* user = nullptr) {
         if (!texture) return fallbackTexture(true);
         if (texture->isRenderTargetTexture) return renderTargetTexture(texture);
         auto publicTexture = TextureRuntime::numericDataTextureValue(*texture);
-        // The loader adapter uses different upload rules in each renderer.
-        const auto cachePath = publicTexture.isUndefined() ? TextureUploadPath::WebGL : path;
-        const bool managed = !publicTexture.isUndefined() && path == TextureUploadPath::WebGL;
-        const TextureCacheKey textureCacheKey{texture->id, cachePath};
+        const bool managed = !publicTexture.isUndefined();
+        const auto textureId = texture->id;
         const auto currentTextureVersion = [&] {
             return managed ? publicTexture.get("version").toNumber() : texture->version;
         };
         const auto textureVersion = currentTextureVersion();
-        const auto found = textureCache.find(textureCacheKey);
+        const auto found = textureCache.find(textureId);
         auto cached = found == textureCache.end() ? nullptr : found->second;
         if (cached) cached->users.retain(user);
         const auto bindCachedTexture = [&] {
@@ -2491,12 +2478,12 @@ struct VulkanRenderer::Impl {
             if (!cached) {
                 cached = std::make_shared<TextureCache>(); cached->owner = texture;
                 cached->users.first = user;
-                cached->disposeListener = texture->addEventListener("dispose", [this, textureCacheKey](auto&) {
-                    removeTexture(textureCacheKey);
+                cached->disposeListener = texture->addEventListener("dispose", [this, textureId](auto&) {
+                    removeTexture(textureId);
                 });
-                textureCache[textureCacheKey] = cached;
+                textureCache[textureId] = cached;
             }
-            auto& sourceSlot = sourceCache[{source->id, cachePath}];
+            auto& sourceSlot = sourceCache[source->id];
             if (!sourceSlot) { sourceSlot = std::make_shared<SourceCache>(); sourceSlot->owner = source; }
             const auto sharedSource = sourceSlot;
             auto entry = sharedSource->entries[key].lock();
@@ -3972,9 +3959,13 @@ void VulkanNodeRender::updateScreenDepth(VulkanRenderer& renderer, bool stencil,
     renderer.impl->updateNodeScreenDepth(stencil, reversedDepth, samples, copyingDepth);
 }
 
-void VulkanNodeRender::finish(VulkanRenderer& renderer, const JSValue& target, const PassState& pass,
-                              bool generateMipmaps) {
+void VulkanNodeRender::finish(VulkanRenderer& renderer, const JSValue& target, PassState& pass, bool generateMipmaps) {
     renderer.impl->finishNodeRenderTarget(target, pass, generateMipmaps);
+}
+
+void VulkanNodeRender::cancel(VulkanRenderer& renderer, PassState& pass) {
+    renderer.impl->closeNodeRenderPass(pass);
+    pass.pendingClear.reset();
 }
 
 void VulkanNodeRender::begin(VulkanRenderer& renderer, PassState& pass, bool color, bool depth, bool stencil,
@@ -4010,8 +4001,8 @@ std::optional<std::uint32_t> VulkanNodeRender::textureSampleCount(VulkanRenderer
 }
 
 void VulkanNodeRender::copyFramebufferToTexture(VulkanRenderer& renderer, const FramebufferCopy& copy,
-                                               std::uint32_t layer, bool resolveColor) {
-    renderer.impl->copyNodeFramebufferToTexture(copy, layer, resolveColor);
+                                               std::uint32_t layer, bool resolveColor, PassState* activePass) {
+    renderer.impl->copyNodeFramebufferToTexture(copy, layer, resolveColor, activePass);
 }
 
 JSValue VulkanNodeRender::readRenderTargetPixelsAsync(VulkanRenderer& renderer, const JSValue& target,

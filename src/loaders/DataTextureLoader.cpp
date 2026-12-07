@@ -71,6 +71,14 @@ void synchronizeNumericTexture(Texture& texture, const JSValue& managed) {
     texture.source = synchronizeNumericSource(source);
     texture.mipmaps = mipmaps;
 }
+constexpr auto numericDisposalsSlot = "three.DataTexture.numericDisposals";
+
+std::shared_ptr<EventDispatcher> existingNumericDisposals(const JSValue& texture) {
+    const auto holder = texture.getInternalSlot(numericDisposalsSlot);
+    if (!holder.isHostObject(numericDisposalsSlot)) return {};
+    return std::static_pointer_cast<EventDispatcher>(holder.hostPayload(numericDisposalsSlot));
+}
+
 class NumericDataTexture final : public DataTexture {
 public:
     explicit NumericDataTexture(const JSValue& managed) : managed_(managed) {}
@@ -78,8 +86,26 @@ public:
     const JSValue& publicValue() const { return managed_; }
     void synchronize() { synchronizeNumericTexture(*this, managed_); }
 
+    void disposeFromPublic() {
+        struct RestoreForwarding {
+            bool& forwarding;
+            bool previous;
+            ~RestoreForwarding() { forwarding = previous; }
+        } restore{forwardingPublicDispose_, forwardingPublicDispose_};
+        forwardingPublicDispose_ = true;
+        dispose();
+    }
+
+    void notifyNativeDisposal() const {
+        if (forwardingPublicDispose_) return;
+        if (const auto dispatcher = existingNumericDisposals(managed_)) {
+            dispatcher->dispatchEvent(Event{"dispose"});
+        }
+    }
+
 private:
     JSValue managed_;
+    bool forwardingPublicDispose_ = false;
 };
 
 struct DataTextureAdapterState {
@@ -171,6 +197,19 @@ JSValue TextureRuntime::numericDataTextureValue(const Texture& texture) {
     return {};
 }
 
+std::shared_ptr<EventDispatcher> TextureRuntime::numericDataTextureDisposals(JSValue texture) {
+    if (!texture.isObject()) return {};
+    const auto holder = texture.getInternalSlot(dataTextureAdapterSlot);
+    if (!holder.isNull() && !holder.isHostObject(adapterStateTag)) return {};
+    if (const auto existing = existingNumericDisposals(texture)) return existing;
+
+    // The public object owns the dispatcher across adapter lifetimes.
+    const auto dispatcher = std::make_shared<EventDispatcher>();
+    texture.setInternalSlot(numericDisposalsSlot,
+                            JSValue::hostObject(dispatcher, dispatcher.get(), numericDisposalsSlot));
+    return dispatcher;
+}
+
 void TextureRuntime::refreshNumericDataTextureForUpload(Texture& texture) {
     if (auto* adapter = dynamic_cast<NumericDataTexture*>(&texture)) adapter->synchronize();
 }
@@ -186,6 +225,9 @@ std::shared_ptr<Texture> DataTextureLoader::numericTexture(JSValue texture) {
 
     auto adapter = std::make_shared<NumericDataTexture>(texture);
     adapter->synchronize();
+    adapter->addEventListener("dispose", [weak = std::weak_ptr<NumericDataTexture>(adapter)](Event&) {
+        if (const auto current = weak.lock()) current->notifyNativeDisposal();
+    });
     if (state) {
         state->adapter = adapter;
         return adapter;
@@ -203,7 +245,7 @@ std::shared_ptr<Texture> DataTextureLoader::numericTexture(JSValue texture) {
                     // Release the old GPU resource even if the new upload data is invalid.
                     current->source.reset();
                 }
-                current->dispose();
+                current->disposeFromPublic();
             }
             return {};
         }, {stateHolder});
