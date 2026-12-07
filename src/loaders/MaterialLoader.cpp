@@ -1,6 +1,7 @@
 // Port of three.js MaterialLoader.js at 11738a9d55e502fb484cefffcea3a66dc44e9fe9.
 #include "loaders/MaterialLoader.h"
 #include "loaders/MaterialLoaderSources.inc"
+#include "loaders/DataTextureLoader.h"
 #include "loaders/FileLoader.h"
 #include "materials/Materials.h"
 #include "core/NativeObject.h"
@@ -123,10 +124,17 @@ std::shared_ptr<Material> MaterialLoader::parseMaterial(JSValue json) {
     const auto managed=Loader::parse(json);
     if(managed.isHostObject("three.Material"))return std::static_pointer_cast<Material>(managed.hostPayload("three.Material"));
     auto material=numericMaterial(managed.get("type").toString());
-    OrderedMap<std::shared_ptr<Texture>> dictionary;const auto textures=object_.get("textures");
-    for(const auto& key:textures.keys()) {
-        const auto texture=textures.get(key);
-        dictionary[key]=texture.isNull()||texture.isUndefined()?nullptr:std::static_pointer_cast<Texture>(texture.hostPayload("three.Texture"));
+    OrderedMap<std::shared_ptr<Texture>> dictionary;
+    const auto textureLookup = object_.get("textures");
+    for (const auto& key : textureLookup.keys()) {
+        const auto texture = textureLookup.get(key);
+        if (texture.isNull() || texture.isUndefined()) {
+            dictionary[key] = nullptr;
+        } else if (const auto native = DataTextureLoader::numericTexture(texture)) {
+            dictionary[key] = native;
+        } else {
+            dictionary[key] = std::static_pointer_cast<Texture>(texture.hostPayload("three.Texture"));
+        }
     }
     material->fromJSON(json.toJSON().value(),dictionary);return material;
 }

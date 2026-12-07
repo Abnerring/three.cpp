@@ -42,6 +42,7 @@
 #include "core/InterleavedBufferAttribute.h"
 #include "core/RenderTarget.h"
 #include "textures/DepthTexture.h"
+#include "textures/TextureRuntime.h"
 #include "core/WebGLCubeRenderTarget.h"
 #include "cameras/CubeCamera.h"
 #include "cameras/PerspectiveCamera.h"
@@ -2371,6 +2372,7 @@ struct VulkanRenderer::Impl {
         auto cached = found == textureCache.end() ? nullptr : found->second;
         if (cached) cached->users.retain(user);
         if (texture->version > 0 && (!cached || cached->version != texture->version)) {
+            TextureRuntime::refreshNumericDataTextureForUpload(*texture);
             const auto source = texture->source;
             const auto image = source ? source->data : nullptr;
             if (!image) {

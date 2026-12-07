@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 #include "core/JSValue.h"
 #include "loaders/Loader.h"
 #include "textures/DataTexture.h"
@@ -11,11 +11,8 @@
 // texData record to a DataTexture. The base's own parse has nothing to do and fails loudly, exactly as
 // upstream's abstract hook never returns anything useful on its own.
 //
-// applyTexData is the mapping worth reading: every field falls back to the upstream default, an image
-// record wins over width/height/data, mipmaps force the mipmap min filter, a mipmapCount of one forces
-// LinearFilter back, and the texture is marked for upload at the end. Assigning mipmaps is not
-// implemented natively because a mipmap chain holds texture images rather than records, so that one
-// field fails loudly instead of being skipped.
+// The public DataTexture keeps the parser's image and mipmap objects. The typed applyTexData overload
+// converts image records to TextureImage descriptors that share the parser's pixel storage.
 class DataTextureLoader : public Loader {
   public:
     explicit DataTextureLoader(JSValue manager={});
@@ -34,6 +31,8 @@ class DataTextureLoader : public Loader {
   protected:
     DataTextureLoader(JSValue value,Existing):Loader(std::move(value),Existing{}) {}
   private:
+    friend class MaterialLoader;
+    static std::shared_ptr<Texture> numericTexture(JSValue texture);
     // A queued FileLoader callback may outlive a stack-allocated loader facade.
     std::shared_ptr<int> lifetime_ = std::make_shared<int>();
 };

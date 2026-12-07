@@ -35,6 +35,25 @@ std::shared_ptr<DataTexture> applied(const std::string& json) {
     loader.applyTexData(texture, texData(json));
     return texture;
 }
+JSValue manualMipPayload() {
+    auto first = JSValue::object();
+    first.set("width", 3);
+    first.set("height", 2);
+    first.set("data", NativeArray_detail::wrap(Uint8Array(ArrayBuffer(32), 4, 24)));
+    auto second = JSValue::object();
+    second.set("width", 1);
+    second.set("height", 1);
+    second.set("data", NativeArray_detail::wrap(Uint8Array({1, 2, 3, 255})));
+    auto mipmaps = JSValue::array();
+    mipmaps.set("0", first);
+    mipmaps.set("1", second);
+    auto payload = JSValue::object();
+    payload.set("image", first);
+    payload.set("mipmaps", mipmaps);
+    payload.set("minFilter", NearestFilter);
+    payload.set("generateMipmaps", true);
+    return payload;
+}
 }
 
 TEST_CASE("DataTextureLoader applies upstream defaults when texData is sparse", "[datatextureloader]") {
@@ -128,34 +147,59 @@ TEST_CASE("DataTextureLoader completion keeps the receiver captured before reass
     REQUIRE(result.get("data").get("width").strictEquals(1));
 }
 
-TEST_CASE("DataTextureLoader forces the plain min filter for a single mip", "[datatextureloader]") {
-    // Upstream resets the min filter when the texData reports exactly one mip, whatever it asked for.
-    const auto texture = applied("{\"width\":1,\"height\":1,\"data\":null,\"minFilter\":1008,\"mipmapCount\":1}");
+TEST_CASE("DataTextureLoader forces the plain min filter for a numeric single mip count", "[datatextureloader]") {
+    const auto texture = applied("{\"mipmaps\":[],\"minFilter\":1008,\"mipmapCount\":1}");
+    REQUIRE(texture->mipmaps->empty());
     REQUIRE(texture->minFilter == LinearFilter);
+    REQUIRE(applied("{\"mipmaps\":[],\"minFilter\":1008,\"mipmapCount\":\"1\"}")->minFilter == LinearMipmapLinearFilter);
 }
 
-TEST_CASE("DataTextureLoader refuses what it cannot represent", "[datatextureloader]") {
-    const auto realm = JSValue::object();
-    static_cast<void>(realm);
-    StubLoader loader;
+TEST_CASE("DataTextureLoader native mip levels share each parser pixel view", "[datatextureloader]") {
     auto texture = std::make_shared<DataTexture>();
-    REQUIRE_THROWS_AS(loader.applyTexData(texture, texData("{\"mipmaps\":[]}")), JSTypeError);
-    DataTextureLoader base;
-    REQUIRE_THROWS_AS(base.parse(JSValue{}), JSTypeError);   // the base hook is abstract
+    DataTextureLoader loader;
+    const auto payload = manualMipPayload();
+    loader.applyTexData(texture, payload);
+    REQUIRE(texture->mipmaps);
+    REQUIRE(texture->mipmaps->size() == 2);
+    const auto& first = *texture->mipmaps->at(0);
+    const auto& second = *texture->mipmaps->at(1);
+    REQUIRE(first.width == 3);
+    REQUIRE(first.height == 2);
+    REQUIRE(second.width == 1);
+    REQUIRE(second.height == 1);
+    const auto sourceMips = payload.get("mipmaps");
+    REQUIRE(NativeArray_detail::wrap(std::get<Uint8Array>(first.data)).strictEquals(sourceMips.get("0").get("data")));
+    REQUIRE(NativeArray_detail::wrap(std::get<Uint8Array>(second.data)).strictEquals(sourceMips.get("1").get("data")));
+    sourceMips.get("1").get("data").set("0", 17);
+    REQUIRE(std::get<Uint8Array>(second.data)[0] == 17);
+    REQUIRE(texture->minFilter == LinearMipmapLinearFilter);
+    REQUIRE(texture->generateMipmaps);
+    REQUIRE(texture->version == 1);
+    REQUIRE(texture->source->version == 1);
 }
 
-TEST_CASE("DataTextureLoader.createDataTexture parses then applies", "[datatextureloader]") {
-    const auto realm = JSValue::object();
-    static_cast<void>(realm);
+TEST_CASE("DataTextureLoader requires a parser in a subclass", "[datatextureloader]") {
+    DataTextureLoader base;
+    REQUIRE_THROWS_AS(base.parse(JSValue{}), JSTypeError);
+}
+
+TEST_CASE("DataTextureLoader.createDataTexture preserves the parsed image and mipmap array", "[datatextureloader]") {
     StubLoader loader;
-    loader.payload = texData("{\"width\":2,\"height\":3,\"data\":null,\"flipY\":true}");
-    auto typed = std::make_shared<DataTexture>();
-    loader.applyTexData(typed, loader.payload);
-    // Read the typed fields: the JS wrapper does not expose flipY, which is recorded in the header.
-    REQUIRE(typed->flipY);
-    REQUIRE(typed->version == 1.0);
-    // createDataTexture is the same path behind the JS door, and version is exposed there.
-    REQUIRE(loader.createDataTexture(JSValue{}).get("version").toNumber() == 1.0);
+    loader.payload = manualMipPayload();
+    loader.payload.set("flipY", true);
+    loader.payload.set("mipmapCount", "1");
+    const auto texture = loader.createDataTexture({});
+    REQUIRE(texture.instanceOf(nativeDataTextureConstructor()));
+    REQUIRE(texture.get("image").strictEquals(loader.payload.get("image")));
+    REQUIRE(texture.get("source").get("data").strictEquals(texture.get("image")));
+    const auto mipmaps = texture.get("mipmaps");
+    REQUIRE(mipmaps.strictEquals(loader.payload.get("mipmaps")));
+    REQUIRE(mipmaps.get("1").get("data").strictEquals(loader.payload.get("mipmaps").get("1").get("data")));
+    REQUIRE(texture.get("minFilter").strictEquals(LinearMipmapLinearFilter));
+    REQUIRE(texture.get("generateMipmaps").strictEquals(true));
+    REQUIRE(texture.get("flipY").strictEquals(true));
+    REQUIRE(texture.get("version").strictEquals(1));
+    REQUIRE(texture.get("source").get("version").strictEquals(1));
 }
 
 TEST_CASE("DataTextureLoader loads through the injected transport", "[datatextureloader]") {
@@ -175,8 +219,20 @@ TEST_CASE("DataTextureLoader loads through the injected transport", "[datatextur
         return answer;
     }, {}, "transport", 1));
     StubLoader loader;
-    loader.payload = texData("{\"width\":2,\"height\":2,\"data\":null,\"flipY\":true}");
-    auto surface = loader.load(JSValue("https://example.com/b.bin"));
-    REQUIRE(surface.get("version").toNumber() == 1.0);
+    loader.payload = manualMipPayload();
+    auto completion = JSValue::object();
+    const auto onLoad = JSValue::function([](const JSValue&, const std::vector<JSValue>& args, const std::vector<JSValue>& captures) {
+        auto completion = captures.at(0);
+        completion.set("texture", args.at(0));
+        completion.set("version", args.at(0).get("version"));
+        completion.set("texData", args.at(1));
+        return JSValue{};
+    }, {completion});
+    const auto surface = loader.load("https://example.com/b.bin", onLoad);
     FileLoader::setTransport(JSValue{});
+    REQUIRE(completion.get("texture").strictEquals(surface));
+    REQUIRE(completion.get("texData").strictEquals(loader.payload));
+    REQUIRE(completion.get("version").strictEquals(1));
+    REQUIRE(surface.get("source").get("version").strictEquals(1));
+    REQUIRE(surface.get("mipmaps").strictEquals(loader.payload.get("mipmaps")));
 }

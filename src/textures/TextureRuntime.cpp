@@ -1,3 +1,4 @@
+#include "textures/TextureRuntime.h"
 #include "textures/Texture.h"
 #include "core/NativeObject.h"
 #include "core/JSModuleObject.h"
@@ -11,6 +12,12 @@
 
 namespace {
 using Args = std::vector<JSValue>;
+constexpr auto needsUpdateObserverSlot = "three.Texture.needsUpdateObserver";
+void notifyNeedsUpdate(const JSValue& texture) {
+    if (!texture.isObject()) return;
+    const auto observer = texture.getInternalSlot(needsUpdateObserverSlot);
+    if (observer.isCallable()) observer.call(texture);
+}
 JSValue arg(const Args& args, std::size_t i) { return i < args.size() ? args[i] : JSValue{}; }
 JSValue fallback(const Args& args, std::size_t i, const JSValue& value) { const auto next = arg(args, i); return next.isUndefined() ? value : next; }
 JSValue invoke(const JSValue& self, const char* key, const Args& args = {}) { return self.get(key).call(self, args); }
@@ -86,11 +93,20 @@ JSValue textureMethod(const JSValue& receiver, const Args& args, const Args& cap
     if (name == "get image") return self.get("source").get("data");
     if (name == "set image") { auto source = self.get("source"); source.set("data", arg(args, 0)); return {}; }
     if (name == "set needsUpdate") {
-        if (arg(args, 0).strictEquals(true)) { self.set("version", self.get("version").toNumber() + 1); auto source = self.get("source"); source.set("needsUpdate", true); } return {};
+        if (arg(args, 0).strictEquals(true)) {
+            self.set("version", self.get("version").toNumber() + 1);
+            auto source = self.get("source");
+            source.set("needsUpdate", true);
+            notifyNeedsUpdate(self);
+        }
+        return {};
     }
     if (name == "set needsPMREMUpdate") { if (arg(args, 0).strictEquals(true)) self.set("pmremVersion", self.get("pmremVersion").toNumber() + 1); return {}; }
     if (name == "clone") { auto next = self.get("constructor").construct(); return invoke(next, "copy", {self}); }
-    if (name == "dispose") { invoke(self, "dispatchEvent", {literal({{"type", "dispose"}})}); return {}; }
+    if (name == "dispose") {
+        invoke(self, "dispatchEvent", {literal({{"type", "dispose"}})});
+        return {};
+    }
     if (name == "addUpdateRange") { const auto ranges = self.get("updateRanges"), push = ranges.get("push"); push.call(ranges, {literal({{"start", arg(args, 0)}, {"count", arg(args, 1)}})}); return {}; }
     if (name == "clearUpdateRanges") { auto ranges = self.get("updateRanges"); ranges.set("length", 0); return {}; }
     if (name == "updateMatrix") {
@@ -175,6 +191,10 @@ JSValue nativeTextureSourceConstructor() {
     }, {state}, "TextureSource", 0);
     const auto prototype = ctor.get("prototype"); method(prototype, "getSize", 1, sourceMethod); accessor(prototype, "needsUpdate", sourceMethod, false, true); method(prototype, "toJSON", 1, sourceMethod);
     ctor.retainForHeapLifetime(); weak = JSWeakValue(ctor); return ctor;
+}
+
+void TextureRuntime::setNeedsUpdateObserver(JSValue texture, const JSValue& observer) {
+    texture.setInternalSlot(needsUpdateObserverSlot, observer);
 }
 
 JSValue nativeTextureConstructor() {

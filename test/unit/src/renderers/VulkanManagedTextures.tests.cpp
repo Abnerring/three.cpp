@@ -4,10 +4,13 @@
 #include "scenes/Scene.h"
 #include "cameras/OrthographicCamera.h"
 #include "materials/MeshBasicMaterial.h"
+#include "materials/RawShaderMaterial.h"
 #include "objects/Mesh.h"
 #include "geometries/PlaneGeometry.h"
+#include "loaders/DataTextureLoader.h"
 #include "loaders/ImageBitmapLoader.h"
 #include "loaders/ImageLoader.h"
+#include "loaders/MaterialLoader.h"
 #include "core/NativeArray.h"
 #include "core/JSJobs.h"
 #include <algorithm>
@@ -151,6 +154,167 @@ void generatedMipmaps(bool enabled){
     auto data=t.get("image").get("data");for(int i=0;i<16;i+=4){data.set(JSValue(i),0);data.set(JSValue(i+1),255);data.set(JSValue(i+2),0);}t.set("needsUpdate",true);r.render(w.scene,w.view);
     expect(r,{0,255,0},"new source version regenerates lower mip levels from the new GPU base image");validation(r);
 }
+JSValue solidMip(int side, const std::array<std::uint8_t, 3>& color) {
+    Uint8Array pixels(side * side * 4);
+    for (std::size_t index = 0; index < pixels.size(); index += 4) {
+        pixels[index] = color[0];
+        pixels[index + 1] = color[1];
+        pixels[index + 2] = color[2];
+        pixels[index + 3] = 255;
+    }
+    auto mip = JSValue::object();
+    mip.set("width", side);
+    mip.set("height", side);
+    mip.set("data", NativeArray_detail::wrap(pixels));
+    return mip;
+}
+void loaderMipmaps(bool enabled) {
+    VulkanRenderer renderer({64, 64, enabled});
+    linear(renderer);
+
+    auto mipmaps = JSValue::array();
+    mipmaps.set("0", solidMip(4, {255, 0, 0}));
+    mipmaps.set("1", solidMip(2, {0, 255, 0}));
+    mipmaps.set("2", solidMip(1, {0, 0, 255}));
+    // The input image differs from level zero, and mip generation would erase levels one and two.
+    auto parsed = solidMip(4, {255, 255, 255});
+    parsed.set("mipmaps", mipmaps);
+    parsed.set("mipmapCount", 3);
+    parsed.set("generateMipmaps", true);
+    DataTextureLoader loader;
+    auto facade = loader.object();
+    facade.set("parse", JSValue::function(
+        +[](const JSValue&, const Args&, const Args& captures) -> JSValue { return captures.at(0); }, {parsed}));
+    auto loaded = call(facade, "createDataTexture", {bytes({0}).get("buffer")});
+
+    auto sampler = JSValue::object();
+    sampler.set("value", loaded);
+    auto uniforms = JSValue::object();
+    uniforms.set("source", sampler);
+    auto options = JSValue::object();
+    options.set("uniforms", uniforms);
+    options.set("glslVersion", "300 es");
+    options.set("vertexShader", R"(
+        precision highp float;
+        in vec3 position;
+        in vec2 uv;
+        out vec2 vUv;
+        void main() {
+            vUv = uv;
+            gl_Position = vec4(position, 1.0);
+        }
+    )");
+    options.set("fragmentShader", R"(
+        precision highp float;
+        precision highp sampler2D;
+        uniform sampler2D source;
+        in vec2 vUv;
+        out vec4 result;
+        void main() {
+            result = textureLod(source, vec2(0.5), floor(3.0 * vUv.x));
+        }
+    )");
+    const auto material = nativeRawShaderMaterialConstructor().construct({options});
+    const auto geometry = nativePlaneGeometryConstructor().construct({1.8, 1.8});
+    const auto mesh = nativeMeshConstructor().construct({geometry, material});
+    const auto scene = nativeSceneConstructor().construct(), view = camera();
+    call(scene, "add", {mesh});
+
+    renderer.render(scene, view);
+    expect(renderer, {255, 0, 0}, "DataTextureLoader uses manual mip zero instead of the input image", 16);
+    expect(renderer, {0, 255, 0}, "DataTextureLoader uploads independent manual mip one", 32);
+    expect(renderer, {0, 0, 255}, "DataTextureLoader uploads independent manual mip two", 48);
+    require(loaded.get("generateMipmaps").strictEquals(false), "upload disables generation for a manual mip chain");
+
+    auto secondMip = loaded.get("mipmaps").get("1").get("data");
+    const auto pixelBytes = static_cast<std::uint32_t>(secondMip.get("length").toNumber());
+    for (std::uint32_t index = 0; index < pixelBytes; index += 4) secondMip.set(JSValue(index), 255);
+    renderer.render(scene, view);
+    expect(renderer, {0, 255, 0}, "unversioned manual mip edits preserve the uploaded pixels", 32);
+    loaded.set("needsUpdate", true);
+    renderer.render(scene, view);
+    expect(renderer, {255, 255, 0}, "DataTextureLoader wrapper needsUpdate uploads the edited manual mip", 32);
+    expect(renderer, {0, 0, 255}, "versioned upload preserves the untouched manual mip", 48);
+    require(call(call(renderer.object(), "getContext"), "getError").strictEquals(0),
+        "DataTextureLoader mip uploads finish without GL command errors");
+    validation(renderer);
+}
+void loaderTextureInTypedMaterial(bool enabled) {
+    VulkanRenderer renderer({64, 64, enabled});
+    linear(renderer);
+
+    const auto parsed = solidMip(1, {255, 0, 0});
+    DataTextureLoader loader;
+    auto facade = loader.object();
+    facade.set("parse", JSValue::function(
+        +[](const JSValue&, const Args&, const Args& captures) -> JSValue { return captures.at(0); }, {parsed}));
+    auto loaded = loader.createDataTexture(bytes({0}).get("buffer"));
+    auto textures = JSValue::object();
+    textures.set("loaded", loaded);
+    auto materialJson = JSValue::object();
+    materialJson.set("type", "MeshBasicMaterial");
+    materialJson.set("map", "loaded");
+    MaterialLoader materials;
+    materials.setTextures(textures);
+    const auto material = materials.parseMaterial(materialJson);
+
+    Scene scene;
+    scene.add(std::make_shared<Mesh>(std::make_shared<PlaneGeometry>(1.8, 1.8), material));
+    OrthographicCamera view(-1, 1, 1, -1, .1, 10);
+    view.position.z = 3;
+    renderer.render(scene, view);
+    expect(renderer, {255, 0, 0}, "typed material samples the loaded texture");
+
+    auto data = loaded.get("image").get("data");
+    data.set("0", 0);
+    data.set("1", 255);
+    renderer.render(scene, view);
+    expect(renderer, {255, 0, 0}, "typed material keeps its uploaded pixels until needsUpdate");
+    loaded.set("needsUpdate", true);
+    renderer.render(scene, view);
+    expect(renderer, {0, 255, 0}, "public needsUpdate refreshes a texture held by a typed material");
+
+    const auto priorVersion = loaded.get("source").get("version");
+    auto replacementSource = nativeTextureSourceConstructor().construct({solidMip(1, {0, 0, 255})});
+    replacementSource.set("version", priorVersion.toNumber() - 1);
+    loaded.set("source", replacementSource);
+    loaded.set("needsUpdate", true);
+    require(replacementSource.get("version").strictEquals(priorVersion),
+            "replacement source has the same version as the previous source");
+    renderer.render(scene, view);
+    expect(renderer, {0, 0, 255}, "typed material uploads a new source even when its version matches");
+
+    loaded.set("image", solidMip(1, {255, 255, 0}));
+    renderer.render(scene, view);
+    expect(renderer, {0, 0, 255}, "an unversioned replacement image does not upload yet");
+    const auto live = renderer.getInfo().textureImages;
+    call(loaded, "dispose");
+    require(renderer.getInfo().textureImages < live, "public dispose releases the typed VkImage");
+    renderer.render(scene, view);
+    expect(renderer, {255, 255, 0}, "typed material uploads the replacement image after public dispose");
+
+    const auto replaceOnDispose = JSValue::function(
+        +[](const JSValue& receiver, const Args&, const Args&) -> JSValue {
+            auto texture = receiver;
+            texture.set("image", solidMip(1, {255, 0, 255}));
+            return {};
+        });
+    call(loaded, "addEventListener", {"dispose", replaceOnDispose});
+    const auto beforeEvent = renderer.getInfo().textureImages;
+    auto event = JSValue::object();
+    event.set("type", "dispose");
+    call(loaded, "dispatchEvent", {event});
+    require(renderer.getInfo().textureImages < beforeEvent, "the public dispose event releases the typed VkImage");
+    renderer.render(scene, view);
+    expect(renderer, {255, 0, 255}, "typed material uploads the image selected by the dispose listener");
+    call(loaded, "removeEventListener", {"dispose", replaceOnDispose});
+
+    loaded.set("needsUpdate", true);
+    loaded.set("image", solidMip(1, {0, 255, 255}));
+    renderer.render(scene, view);
+    expect(renderer, {0, 255, 255}, "typed material reads the current image at upload time");
+    validation(renderer);
+}
 void recordedImageLifetime(bool enabled){
     VulkanRenderer r({64,64,enabled});linear(r);auto t=texture(bytes({255,0,0,255})),scene=nativeSceneConstructor().construct(),view=camera();
     auto geometry=nativePlaneGeometryConstructor().construct({.8,1.5});auto left=nativeMeshConstructor().construct({geometry,paint(t)}),right=nativeMeshConstructor().construct({geometry,paint(t)});
@@ -182,7 +346,7 @@ void mutableOddMipGpu(bool enabled){
 }
 int main(int argc,char** argv){
     bool enabled=false;for(int i=1;i<argc;++i)if(std::string(argv[i])=="--validation")enabled=true;
-    try{versionAndDisposal(enabled);partialRowsAndFlip(enabled);formatsAndUnpack(enabled);alphaAndPremultiply(enabled);decodedImagePixelStore(enabled);generatedMipmaps(enabled);recordedImageLifetime(enabled);mutableOddMipGpu(enabled);endJSJob();
+    try{versionAndDisposal(enabled);partialRowsAndFlip(enabled);formatsAndUnpack(enabled);alphaAndPremultiply(enabled);decodedImagePixelStore(enabled);generatedMipmaps(enabled);loaderMipmaps(enabled);loaderTextureInTypedMaterial(enabled);recordedImageLifetime(enabled);mutableOddMipGpu(enabled);endJSJob();
         std::cout<<"Vulkan managed textures: "<<assertions<<" assertions passed"<<'\n';return 0;
     }catch(const std::exception& error){std::cerr<<"Vulkan managed textures failure: "<<error.what()<<'\n';return 1;}
 }

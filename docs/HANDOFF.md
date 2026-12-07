@@ -1,3 +1,9 @@
+# 2026-12-08 DataTextureLoader 与 Vulkan 纹理
+
+加载的 `DataTexture` 和克隆可经 `MaterialLoader` 绑定到类型化材质。测试覆盖共享来源、相同版本的来源切换、显式 mipmap，以及通过 `dispose()` 或直接派发事件释放后重新上传。固定版差分、Windows CPU 加载器用例和两套 Vulkan 像素测试均通过。结果见 `docs/VALIDATION.md`。
+
+下一步接通公开纹理的 `updateRanges` 和 `onUpdate`。Vulkan 进入实际上传分支时读取范围，完成部分上传后通过公开 `clearUpdateRanges()` 清空原数组，再以公开纹理作为 `this` 和唯一参数调用当时的 `onUpdate`。补齐范围合并时原对象的变化、缓存命中、手动 mipmap 和 `source.dataReady = false` 的差异，分别核对传统和现代路径的清理时机。
+
 # 2026-12-08 原生相机与 OrbitControls、MapControls
 
 OrbitControls 和 MapControls 已能通过 `nativeObject(camera)` 直接操作原生透视或正交相机。控制器对位置、四元数和缩放的修改会写回相机。两种相机入口与固定版 three.js 的结果一致，覆盖 OrbitControls 的 17 个场景、284 步和 MapControls 的 6 个场景、74 步。Windows 通过同批 10 项 CTest，验证范围见 `docs/VALIDATION.md`。

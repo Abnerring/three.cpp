@@ -1,8 +1,9 @@
 #include "loaders/DataTextureLoader.h"
-#include "core/NativeObject.h"
+#include "core/NativeArray.h"
 #include "core/JSPromise.h"
 #include "utils.h"
 #include "loaders/FileLoader.h"
+#include "textures/TextureRuntime.h"
 #include "constants.h"
 #include <memory>
 #include <string>
@@ -15,6 +16,107 @@ TextureImage::Data pixels(const JSValue& data) {
     if (data.isNull()) return nullptr;
     const auto array = NativeArray_detail::unwrap(data);
     return std::visit([](const auto& view) -> TextureImage::Data { return view; }, array.storage());
+}
+Texture::Mipmaps readMipmaps(const JSValue& mipmaps) {
+    if (mipmaps.isNull()) return {};
+    if (mipmaps.type() != JSValue::Type::Array)
+        throw JSTypeError("DataTextureLoader: native mipmaps must be an array");
+    auto images = std::make_shared<std::vector<Texture::Image>>();
+    const auto count = mipmaps.length();
+    images->reserve(count);
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto mip = mipmaps.get(JSValue(index));
+        const auto width = mip.get("width").toNumber();
+        const auto height = mip.get("height").toNumber();
+        images->push_back(std::make_shared<TextureImage>(pixels(mip.get("data")), width, height));
+    }
+    return images;
+}
+
+std::shared_ptr<TextureSource> synchronizeNumericSource(JSValue managed) {
+    if (!managed.isObject()) return {};
+    const auto image = managed.get("data");
+    auto data = image.isNull() || image.isUndefined() ? nullptr : std::make_shared<TextureImage>(
+        pixels(image.get("data")), image.get("width").toNumber(), image.get("height").toNumber(),
+        image.get("depth").toNumber());
+    auto uuid = managed.get("uuid").toString();
+    const auto version = managed.get("version").toNumber();
+    const auto dataReady = managed.get("dataReady").toBoolean();
+
+    // Share native sources by object identity, including when a texture switches away and back.
+    constexpr auto slot = "three.DataTextureLoader.numericSource";
+    constexpr auto tag = "three.TextureSource";
+    const auto holder = managed.getInternalSlot(slot);
+    auto source = holder.isHostObject(tag)
+        ? std::static_pointer_cast<TextureSource>(holder.hostPayload(tag)) : std::make_shared<TextureSource>();
+    if (holder.isUndefined()) managed.setInternalSlot(slot, JSValue::hostObject(source, source.get(), tag));
+    source->data = std::move(data);
+    source->uuid = std::move(uuid);
+    source->version = version;
+    source->dataReady = dataReady;
+    return source;
+}
+void synchronizeNumericTexture(Texture& texture, const JSValue& managed) {
+    const auto source = managed.get("source");
+    const auto mipmaps = readMipmaps(managed.get("mipmaps"));
+    auto values = JSValue::object(nullptr);
+    for (const auto* name : {"uuid", "name", "mapping", "channel", "wrapS", "wrapT", "magFilter",
+                            "minFilter", "anisotropy", "format", "internalFormat", "type", "offset",
+                            "repeat", "center", "rotation", "matrixAutoUpdate", "matrix", "flipY",
+                            "unpackAlignment", "generateMipmaps", "mipmapsAutoUpdate", "premultiplyAlpha",
+                            "colorSpace", "normalized", "userData", "version", "pmremVersion"}) {
+        values.set(name, managed.get(name));
+    }
+    texture.setValues(values);
+    texture.source = synchronizeNumericSource(source);
+    texture.mipmaps = mipmaps;
+}
+class NumericDataTexture final : public DataTexture {
+public:
+    explicit NumericDataTexture(const JSValue& managed) : managed_(managed) {}
+
+    void synchronize() { synchronizeNumericTexture(*this, managed_); }
+
+private:
+    JSValue managed_;
+};
+
+struct DataTextureAdapterState {
+    // Typed materials keep the managed texture alive, so its link to the adapter must be weak.
+    std::weak_ptr<NumericDataTexture> adapter;
+};
+
+constexpr auto adapterStateTag = "three.DataTexture.adapterState";
+std::shared_ptr<DataTextureAdapterState> adapterState(const JSValue& holder) {
+    if (!holder.isHostObject(adapterStateTag)) return {};
+    return std::static_pointer_cast<DataTextureAdapterState>(holder.hostPayload(adapterStateTag));
+}
+
+void applyPublicTexData(JSValue texture, const JSValue& texData) {
+    const auto defined = [&](const char* name) { return !texData.get(name).isUndefined(); };
+    if (defined("image")) {
+        texture.set("image", texData.get("image"));
+    } else if (defined("data")) {
+        texture.get("image").set("width", texData.get("width"));
+        texture.get("image").set("height", texData.get("height"));
+        texture.get("image").set("data", texData.get("data"));
+    }
+
+    for (const auto& [name, fallback] : std::initializer_list<std::pair<const char*, double>>{
+             {"wrapS", ClampToEdgeWrapping}, {"wrapT", ClampToEdgeWrapping},
+             {"magFilter", LinearFilter}, {"minFilter", LinearFilter}, {"anisotropy", 1}}) {
+        texture.set(name, defined(name) ? texData.get(name) : JSValue(fallback));
+    }
+    for (const auto* name : {"colorSpace", "flipY", "format", "type"}) {
+        if (defined(name)) texture.set(name, texData.get(name));
+    }
+    if (defined("mipmaps")) {
+        texture.set("mipmaps", texData.get("mipmaps"));
+        texture.set("minFilter", LinearMipmapLinearFilter);
+    }
+    if (texData.get("mipmapCount").strictEquals(1)) texture.set("minFilter", LinearFilter);
+    if (defined("generateMipmaps")) texture.set("generateMipmaps", texData.get("generateMipmaps"));
+    texture.set("needsUpdate", true);
 }
 struct ParserOwner {
     DataTextureLoader* loader;
@@ -54,21 +156,69 @@ void DataTextureLoader::applyTexData(const std::shared_ptr<DataTexture>& texture
     if(defined("flipY"))texture->flipY=texData.get("flipY").toBoolean();
     if(defined("format"))texture->format=texData.get("format").toNumber();
     if(defined("type"))texture->type=texData.get("type").toNumber();
-    if(defined("mipmaps"))
-        throw JSTypeError("DataTextureLoader: assigning mipmaps is not implemented natively");
-    if(texData.get("mipmapCount").toNumber()==1)texture->minFilter=LinearFilter;
+    const auto mipmaps = texData.get("mipmaps");
+    if (!mipmaps.isUndefined()) {
+        texture->mipmaps = readMipmaps(mipmaps);
+        texture->minFilter = LinearMipmapLinearFilter;
+    }
+    if (texData.get("mipmapCount").strictEquals(1)) texture->minFilter = LinearFilter;
     if(defined("generateMipmaps"))texture->generateMipmaps=texData.get("generateMipmaps").toBoolean();
     texture->needsUpdate = true;
 }
+void TextureRuntime::refreshNumericDataTextureForUpload(Texture& texture) {
+    if (auto* adapter = dynamic_cast<NumericDataTexture*>(&texture)) adapter->synchronize();
+}
+
+std::shared_ptr<Texture> DataTextureLoader::numericTexture(JSValue texture) {
+    if (!texture.isObject()) return {};
+    const auto holder = texture.getInternalSlot(TextureRuntime::dataTextureAdapterSlot);
+    const auto state = adapterState(holder);
+    if (!state && !holder.isNull()) return {};
+    if (state) {
+        if (const auto existing = state->adapter.lock()) return existing;
+    }
+
+    auto adapter = std::make_shared<NumericDataTexture>(texture);
+    adapter->synchronize();
+    if (state) {
+        state->adapter = adapter;
+        return adapter;
+    }
+
+    const auto newState = std::make_shared<DataTextureAdapterState>();
+    newState->adapter = adapter;
+    const auto stateHolder = JSValue::hostObject(newState, newState.get(), adapterStateTag);
+    const auto dispose = JSValue::function(
+        [](const JSValue&, const Args&, const Args& captures) -> JSValue {
+            if (const auto current = adapterState(captures[0])->adapter.lock()) {
+                try {
+                    current->synchronize();
+                } catch (const JSTypeError&) {
+                    // Release the old GPU resource even if the new upload data is invalid.
+                    current->source.reset();
+                }
+                current->dispose();
+            }
+            return {};
+        }, {stateHolder});
+    texture.get("addEventListener").call(texture, {"dispose", dispose});
+    TextureRuntime::setNeedsUpdateObserver(texture, JSValue::function(
+        [](const JSValue&, const Args&, const Args& captures) -> JSValue {
+            if (const auto current = adapterState(captures[0])->adapter.lock()) current->synchronize();
+            return {};
+        }, {stateHolder}));
+    texture.setInternalSlot(TextureRuntime::dataTextureAdapterSlot, stateHolder);
+    return adapter;
+}
 JSValue DataTextureLoader::createDataTexture(JSValue buffer) {
-    auto texture=std::make_shared<DataTexture>();
-    applyTexData(texture,parse(buffer));
-    return nativeTexture(texture);
+    auto texture = nativeDataTextureConstructor().construct();
+    object_.get("_applyTexData").call(object_, {texture, parse(buffer)});
+    return texture;
 }
 JSValue DataTextureLoader::load(JSValue url,JSValue onLoad,JSValue onProgress,JSValue onError){
-    const auto texture = nativeTexture(std::make_shared<DataTexture>());
-    const auto owner = std::make_shared<ParserOwner>(ParserOwner{this, lifetime_});
-    const auto parser = JSValue::hostObject(owner, owner.get(), parserTag);
+    const auto texture = nativeDataTextureConstructor().construct();
+    const auto parserOwner = std::make_shared<ParserOwner>(ParserOwner{this, lifetime_});
+    const auto parser = JSValue::hostObject(parserOwner, parserOwner.get(), parserTag);
     FileLoader file(object_.get("manager"));
     file.setResponseType("arraybuffer");
     file.setRequestHeader(object_.get("requestHeader"));
@@ -90,9 +240,14 @@ JSValue DataTextureLoader::load(JSValue url,JSValue onLoad,JSValue onProgress,JS
             else ThreeUtils::error({error});
             return {};
         }
-        auto target = std::static_pointer_cast<DataTexture>(captures[2].hostPayload("three.Texture"));
-        facade.applyTexData(target, data);
-        if (captures[3].toBoolean()) captures[3].call({}, {captures[2], data});
+        const auto& scope = captures[0];
+        const auto& loadedTexture = captures[2];
+        scope.get("_applyTexData").call(scope, {loadedTexture, data});
+        // A typed material may already hold the placeholder, and an override may omit needsUpdate.
+        if (const auto state = adapterState(loadedTexture.getInternalSlot(TextureRuntime::dataTextureAdapterSlot))) {
+            if (const auto adapter = state->adapter.lock()) adapter->synchronize();
+        }
+        if (captures[3].toBoolean()) captures[3].call({}, {loadedTexture, data});
         return {};
     }, {object_, parser, texture, onLoad, onError}, "onLoad", 1);
     file.load(url, received, onProgress, onError);
@@ -107,9 +262,13 @@ JSValue DataTextureLoader::prototype() {
         constructor.setPrototype(Loader::prototype().get("constructor"));
         auto result=constructor.get("prototype");
         result.setPrototype(Loader::prototype());
-        for(const auto& [name,arity]:std::initializer_list<std::pair<const char*,unsigned>>{{"load",4},{"createDataTexture",1}}) {
+        for(const auto& [name,arity]:std::initializer_list<std::pair<const char*,unsigned>>{{"load",4},{"createDataTexture",1},{"_applyTexData",2}}) {
             JSPropertyDescriptor descriptor;descriptor.configurable=descriptor.writable=true;
             descriptor.value=JSValue::function([](const JSValue& receiver,const Args& args,const Args& captures)->JSValue{
+                if (captures[0].string() == "_applyTexData") {
+                    applyPublicTexData(arg(args, 0), arg(args, 1));
+                    return {};
+                }
                 DataTextureLoader loader=DataTextureLoader::fromObject(receiver);
                 if(captures[0].string()=="load")return loader.load(arg(args,0),arg(args,1),arg(args,2),arg(args,3));
                 return loader.createDataTexture(arg(args,0));

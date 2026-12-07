@@ -13,6 +13,7 @@ std::shared_ptr<Texture> DataTexture::clone() const {
 
 #include "core/JSModuleObject.h"
 #include "textures/DataTextureSource.inc"
+#include "textures/TextureRuntime.h"
 namespace {
 using Args=std::vector<JSValue>;
 JSWeakValue& dataTextureLexical(){static thread_local JSWeakValue weak;return weak;}
@@ -28,6 +29,7 @@ JSValue nativeDataTextureModule(){
         const auto data=dataArg(args,0,nullptr),width=dataArg(args,1,1),height=dataArg(args,2,1);
         const auto mag=dataArg(args,8,captures[1]),min=dataArg(args,9,captures[1]);
         auto self=captures[0].get("constructor").getPrototype().construct({nullptr,dataArg(args,5),dataArg(args,6),dataArg(args,7),mag,min,dataArg(args,3),dataArg(args,4),dataArg(args,10),dataArg(args,11)},target);
+        self.setInternalSlot(TextureRuntime::dataTextureAdapterSlot, nullptr);
         self.set("isDataTexture",true);auto image=JSValue::object();dataOwn(image,"data",data);dataOwn(image,"width",width);dataOwn(image,"height",height);self.set("image",image);
         self.set("generateMipmaps",false);self.set("flipY",false);self.set("unpackAlignment",1);return self;
     },{holder,nearest},"DataTexture",0);

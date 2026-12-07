@@ -1,3 +1,9 @@
+# 2026-12-08 DataTextureLoader 与类型化材质
+
+`DataTextureLoader` 保留公开 `DataTexture` 的图像、mipmap 数组和像素视图。`MaterialLoader` 可把加载的纹理及其克隆绑定到类型化 C++ 材质。每份纹理保留独立身份，共享 `source` 的纹理复用同一份原生来源。Vulkan 上传时读取当前图像和 mipmap，覆盖设置 `needsUpdate` 后的数据替换、切换到相同版本的另一来源，以及切回原来源。`dispose()` 和直接派发 `dispose` 事件都释放 Vulkan 缓存，重新渲染时使用公开事件监听器修改后的像素。
+
+Windows MSVC RelWithDebInfo 构建通过固定版 three.js `11738a9d` 的 9 组 `DataTextureLoader` 差分输入，加载器和材质专项通过 13 个用例、417 条断言，HDR、RGBE、EXR 和 MaterialX 加载器专项通过 256 个用例、2,304 条断言。`VulkanManagedTexturesTests` 在启用 Khronos 同步验证时通过 154 条断言，`MaterialXLoaderPixelsTests` 在相同设置下通过节点颜色、HDR、PNG、JPEG、方向法线贴图、不透明度和环境光的像素回归。
+
 # 2026-12-08 原生相机与 OrbitControls、MapControls
 
 `nativeObject(camera)` 现在把控制器用到的相机类型、投影参数和矩阵更新接到同一个原生透视或正交相机上。差分同时运行托管相机和原生相机，并核对位置、四元数和缩放是否写回原生对象。与固定版 three.js `11738a9d` 对照，MapControls 的 6 个场景、74 步操作和 OrbitControls 的 17 个场景、284 步操作均通过。
