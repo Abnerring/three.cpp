@@ -1,3 +1,8 @@
+# 2026-12-08 深度感知模糊与三角形细分
+
+- depthAwareBlur 对照固定版 WebGPU 的 25 个采样点，覆盖横向和纵向模糊、关闭深度抑制、改变相机近远面、原生渲染目标的 DepthTexture 和对数深度。Windows Vulkan 的 RGB 通道误差均在一个量化单位以内，测试开启 Khronos 同步验证。参考页为 test/unit/utils/parity/depth-aware-blur-pixels.html。Linux 和 macOS 仍待实测。
+- TessellateModifier 的 33 组固定版差分在 C++ 对象和托管对象两个入口均通过，共 66 次对照。覆盖索引和非索引几何、最长边的选择、多轮迭代及位置、法线、颜色、uv 和 uv1 插值，并核对输入保持不变。
+
 # 2026-12-03 动态光照、深度混合与几何压缩
 
 固定版 three.js 的 WebGPURenderer 与 Windows Vulkan 在同一网格上对照了七帧动态光照，覆盖点光、环境光、方向光、半球光和聚光灯。已有点光源从红变蓝后，两端均在下一帧从 RGB (64,64,0) 变为 (0,64,64)。前六帧完全一致，第七帧加入聚光灯后 WebGPU 的蓝色为 128，Vulkan 为 127。前四帧复用一个场景，后三帧复用第二个场景，以适应参考设备的片元 uniform buffer 数量限制。更改点光数量后批次身份和缓存键保持稳定，现代 Renderer 的 drawObject 仍逐次生成 WGSL 并用 Tint 编译顶点与片元着色器。还需验证只改灯光数据时沿用原着色器，首次加入新灯型时重新构建。

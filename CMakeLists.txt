@@ -669,6 +669,7 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/tsl/display/boxBlur.cpp
         examples/jsm/tsl/display/hashBlur.cpp
         examples/jsm/tsl/display/depthAwareBlend.cpp
+        examples/jsm/tsl/display/depthAwareBlur.cpp
         examples/jsm/tsl/display/lensDirt.cpp
         examples/jsm/tsl/math/Bayer.cpp
         examples/jsm/tsl/math/curlNoise.cpp
@@ -720,6 +721,7 @@ if(THREECPP_BUILD_ADDONS)
     examples/jsm/exporters/STLExporter.cpp
     examples/jsm/exporters/OBJExporter.cpp
     examples/jsm/utils/GeometryCompressionUtils.cpp
+    examples/jsm/modifiers/TessellateModifier.cpp
     examples/jsm/utils/SceneUtils.cpp
         examples/jsm/capabilities/WebGL.cpp
         examples/jsm/capabilities/WebGPU.cpp

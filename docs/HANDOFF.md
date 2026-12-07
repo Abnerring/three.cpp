@@ -1,3 +1,7 @@
+# 2026-12-08 深度感知模糊与三角形细分
+
+新增 depthAwareBlur 和 TessellateModifier。深度感知模糊在 Windows Vulkan 上核对 25 处颜色采样，通过 Khronos 同步验证。细分修改器与固定版 three.js 对照 33 组输入，C++ 对象和托管对象两个入口均通过。固定版本的源码审计覆盖 1,251 个模块，476 个自有扩展中还有 243 个缺少同路径 C++ 文件。历史扩展文件覆盖速度和其适用范围见 docs/NEXT-STEPS.md。
+
 # 2026-12-03 动态光照、深度混合与几何压缩
 
 新增 DynamicLighting、depthAwareBlend 和 GeometryCompressionUtils 三个自有扩展。DynamicLighting 沿用 renderer.lighting 入口。Windows Vulkan 与固定版 WebGPU 核对七帧动态光照和十个深度混合样点，覆盖跨帧改色、移除灯光、深度边界与显式零半径。两组 Vulkan 测试均通过 Khronos 同步验证。量化误差和 Linux、macOS 的验收范围见 docs/VALIDATION.md。

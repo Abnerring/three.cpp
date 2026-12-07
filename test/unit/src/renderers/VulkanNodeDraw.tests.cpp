@@ -56,6 +56,7 @@
 #include "tsl/display/Shape.h"
 #include "tsl/display/boxBlur.h"
 #include "tsl/display/depthAwareBlend.h"
+#include "tsl/display/depthAwareBlur.h"
 #include "tsl/display/hashBlur.h"
 #include "tsl/display/lensDirt.h"
 #include "tsl/math/Bayer.h"
@@ -685,6 +686,84 @@ void runSpecularHelpers(bool validation) {
                          nativeSpecularHelpersBinding("getSpecularDominantFactor").call({}, {.35, .8})}),
           {18,25,161}, "Environment PDF, MIS weight and dominant factor");
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
+}
+
+void runDepthAwareBlur(bool validation) {
+    const std::array<std::array<unsigned, 2>, 5> points{{{3,3}, {15,21}, {21,21}, {27,21}, {39,39}}};
+    // depth-aware-blur-pixels.html reads the same channels on the fixed three.js WebGPU backend.
+    const std::array<std::array<RGB, 5>, 5> reference{{
+        {{{50,50,39}, {62,68,75}, {57,91,45}, {174,137,171}, {168,168,152}}},
+        {{{50,50,39}, {64,68,75}, {75,91,45}, {155,137,170}, {168,168,152}}},
+        {{{50,50,39}, {65,68,75}, {80,91,45}, {149,137,170}, {168,168,152}}},
+        {{{50,50,39}, {62,68,75}, {57,91,45}, {174,137,172}, {168,168,152}}},
+        {{{50,50,39}, {62,68,75}, {62,91,45}, {169,137,170}, {168,168,152}}}
+    }};
+    std::size_t referenceRow = 0;
+    for (const bool logarithmic : {false, true}) {
+        WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
+        renderer.object().set("logarithmicDepthBuffer", logarithmic);
+        await(renderer.init());
+        auto& backend = renderer.vulkanBackend();
+        require(!validation || backend.getInfo().validationEnabled, "Khronos validation layer was not enabled");
+        renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
+        backend.srgbOutput = false;
+        const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+        call(camera.get("position"), "set", {0, 0, 3});
+        auto depthCamera = nativePerspectiveCameraConstructor().construct({60, 1, .5, 12});
+        const auto makeMap = [](const auto& redValue) {
+            auto bytes = nativeGlobalBinding("Uint8Array").construct({8 * 8 * 4});
+            for (unsigned i = 0; i < 64; ++i)
+                setTexel(bytes, i, {static_cast<std::uint8_t>(redValue(i % 8, i / 8)), 255, 17});
+            auto image = nativeDataTextureConstructor().construct({bytes, 8, 8});
+            image.set("minFilter", NearestFilter);
+            image.set("magFilter", NearestFilter);
+            image.set("needsUpdate", true);
+            return nativeTextureNodeBinding("texture").call({}, {image});
+        };
+        const auto input = makeMap([](unsigned x, unsigned y) { return (x < 4 ? 15 : 125) + x % 3 * 15 + y % 3 * 30; });
+        const auto depth = makeMap([](unsigned x, unsigned y) { return (x < 4 ? 72 : 206) + (y < 4 ? 0 : 20); });
+        const auto blur = nativeDepthAwareBlurBinding("depthAwareBlur");
+        const auto vec2 = nativeTSLBaseBinding("vec2"), scalar = nativeTSLBaseBinding("float");
+        const auto horizontal = vec2.call({}, {.125, 0}), vertical = vec2.call({}, {0, .125});
+        const auto vec4 = nativeTSLBaseBinding("vec4");
+        const auto fragment = [&](const JSValue& depthInput) {
+            return vec4.call({}, {blur.call({}, {input, depthInput, horizontal, depthCamera}),
+                blur.call({}, {input, depthInput, horizontal, depthCamera, 0}),
+                blur.call({}, {input, depthInput, vertical, depthCamera, scalar.call({}, {.5}), scalar.call({}, {2})}), 1});
+        };
+        const auto scene = nativeSceneConstructor().construct();
+        const auto mesh = quad(nativePlaneGeometryConstructor().construct({2, 2}), fragment(depth), 0, 0, 0);
+        call(scene, "add", {mesh});
+        const auto sample = [&] {
+            renderer.render(scene, camera);
+            const auto pixels = backend.readPixels();
+            for (std::size_t i = 0; i < points.size(); ++i)
+                expectPixel(pixels, points[i][0], points[i][1], reference[referenceRow][i], "Depth-aware blur", 1);
+            ++referenceRow;
+        };
+        sample();
+        depthCamera.set("near", .08);
+        depthCamera.set("far", 2);
+        sample();
+        if (!logarithmic) {
+            auto depthImage = nativeDepthTextureConstructor().construct({8, 8, FloatType});
+            auto options = JSValue::object();
+            options.set("depthTexture", depthImage);
+            const auto depthTarget = nativeRenderTargetConstructor().construct({8, 8, options});
+            const auto depthScene = nativeSceneConstructor().construct();
+            const auto plane = nativePlaneGeometryConstructor().construct({1, 2});
+            const auto white = vec4.call({}, {1, 1, 1, 1});
+            call(depthScene, "add", {quad(plane, white, -.5, 1.9, 0), quad(plane, white, .5, -5, 0)});
+            renderer.setRenderTarget(depthTarget);
+            renderer.render(depthScene, camera);
+            renderer.setRenderTarget(nullptr);
+            auto material = mesh.get("material");
+            material.set("fragmentNode", fragment(nativeTextureNodeBinding("texture").call({}, {depthImage})));
+            material.set("needsUpdate", true);
+            sample();
+        }
+        for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
+    }
 }
 
 void runDisplayAddons(bool validation) {
@@ -3758,6 +3837,7 @@ int main(int argc, char** argv) {
         bool displayAddons = false;
         bool clusteredLights = false;
         bool specularHelpers = false;
+        bool depthAwareBlur = false;
 #endif
         for (int i = 1; i < argc; ++i) {
             const auto option = std::string_view(argv[i]);
@@ -3769,10 +3849,16 @@ int main(int argc, char** argv) {
             else if (option == "--display-addons") displayAddons = true;
             else if (option == "--clustered-lights") clusteredLights = true;
             else if (option == "--specular-helpers") specularHelpers = true;
+            else if (option == "--depth-aware-blur") depthAwareBlur = true;
 #endif
             else throw std::invalid_argument("Unknown node draw test option: " + std::string(option));
         }
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
+        if (depthAwareBlur) {
+            runDepthAwareBlur(validation);
+            std::cout << "Depth-aware blur Vulkan pixels passed\n";
+            return 0;
+        }
         if (specularHelpers) {
             runSpecularHelpers(validation);
             std::cout << "Specular helper GPU pixels passed\n";

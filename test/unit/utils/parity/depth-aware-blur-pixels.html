@@ -1,0 +1,85 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>three.js depth-aware blur pixels</title>
+<!-- Serve the pinned three.js checkout at the HTTP root. -->
+<script type="importmap">
+{"imports":{"three":"/build/three.webgpu.js","three/webgpu":"/build/three.webgpu.js","three/tsl":"/build/three.tsl.js"}}
+</script>
+<pre id="result"></pre>
+<script type="module">
+import { DataTexture, DepthTexture, FloatType, LinearSRGBColorSpace, Mesh, MeshBasicNodeMaterial, NearestFilter,
+    OrthographicCamera, PerspectiveCamera, PlaneGeometry, RenderTarget, Scene, WebGPURenderer } from 'three/webgpu';
+import { float, texture, vec2, vec4 } from 'three/tsl';
+import { depthAwareBlur } from '/examples/jsm/tsl/display/depthAwareBlur.js';
+
+try {
+    const pixels = [];
+    for (const logarithmicDepthBuffer of [false, true]) {
+        const renderer = new WebGPURenderer({ logarithmicDepthBuffer });
+        await renderer.init();
+        if (!renderer.backend.isWebGPUBackend) throw new Error('WebGPU backend required');
+        const device = renderer.backend.device;
+        device.pushErrorScope('validation');
+        renderer.setSize(48, 48);
+        renderer.outputColorSpace = LinearSRGBColorSpace;
+        const target = new RenderTarget(48, 48);
+        renderer.setRenderTarget(target);
+        const camera = new OrthographicCamera(-1, 1, 1, -1, .1, 10);
+        camera.position.z = 3;
+        const depthCamera = new PerspectiveCamera(60, 1, .5, 12);
+        const map = red => {
+            const bytes = new Uint8Array(8 * 8 * 4);
+            for (let i = 0; i < 64; i++) bytes.set([red(i % 8, i >> 3), 255, 17, 255], i * 4);
+            const image = new DataTexture(bytes, 8, 8);
+            image.minFilter = image.magFilter = NearestFilter;
+            image.needsUpdate = true;
+            return texture(image);
+        };
+        const input = map((x, y) => (x < 4 ? 15 : 125) + (x % 3) * 15 + (y % 3) * 30);
+        const depth = map((x, y) => (x < 4 ? 72 : 206) + (y < 4 ? 0 : 20));
+        const h = vec2(1 / 8, 0), v = vec2(0, 1 / 8);
+        const material = new MeshBasicNodeMaterial();
+        material.fragmentNode = vec4(depthAwareBlur(input, depth, h, depthCamera),
+            depthAwareBlur(input, depth, h, depthCamera, 0),
+            depthAwareBlur(input, depth, v, depthCamera, float(.5), float(2)), 1);
+        const scene = new Scene();
+        scene.add(new Mesh(new PlaneGeometry(2, 2), material));
+        const sample = async () => {
+            renderer.render(scene, camera);
+            for (const [x, y] of [[3, 3], [15, 21], [21, 21], [27, 21], [39, 39]]) {
+                const rgba = await renderer.readRenderTargetPixelsAsync(target, x, y, 1, 1);
+                pixels.push(Array.from(rgba.slice(0, 3)));
+            }
+        };
+        await sample();
+        depthCamera.near = .08;
+        depthCamera.far = 2;
+        await sample();
+        if (!logarithmicDepthBuffer) {
+            const depthImage = new DepthTexture(8, 8, FloatType);
+            const depthTarget = new RenderTarget(8, 8, {depthTexture: depthImage});
+            const depthScene = new Scene();
+            for (const [x, z] of [[-.5, 1.9], [.5, -5]]) {
+                const plane = new Mesh(new PlaneGeometry(1, 2), new MeshBasicNodeMaterial());
+                plane.position.set(x, 0, z);
+                depthScene.add(plane);
+            }
+            renderer.setRenderTarget(depthTarget);
+            renderer.render(depthScene, camera);
+            renderer.setRenderTarget(target);
+            const nativeDepth = texture(depthImage);
+            material.fragmentNode = vec4(depthAwareBlur(input, nativeDepth, h, depthCamera),
+                depthAwareBlur(input, nativeDepth, h, depthCamera, 0),
+                depthAwareBlur(input, nativeDepth, v, depthCamera, float(.5), float(2)), 1);
+            material.needsUpdate = true;
+            await sample();
+        }
+        const error = await device.popErrorScope();
+        if (error) throw new Error(error.message);
+        renderer.dispose();
+    }
+    document.querySelector('#result').textContent = JSON.stringify(pixels);
+} catch (error) {
+    document.querySelector('#result').textContent = error.stack || String(error);
+}
+</script>
