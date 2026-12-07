@@ -36,7 +36,7 @@ ctest --test-dir build/native -C Debug --output-on-failure
 ./build/native/bin/Debug/vulkan_basic.exe ./build/native/vulkan-basic.ppm
 ```
 
-SDK 非标准安装时显式传入 `-DTHREECPP_VULKAN_INCLUDE_DIR=<include>`、`-DTHREECPP_GLSLANG_VALIDATOR=<exe>`。原生 ESSL 编译器默认启用，依赖按固定版本和 SHA256 获取；离线构建可使用 `-DTHREECPP_ESSL_ARCHIVE_DIR=<archive directory>`。显式关闭 `THREECPP_NATIVE_ESSL` 后，仅保留旧 typed Vulkan 入口，源 GLSL 渲染入口会明确报错。CPU 开发可设置 `-DTHREECPP_BUILD_VULKAN=OFF`（此配置仍支持 CMake 3.20+）。消费库使用 `threecpp::threecpp`，渲染使用 `threecpp::vulkan`，公共入口为 `src/Three.h`。
+SDK 非标准安装时显式传入 `-DTHREECPP_VULKAN_INCLUDE_DIR=<include>`、`-DTHREECPP_GLSLANG_VALIDATOR=<exe>`。原生 ESSL 编译器默认启用，依赖按固定版本和 SHA256 获取；离线构建可使用 `-DTHREECPP_ESSL_ARCHIVE_DIR=<archive directory>`。显式关闭 `THREECPP_NATIVE_ESSL` 后，仅保留旧 typed Vulkan 入口，源 GLSL 渲染入口会明确报错。CPU 开发可设置 `-DTHREECPP_BUILD_VULKAN=OFF`（此配置仍支持 CMake 3.20+）。消费库使用 `threecpp::threecpp`，渲染使用 `threecpp::vulkan`，公共入口为 `src/Three.h`。 扩展库使用锁定的 meshoptimizer v1.1。离线构建可通过 `-DTHREECPP_MESHOPTIMIZER_ARCHIVE=<archive>` 指定源码归档。
 
 已移植 addons 默认构建为 `threecpp::addons`，通过对应头文件显式使用，例如 `#include "helpers/VertexNormalsHelper.h"`；不加入 `Three.Core.h`。当前包含 VertexNormalsHelper 与 VertexTangentsHelper，CPU 几何更新已有差分验证，线段 GPU 绘制仍待实现。只消费核心库可设置 `-DTHREECPP_BUILD_ADDONS=OFF`。
 

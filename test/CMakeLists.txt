@@ -1387,6 +1387,13 @@ if(THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)
         "${THREEJS_SOURCE_DIR}" "$<TARGET_FILE:ThreeJsASTParityProbe>")
 endif()
 if(THREECPP_BUILD_ADDONS)
+    add_executable(ThreeJsSimplifyModifierParityProbe unit/utils/parity/SimplifyModifierParityProbe.cpp)
+    target_link_libraries(ThreeJsSimplifyModifierParityProbe PRIVATE threecpp::addons)
+    if(THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)
+        add_test(NAME threecpp.threejs-simplify-modifier-parity
+            COMMAND "${THREECPP_NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/unit/utils/parity/compare-simplify-modifier.mjs"
+            "${THREEJS_SOURCE_DIR}" "$<TARGET_FILE:ThreeJsSimplifyModifierParityProbe>")
+    endif()
     add_executable(ThreeJsTessellateModifierParityProbe unit/utils/parity/TessellateModifierParityProbe.cpp)
     target_link_libraries(ThreeJsTessellateModifierParityProbe PRIVATE threecpp::addons)
     if(THREECPP_NODE_EXECUTABLE AND THREEJS_SOURCE_DIR)

@@ -43,6 +43,16 @@
       "purpose": "Native XML parsing for MaterialX element trees"
     },
     {
+      "name": "meshoptimizer",
+      "revision": "v1.1",
+      "source": "https://codeload.github.com/zeux/meshoptimizer/tar.gz/refs/tags/v1.1",
+      "sourceSHA256": "b787011f81b4b3069c2f9065b7c191efdd4189a49be32ba5282dd5579f05261a",
+      "implementation": "cmake/Meshoptimizer.cmake",
+      "license": "licenses/meshoptimizer/LICENSE.md",
+      "licenseSHA256": "f03037ca7bad1e3eb7f4a63fa6084a8baabd5ba30d3c239a9a7f35705d873e26",
+      "purpose": "Native mesh simplification and vertex fetch remapping for SimplifyModifier"
+    },
+    {
       "name": "Khronos OpenXR SDK headers",
       "revision": "release-1.1.53, 75c53b6e853dc12c7b3c771edc9c9c841b15faaa",
       "source": "https://github.com/KhronosGroup/OpenXR-SDK/tree/75c53b6e853dc12c7b3c771edc9c9c841b15faaa/include/openxr",

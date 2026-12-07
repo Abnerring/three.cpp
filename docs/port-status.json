@@ -45,6 +45,16 @@
         "purpose": "Native XML parsing for MaterialX element trees"
       },
       {
+        "name": "meshoptimizer",
+        "revision": "v1.1",
+        "source": "https://codeload.github.com/zeux/meshoptimizer/tar.gz/refs/tags/v1.1",
+        "sourceSHA256": "b787011f81b4b3069c2f9065b7c191efdd4189a49be32ba5282dd5579f05261a",
+        "implementation": "cmake/Meshoptimizer.cmake",
+        "license": "licenses/meshoptimizer/LICENSE.md",
+        "licenseSHA256": "f03037ca7bad1e3eb7f4a63fa6084a8baabd5ba30d3c239a9a7f35705d873e26",
+        "purpose": "Native mesh simplification and vertex fetch remapping for SimplifyModifier"
+      },
+      {
         "name": "Khronos OpenXR SDK headers",
         "revision": "release-1.1.53, 75c53b6e853dc12c7b3c771edc9c9c841b15faaa",
         "source": "https://github.com/KhronosGroup/OpenXR-SDK/tree/75c53b6e853dc12c7b3c771edc9c9c841b15faaa/include/openxr",
@@ -256,9 +266,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 698,
+    "partial-unverified": 699,
     "vulkan-port-pending": 290,
-    "missing": 243,
+    "missing": 242,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -272,8 +282,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 243,
-        "partial-unverified": 233,
+        "missing": 242,
+        "partial-unverified": 234,
         "dependency-unverified": 20
       }
     }
@@ -570,7 +580,7 @@
       "path": "examples/jsm/modifiers",
       "upstreamFiles": 5,
       "moduleCount": 5,
-      "modulesWithCppFiles": 1,
+      "modulesWithCppFiles": 2,
       "verifiedComplete": 0
     },
     {
@@ -30199,11 +30209,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "43407dfbae2ecc926f67b579ee85fb919aded3acc487dc4fbdf57d0d0c972787",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/modifiers/SimplifyModifier.h",
+      "implementation": "examples/jsm/modifiers/SimplifyModifier.cpp",
       "expectedHeader": "examples/jsm/modifiers/SimplifyModifier.h",
       "expectedImplementation": "examples/jsm/modifiers/SimplifyModifier.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {

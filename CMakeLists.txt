@@ -593,6 +593,8 @@ endif()
 if(THREECPP_BUILD_ADDONS)
     include(cmake/MaterialXXml.cmake)
     threecpp_add_materialx_xml()
+    include(cmake/Meshoptimizer.cmake)
+    threecpp_add_meshoptimizer()
     add_library(threecpp_addons
         examples/jsm/loaders/3DMLoader.cpp
         examples/jsm/loaders/3MFLoader.cpp
@@ -721,6 +723,7 @@ if(THREECPP_BUILD_ADDONS)
     examples/jsm/exporters/STLExporter.cpp
     examples/jsm/exporters/OBJExporter.cpp
     examples/jsm/utils/GeometryCompressionUtils.cpp
+    examples/jsm/modifiers/SimplifyModifier.cpp
     examples/jsm/modifiers/TessellateModifier.cpp
     examples/jsm/utils/SceneUtils.cpp
         examples/jsm/capabilities/WebGL.cpp
@@ -827,7 +830,9 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/shaders/VignetteShader.cpp
         examples/jsm/shaders/WaterRefractionShader.cpp)
     add_library(threecpp::addons ALIAS threecpp_addons)
-    target_link_libraries(threecpp_addons PUBLIC threecpp::threecpp threecpp_materialx_parser)
+    target_link_libraries(threecpp_addons
+        PUBLIC threecpp::threecpp threecpp_materialx_parser
+        PRIVATE meshoptimizer)
     target_include_directories(threecpp_addons PUBLIC
         "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/examples/jsm>")
     if(MSVC)

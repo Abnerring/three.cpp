@@ -1,3 +1,7 @@
+# 2026-12-08 SimplifyModifier 与扩展工作量
+
+`examples/jsm/modifiers/SimplifyModifier` 使用锁定的 meshoptimizer v1.1 实现简化和顶点重映射，保留固定版非索引几何焊接、支持的属性和托管入口的异步行为。源码和许可证按 SHA-256 锁定，离线构建可指定本地归档。固定版差分的 39 个场景在两个入口全部通过，扩展单测与进度审计均通过。476 个自有扩展中尚缺 242 个对应文件。两种估算和范围见 `docs/NEXT-STEPS.md`。
+
 # 2026-12-08 STL 导出行为对齐
 
 STLExporter 在世界矩阵变换前应用骨骼变换，按固定版规则计算 ASCII 与二进制输出，并保留不完整几何和 Float32 溢出的上游行为。完整扩展单测和 STL、OBJ、TessellateModifier 固定版差分均通过。
