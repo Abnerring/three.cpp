@@ -12,6 +12,7 @@ struct NativeControlsInput::State {
     std::array<std::string,3> touch;
     std::array<std::string,3> cursors;
     std::unordered_set<double> capturedPointers;
+    bool surfaceFocusRequested = false;
     PointerEvent lastMouse;
     std::array<JSWeakValue,3> targets;
 };
@@ -167,6 +168,11 @@ JSValue boundingRect(const JSValue& self, const Args&, const Args&) {
     return rect;
 }
 
+JSValue focusSurface(const JSValue& self, const Args&, const Args&) {
+    targetState(self)->input->surfaceFocusRequested = true;
+    return {};
+}
+
 JSValue pointerCapture(const JSValue& self, const Args& args, const Args& captures) {
     const auto state = targetState(self);
     const auto pointer = argument(args, 0).toNumber();
@@ -239,6 +245,7 @@ JSValue NativeControlsInput::target(Target which) const {
         d.enumerable = d.configurable = true;
         result.defineProperty("ownerDocument", d);
         own(result, "getRootNode", JSValue::function(ownerDocument, {}, "getRootNode", 0));
+        own(result, "focus", JSValue::function(focusSurface, {}, "focus", 0));
         own(result, "getBoundingClientRect", JSValue::function(boundingRect, {}, "getBoundingClientRect", 0));
         for (const auto* key : {"setPointerCapture", "releasePointerCapture", "hasPointerCapture"}) {
             own(result, key, JSValue::function(pointerCapture, {key}, key, 1));
@@ -263,6 +270,7 @@ void NativeControlsInput::setSurfaceBounds(double left,double top,double width,d
 std::string NativeControlsInput::touchAction(Target which) const { return state_->touch.at(static_cast<unsigned>(which)); }
 std::string NativeControlsInput::cursor(Target which) const { return state_->cursors.at(static_cast<unsigned>(which)); }
 bool NativeControlsInput::hasPointerCapture(int pointerId) const { return state_->capturedPointers.contains(pointerId); }
+bool NativeControlsInput::takeSurfaceFocusRequest() { return std::exchange(state_->surfaceFocusRequested, false); }
 
 bool NativeControlsInput::dispatch(Target which, const std::string& type, JSValue event) const {
     return dispatchEvent(std::array{target(which)}, type, std::move(event));

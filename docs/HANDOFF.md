@@ -1,3 +1,7 @@
+# 2026-12-08 原生 FirstPersonControls
+
+第一人称控制器已接入两类 C++ 相机。固定版差分各通过 6 个场景、112 个操作，Windows 上 11 个控制器和宿主测试通过。自有扩展还缺 233 个对应 C++ 文件。详见 `docs/VALIDATION.md` 和 `docs/NEXT-STEPS.md`。
+
 # 2026-12-08 现代 Vulkan 显式二维深度纹理首用
 
 显式 `DepthTexture` 可在写入前作为二维纹理采样。固定版 WebGPU 和 Windows Vulkan 验证覆盖清零、缓存、版本、释放、附件写入与比较采样。已初始化附件的版本更新与提交时序仍待移植。范围见 `docs/VALIDATION.md`。

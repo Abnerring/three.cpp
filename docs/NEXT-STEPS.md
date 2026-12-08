@@ -5,23 +5,23 @@
 
 ## 1. 总进度（2026-12-08 固定版本审计）
 
-上游固定为 `11738a9d55e502fb484cefffcea3a66dc44e9fe9`（187dev）。`port-audit.mjs --check` 已核对 `src` 和 `examples/jsm` 下的 1,251 个 JS 模块。Acorn 8.19.0 的 AST 解析错误为 0。**476 个自有扩展中，还有 234 个没有同路径的 C++ 文件，约占一半。** 已有对应文件、仍待完整行为验收的普通源码和扩展合计 707 个。
+上游固定为 `11738a9d55e502fb484cefffcea3a66dc44e9fe9`（187dev）。`port-audit.mjs --check` 已核对 `src` 和 `examples/jsm` 下的 1,251 个 JS 模块。Acorn 8.19.0 的 AST 解析错误为 0。**476 个自有扩展中，还有 233 个没有同路径的 C++ 文件，约占一半。** 已有对应文件、仍待完整行为验收的普通源码和扩展合计 708 个。
 
 | 范围 | 上游 JS 模块 | 缺对应文件 | 有对应文件，待行为验收 | 单独跟踪 |
 |---|---:|---:|---:|---|
 | `src` | 755 | 0（非渲染器） | 465 | 290 个渲染器模块 |
-| `examples/jsm` | 496 | 234 | 242 | 20 个第三方依赖模块 |
+| `examples/jsm` | 496 | 233 | 243 | 20 个第三方依赖模块 |
 
 审计把全部 290 个 `src/renderers` 模块列为 `vulkan-port-pending`。其中 212 个已有同路径 C++ 文件，78 个未发现同路径文件，部分功能由共享 Vulkan 后端承担。20 个 `examples/jsm/libs` 模块单独接受依赖验收。文件清单衡量的是源码对应关系，公开 API、差分、GPU 实测和平台验收的覆盖范围见 `docs/VALIDATION.md`。
 
-2026-11-06 的 `a25f6376` 与本轮清单中的 1,251 个源码路径及其 SHA-256 逐项相同。按这份固定清单检查 Git 文件树，11 月 6 日缺 322 个自有扩展，12 月 3 日移植 MaterialX 文档和归档后（`8b632ab8`）缺 268 个，移植 `DotScreenNode` 后（`4f046c96`）缺 267 个，移植 `RGBShiftNode` 后缺 266 个，补入 `SobelOperatorNode` 后降至 265 个，补入 `SharpenNode` 后降至 264 个，补入 capabilities 后降至 255 个，补入 DynamicLightsNode 和 LightProbeGridNode 后降至 253 个，补入 `ClusteredLightsNode` 与 `RNoise` 后降至 251 个，补入 `Bayer` 与 `SpecularHelpers` 后降至 249 个，新增 `ClusteredLighting` 后还缺 248 个，补入 `DynamicLighting`、`depthAwareBlend` 与 `GeometryCompressionUtils` 后降至 245 个，12 月 8 日补入 `depthAwareBlur` 和 `TessellateModifier` 后降至 243 个，随后补入 `SimplifyModifier` 后降至 242 个，补入 `OrbitControls` 后降至 241 个，补入 `MapControls` 后降至 240 个，补入 `radialBlur` 后降至 239 个，补入 `ChromaticAberrationNode` 后降至 238 个，补入 `TransitionNode` 后降至 237 个，补入 `FilmNode` 后降至 236 个，补入 `CRT` 后降至 235 个，补入 `Lut3DNode` 后降至 234 个。现有缺口集中在 `inspector`（41 个）、`tsl`（34 个）、`generators` 和 `misc`（各 15 个）。
+2026-11-06 的 `a25f6376` 与本轮清单中的 1,251 个源码路径及其 SHA-256 逐项相同。按这份固定清单检查 Git 文件树，11 月 6 日缺 322 个自有扩展，12 月 3 日移植 MaterialX 文档和归档后（`8b632ab8`）缺 268 个，移植 `DotScreenNode` 后（`4f046c96`）缺 267 个，移植 `RGBShiftNode` 后缺 266 个，补入 `SobelOperatorNode` 后降至 265 个，补入 `SharpenNode` 后降至 264 个，补入 capabilities 后降至 255 个，补入 DynamicLightsNode 和 LightProbeGridNode 后降至 253 个，补入 `ClusteredLightsNode` 与 `RNoise` 后降至 251 个，补入 `Bayer` 与 `SpecularHelpers` 后降至 249 个，新增 `ClusteredLighting` 后还缺 248 个，补入 `DynamicLighting`、`depthAwareBlend` 与 `GeometryCompressionUtils` 后降至 245 个，12 月 8 日补入 `depthAwareBlur` 和 `TessellateModifier` 后降至 243 个，随后补入 `SimplifyModifier` 后降至 242 个，补入 `OrbitControls` 后降至 241 个，补入 `MapControls` 后降至 240 个，补入 `radialBlur` 后降至 239 个，补入 `ChromaticAberrationNode` 后降至 238 个，补入 `TransitionNode` 后降至 237 个，补入 `FilmNode` 后降至 236 个，补入 `CRT` 后降至 235 个，补入 `Lut3DNode` 后降至 234 个，补入 `FirstPersonControls` 后降至 233 个。现有缺口集中在 `inspector`（41 个）、`tsl`（34 个）、`generators` 和 `misc`（各 15 个）。
 
 | 自有扩展 | 模块数 | 上游总行数（含注释和空行） | 每模块中位行数 | ≤100 行 | 101–300 行 | 301–1,000 行 | >1,000 行 |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| 11 月 6 日以来新增对应文件 | 88 | 22,018 | 137 | 26 | 43 | 17 | 2 |
-| 当前仍缺对应文件 | 234 | 121,014 | 339.5 | 30 | 74 | 102 | 28 |
+| 11 月 6 日以来新增对应文件 | 89 | 22,530 | 138 | 26 | 43 | 18 | 2 |
+| 当前仍缺对应文件 | 233 | 120,502 | 337 | 30 | 74 | 101 | 28 |
 
-**只估补齐扩展文件**。如果延续 2026 年 11 月 6 日至 12 月 8 日这 32 个日历天的提交速度，按新增模块数外推约需 **85 天**（32 × 234 ÷ 88），按同期覆盖的上游行数外推约需 **176 天**（32 × 121,014 ÷ 22,018）。剩余模块中有 28 个超过 1,000 行，同期补入了 2 个。Git 提交日期无法换算实际投入人时。整体验收还包括已有模块的行为、两条 Vulkan 渲染路径及三平台实测，目前缺少推算全项目完工日期的依据。固定版另有 99 个编辑器 JS 文件（editor/js 下排除 libs）、610 个顶层示例 HTML 文件（排除 index.html）。编辑器功能和示例验收也在上述 1,251 个模块的统计范围之外。
+**只估补齐扩展文件**。如果延续 2026 年 11 月 6 日至 12 月 8 日这 32 个日历天的提交速度，按新增模块数外推约需 **84 天**（32 × 233 ÷ 89），按同期覆盖的上游行数外推约需 **171 天**（32 × 120,502 ÷ 22,530）。剩余模块中有 28 个超过 1,000 行，同期补入了 2 个。Git 提交日期无法换算实际投入人时。整体验收还包括已有模块的行为、两条 Vulkan 渲染路径及三平台实测，目前缺少推算全项目完工日期的依据。固定版另有 99 个编辑器 JS 文件（editor/js 下排除 libs）、610 个顶层示例 HTML 文件（排除 index.html）。编辑器功能和示例验收也在上述 1,251 个模块的统计范围之外。
 
 ## 2. 一轮标准工作流
 
@@ -57,7 +57,7 @@
 3. **普通 src 的行为验收与宿主缺口** — ObjectLoader、NodeObjectLoader、BufferGeometryLoader 已有原生动态管线；canonical curves/extras 已采用源码算法。继续 URL 图像/异步、typed facade、未覆盖的 managed 资源与宿主路径验收。所有模块仍须按完整行为验收，不能以存在文件或选中测试通过宣告完成。
 4. **扩展与宿主适配** — MaterialX 的资源回调、告警和归档 URL 撤销已通过 9 个场景。通过公开 `MaterialXLoader.loadAsync()` 加载归档并释放后，Windows Vulkan 已验证两条纹理路径。注册 `HDRLoader` 的路径匹配四象限方向、中心双线性采样 RGB（113, 170, 28）和背景。默认 `ImageBitmapLoader` 解码 RGBA PNG 和 JPEG 的路径通过了 24 个像素检查，覆盖颜色、方向、PNG 半透明、JPEG 不透明和 sRGB 转线性。材质透明度和环境光也已通过像素测试。带 JPEG 底色和 PNG 法线贴图的物理材质已通过 Windows Vulkan 的 36 处方向光像素对照，涵盖侧光移位和背光。无切线几何体的 MaterialX 光照已另行与固定版对照。普通 TSL 法线贴图已验证原始、镜像、缩放和重合 UV，WGSL 的纵向导数已修正。
 
-   TSL 显示扩展的 52 个差分场景已通过。固定版 `DotScreenNode` 的 4 个场景匹配 278 个图对象，`RGBShiftNode` 的 7 个场景匹配 279 个图对象。Windows Vulkan 在同步验证下通过了 DotScreen 的 7 处像素检查和 RGBShift 的 9 处像素检查，后者覆盖水平与垂直偏移、边界、自定义 UV、零偏移和中心 alpha。`SobelOperatorNode` 的 6 个差分场景和 10 处 Windows Vulkan 像素对照已通过，覆盖边缘、平坦区和跨帧改变纹理尺寸。`SharpenNode` 的 5 个差分场景和 10 处 Windows Vulkan 像素对照已通过，覆盖锐化强度、降噪、中心透明度与嵌套渲染目标恢复。径向模糊的 5 个差分场景和 12 组 Vulkan 像素对照已通过，覆盖默认参数、自定义中心及权重、透明像素的预乘处理。固定版的 TSL 扩展中，仍有 35 个缺对应文件。
+   TSL 显示扩展的 52 个差分场景已通过。固定版 `DotScreenNode` 的 4 个场景匹配 278 个图对象，`RGBShiftNode` 的 7 个场景匹配 279 个图对象。Windows Vulkan 在同步验证下通过了 DotScreen 的 7 处像素检查和 RGBShift 的 9 处像素检查，后者覆盖水平与垂直偏移、边界、自定义 UV、零偏移和中心 alpha。`SobelOperatorNode` 的 6 个差分场景和 10 处 Windows Vulkan 像素对照已通过，覆盖边缘、平坦区和跨帧改变纹理尺寸。`SharpenNode` 的 5 个差分场景和 10 处 Windows Vulkan 像素对照已通过，覆盖锐化强度、降噪、中心透明度与嵌套渲染目标恢复。径向模糊的 5 个差分场景和 12 组 Vulkan 像素对照已通过，覆盖默认参数、自定义中心及权重、透明像素的预乘处理。固定版的 TSL 扩展中，仍有 34 个缺对应文件。
 5. **跨平台验收** — 先在 Linux 和 macOS 复跑 Windows 已有读回基准的传统后处理和现代节点材质用例，并记录设备、驱动、像素差异和验证层结果。OpenXR 另需真实运行时和头显。各轮用例和断言数以 `docs/VALIDATION.md` 中相应日期和目标的记录为准。
 
 ## 6. 近期已完成（避免重复劳动）

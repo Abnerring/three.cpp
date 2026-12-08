@@ -172,8 +172,9 @@ MouseButton mouseButton(UINT message, WPARAM keys) {
     return {};
 }
 
-void syncMouseCapture(const NativeControlsInput& input, HWND window, bool hadCapture) {
+void syncMouseWindowState(NativeControlsInput& input, HWND window, bool hadCapture) {
     if (!window) return;
+    if (input.takeSurfaceFocusRequest() && GetFocus() != window) SetFocus(window);
     const HWND capturedWindow = GetCapture();
     if (input.hasPointerCapture()) {
         if (capturedWindow != window) SetCapture(window);
@@ -209,10 +210,10 @@ void forwardMousePointer(NativeControlsInput& input, HWND window, UINT message, 
             }
         }
     } catch (...) {
-        syncMouseCapture(input, window, hadCapture);
+        syncMouseWindowState(input, window, hadCapture);
         throw;
     }
-    syncMouseCapture(input, window, hadCapture);
+    syncMouseWindowState(input, window, hadCapture);
 }
 
 void forwardMouseWheel(NativeControlsInput& input, HWND window, WPARAM keys, LPARAM detail) {

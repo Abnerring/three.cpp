@@ -42,6 +42,8 @@ class NativeControlsInput {
     std::string touchAction(Target which = Target::Surface) const;
     std::string cursor(Target which = Target::Surface) const;
     bool hasPointerCapture(int pointerId = 1) const;
+    // Consume a focus() request from the controls surface at the window boundary.
+    bool takeSurfaceFocusRequest();
 
     // Synchronous delivery to the explicit target. Callback exceptions propagate
     // to the caller and must be handled at the window procedure boundary.
