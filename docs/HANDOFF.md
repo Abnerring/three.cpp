@@ -1,3 +1,9 @@
+# 2026-12-08 现代 Vulkan 已使用的显式二维深度附件
+
+更新已绑定的深度纹理后，保留旧 framebuffer 背后的 Vulkan 资源。使用已失效视图的提交保留目标颜色。新纹理采样、回调顺序、首次 pass 和目标重建均有像素回归。`samples` 在 `0` 和 `1` 之间切换会重建视图，两者归一到同一纹理采样数，所以保留图像和纹理版本。当前覆盖尺寸匹配、单层、单采样和单 mip 的二维附件。
+
+8 组固定版 WebGPU 对照位于 `D:/Temp/surui/threecpp-vulkan-initialized-depth-11738a-20261208-renderer-gap/webgpu-oracle/result.json`。采样数双向切换后的清除和绘制共 4 组对照位于 `D:/Temp/surui/threecpp-webgpu-depth-raw-samples-11738a-2e49f649/result.json`。对应的初始化深度、未使用的深度和未使用的颜色目标 Vulkan 专项在 `D:/Temp/surui/threecpp-combine-array-lut-depth-2eafa951a624` 通过 Khronos 同步验证。
+
 # 2026-12-08 LUTCubeLoader 与类型化 Data3DTexture
 
 修正 `.cube` 解析的字节与浮点转换和分行规则。用加载器返回的 C++ `Data3DTexture` 直接构建 TSL LUT，纹理对象、source 和像素视图在上传过程中保持身份。32 组固定版 three.js `11738a9d55e50` 解析差分、合并后的 5 个 CPU 用例和 Windows Vulkan 的显示扩展、三维及二维数组专项均通过。GPU 验证开启 Khronos 同步检查。

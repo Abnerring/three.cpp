@@ -3840,6 +3840,167 @@ void runSharedTextureVersionUpdate(bool validation) {
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }
 
+void runInitializedDepthTexture(bool validation) {
+    WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
+    renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
+    await(renderer.init());
+    const auto& backend = renderer.vulkanBackend();
+    require(!validation || backend.getInfo().validationEnabled, "Khronos validation is inactive");
+
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+    call(camera.get("position"), "set", {0, 0, 3});
+    auto outputOptions = JSValue::object();
+    outputOptions.set("depthBuffer", false);
+    const auto output = nativeRenderTargetConstructor().construct({16, 12, outputOptions});
+    const auto tsl = nativeTSLBase();
+    auto solidMaterial = nativeMeshBasicNodeMaterialConstructor().construct();
+    solidMaterial.set("depthTest", false);
+    solidMaterial.set("depthWrite", false);
+    solidMaterial.set("fragmentNode", tsl.get("vec4").call({}, {1, 0, 1, 1}));
+    auto solid = textureScene(solidMaterial);
+    auto state = JSValue::object();
+    state.set("submissions", 0);
+    state.set("afterRender", 0);
+    state.set("updates", 0);
+    const auto increment = +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+        auto count = captures[0];
+        const auto key = captures[1];
+        count.set(key, count.get(key).toNumber() + 1);
+        return {};
+    };
+    solid.set("onAfterRender", JSValue::function(increment, {state, "afterRender"}));
+    const auto makeDepthScene = [&](const JSValue& depth) {
+        const auto sample = nativeTextureNodeBinding("texture").call({}, {depth, tsl.get("vec2").call({}, {.5})});
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        material.set("fragmentNode", tsl.get("vec4").call({}, {tsl.get("vec3").call({}, {sample}), 1}));
+        return textureScene(material);
+    };
+    const auto expectPixel = [&](const JSValue& target, RGB expected, const char* message) {
+        const auto bytes = await(renderer.readRenderTargetPixelsAsync(target, 1, 1, 1, 1));
+        require(bytes.get("length").strictEquals(4), "Unexpected initialized depth readback length");
+        const auto r = bytes.get("0").toNumber();
+        const auto g = bytes.get("1").toNumber();
+        const auto b = bytes.get("2").toNumber();
+        if (std::abs(r - expected[0]) > 1 || std::abs(g - expected[1]) > 1 ||
+            std::abs(b - expected[2]) > 1 || !bytes.get("3").strictEquals(255))
+            throw std::runtime_error(std::string(message) + ": got RGB " + std::to_string(r) + "," +
+                                     std::to_string(g) + "," + std::to_string(b));
+    };
+    const auto expectDepth = [&](const JSValue& scene, std::uint8_t value, const char* message) {
+        renderer.setRenderTarget(output);
+        renderer.render(scene, camera);
+        expectPixel(output, {value, value, value}, message);
+    };
+    const auto clearOwner = [&](const JSValue& target, double value, int color) {
+        renderer.setRenderTarget(target);
+        renderer.setClearDepth(value);
+        call(renderer.object(), "setClearColor", {color, 1});
+        renderer.clear();
+    };
+    const auto renderOwner = [&](const JSValue& target, double value) {
+        renderer.setRenderTarget(target);
+        renderer.setClearDepth(value);
+        renderer.render(solid, camera);
+    };
+
+    const auto previousConsole = ThreeUtils::getConsoleFunction();
+    ThreeUtils::setConsoleFunction(JSValue::function(+[](const JSValue&, const Args& args, const Args& captures) -> JSValue {
+        if (args.size() >= 2 && args[0].strictEquals("error") &&
+            args[1].toString().find("Destroyed depth texture used in a render target submission") != std::string::npos) {
+            auto counts = captures[0];
+            counts.set("submissions", counts.get("submissions").toNumber() + 1);
+        }
+        return {};
+    }, {state}));
+    try {
+        enum class UpdatedBy { Sample, Clear, Render };
+        for (const auto updatedBy : {UpdatedBy::Sample, UpdatedBy::Clear, UpdatedBy::Render}) {
+            auto depth = nativeDepthTextureConstructor().construct({5, 6, FloatType});
+            auto options = JSValue::object();
+            options.set("depthTexture", depth);
+            const auto target = nativeRenderTargetConstructor().construct({5, 6, options});
+            const auto scene = makeDepthScene(depth);
+            call(depth, "addUpdateRange", {0, 1});
+            const auto ranges = depth.get("updateRanges");
+            depth.set("onUpdate", JSValue::function(increment, {state, "updates"}));
+            const auto baseline = state.get("submissions").toNumber();
+            const bool clearedFirst = updatedBy == UpdatedBy::Sample;
+            if (clearedFirst) clearOwner(target, .75, 0xff0000);
+            else renderOwner(target, .75);
+            const RGB previousColor = clearedFirst ? RGB{255, 0, 0} : RGB{255, 0, 255};
+            expectPixel(target, previousColor, "First pass wrote the owner's color");
+            expectDepth(scene, 191, "The initial attachment and sampled depth share their contents");
+            depth.set("needsUpdate", true);
+            if (updatedBy == UpdatedBy::Clear) clearOwner(target, .25, 0x00ff00);
+            if (updatedBy == UpdatedBy::Render) renderOwner(target, .25);
+            expectDepth(scene, 0, "The updated depth texture samples a new zero-initialized image");
+            require(state.get("submissions").strictEquals(baseline + (clearedFirst ? 0 : 1)),
+                    "Only a target submission using the old view is rejected");
+            clearOwner(target, .5, 0x00ff00);
+            const auto afterRender = state.get("afterRender").toNumber();
+            renderOwner(target, .625);
+            require(state.get("afterRender").strictEquals(afterRender + 1),
+                    "A rejected GPU submission still runs the render callbacks");
+            require(state.get("submissions").strictEquals(baseline + (clearedFirst ? 2 : 3)),
+                    "Clear and render both reject the destroyed cached attachment view");
+            expectPixel(target, previousColor, "Rejected submissions preserve the previous target color");
+            expectDepth(scene, 0, "Reusing a stale attachment cannot write to the replacement depth image");
+            require(state.get("updates").strictEquals(0) && depth.get("updateRanges").strictEquals(ranges) &&
+                    ranges.get("length").strictEquals(1), "Depth reallocation leaves texel upload callbacks and ranges alone");
+            const auto rejected = state.get("submissions").toNumber();
+            if (clearedFirst) call(target, "dispose");
+            else call(target, "setSize", {9, 7});
+            clearOwner(target, .875, 0x0000ff);
+            expectPixel(target, {0, 0, 255}, "A recreated target writes its color again");
+            expectDepth(scene, 223, "The recreated target writes the current depth image");
+            require(state.get("submissions").strictEquals(rejected), "Target recreation clears the stale attachment view");
+        }
+
+        auto depth = nativeDepthTextureConstructor().construct({5, 6, FloatType});
+        auto options = JSValue::object();
+        options.set("depthTexture", depth);
+        const auto target = nativeRenderTargetConstructor().construct({5, 6, options});
+        const auto scene = makeDepthScene(depth);
+        const auto baseline = state.get("submissions").toNumber();
+        renderer.initRenderTarget(target);
+        expectDepth(scene, 0, "Target allocation alone provides a zero-initialized depth image");
+        depth.set("needsUpdate", true);
+        clearOwner(target, .25, 0x00ff00);
+        expectPixel(target, {0, 255, 0}, "The first submitted pass after init uses the current attachments");
+        expectDepth(scene, 64, "An update before the first pass does not leave a stale view");
+        require(state.get("submissions").strictEquals(baseline), "initRenderTarget does not cache a depth attachment view");
+
+        for (const auto samples : {0, 1}) {
+            auto depth = nativeDepthTextureConstructor().construct({5, 6, FloatType});
+            auto options = JSValue::object();
+            options.set("depthTexture", depth);
+            options.set("samples", samples);
+            auto target = nativeRenderTargetConstructor().construct({5, 6, options});
+            const auto scene = makeDepthScene(depth);
+            clearOwner(target, .75, 0xff0000);
+            depth.set("needsUpdate", true);
+            expectDepth(scene, 0, "Depth version update creates a new image before the sample count change");
+            clearOwner(target, .25, 0x00ff00);
+            expectPixel(target, {255, 0, 0}, "The old depth descriptor rejects clears at the original sample count");
+            const auto rejected = state.get("submissions");
+            const auto colorVersion = target.get("texture").get("version");
+            const auto depthVersion = depth.get("version");
+            target.set("samples", 1 - samples);
+            clearOwner(target, .5, 0x0000ff);
+            expectPixel(target, {0, 0, 255}, "Changing the requested samples takes a fresh depth view");
+            expectDepth(scene, 128, "The refreshed descriptor clears the current depth image");
+            require(state.get("submissions").strictEquals(rejected), "The refreshed descriptor is valid");
+            require(target.get("texture").get("version").strictEquals(colorVersion) && depth.get("version").strictEquals(depthVersion),
+                    "Changing between zero and one requested samples keeps the effective texture sample count");
+        }
+    } catch (...) {
+        ThreeUtils::setConsoleFunction(previousConsole);
+        throw;
+    }
+    ThreeUtils::setConsoleFunction(previousConsole);
+    for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
+}
+
 void runColdDepthTexture(bool validation) {
     WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
     renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
@@ -6368,6 +6529,7 @@ int main(int argc, char** argv) {
         bool dataArrayTexture = false;
         bool textureUpdateReentry = false;
         bool coldDepthTexture = false;
+        bool initializedDepthTexture = false;
         bool coldRenderTargetTexture = false;
         bool sharedTextureVersionUpdate = false;
         bool deferredAutoClear = false;
@@ -6393,6 +6555,7 @@ int main(int argc, char** argv) {
             else if (option == "--data-array-texture") dataArrayTexture = true;
             else if (option == "--texture-update-reentry") textureUpdateReentry = true;
             else if (option == "--cold-depth-texture") coldDepthTexture = true;
+            else if (option == "--initialized-depth-texture") initializedDepthTexture = true;
             else if (option == "--cold-render-target-texture") coldRenderTargetTexture = true;
             else if (option == "--shared-texture-version-update") sharedTextureVersionUpdate = true;
             else if (option == "--deferred-auto-clear") deferredAutoClear = true;
@@ -6460,6 +6623,11 @@ int main(int argc, char** argv) {
         if (sharedTextureVersionUpdate) {
             runSharedTextureVersionUpdate(validation);
             std::cout << "Shared texture version update Vulkan pixels passed\n";
+            return 0;
+        }
+        if (initializedDepthTexture) {
+            runInitializedDepthTexture(validation);
+            std::cout << "Initialized depth texture Vulkan pixels passed\n";
             return 0;
         }
         if (coldDepthTexture) {
@@ -6531,6 +6699,7 @@ int main(int argc, char** argv) {
         runSharedTextureVersionUpdate(validation);
         runTextureUpdateReentry(validation);
         runColdDepthTexture(validation);
+        runInitializedDepthTexture(validation);
         runColdRenderTargetTexture(validation);
         runDeferredAutoClear(validation);
         runNestedSharedVertexAttribute(validation);
