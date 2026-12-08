@@ -54,6 +54,7 @@
 #include "nodes/accessors/UV.h"
 #include "tsl/display/ChromaticAberrationNode.h"
 #include "tsl/display/DotScreenNode.h"
+#include "tsl/display/Lut3DNode.h"
 #include "cameras/PerspectiveCamera.h"
 #include "lights/PointLight.h"
 #include "lighting/ClusteredLighting.h"
@@ -1329,6 +1330,67 @@ void runDisplayAddons(bool validation) {
             expectAberration(aberrated, sample, sample.distorted, "Chromatic aberration of red and blue");
             expectAberration(customAberrated, sample, sample.custom, "Chromatic aberration with custom UV");
         }
+    }
+
+    {
+        auto options = JSValue::object();
+        options.set("colorSpace", LinearSRGBColorSpace);
+        options.set("minFilter", LinearFilter);
+        options.set("magFilter", LinearFilter);
+        options.set("generateMipmaps", false);
+        const auto volume = nativeRenderTarget3DConstructor().construct({2, 2, 2, options});
+        const auto tile = nativePlaneGeometryConstructor().construct({1, 1});
+        for (unsigned z = 0; z < 2; ++z) {
+            const auto seed = nativeSceneConstructor().construct();
+            for (unsigned y = 0; y < 2; ++y) {
+                for (unsigned x = 0; x < 2; ++x) {
+                    // A different color channel varies along each of the three volume axes.
+                    const auto color = vec4.call({}, {(32 + 160 * z) / 255., (16 + 128 * x) / 255.,
+                                                      (64 + 128 * y) / 255., 51. / 255.});
+                    const auto texel = quad(tile, color, x - .4, 0, 0);
+                    texel.get("position").set("y", .5 - y);
+                    texel.get("material").set("blending", NoBlending);
+                    call(seed, "add", {texel});
+                }
+            }
+            renderer.setRenderTarget(volume, z);
+            renderer.render(seed, camera);
+        }
+
+        auto outputOptions = JSValue::object();
+        outputOptions.set("colorSpace", LinearSRGBColorSpace);
+        const auto target = nativeRenderTargetConstructor().construct({size, size, outputOptions});
+        const auto lut = nativeTexture3DNodeBinding("texture3D").call({}, {volume.get("texture")});
+        const auto lut3D = nativeLut3DNodeBinding("lut3D");
+        const auto base = vec4.call({}, {.25, .375, .625, 91. / 255.});
+        const auto corner = vec4.call({}, {1, 0, 1, 73. / 255.});
+        renderer.setRenderTarget(target);
+
+        // WebGPU readback from three.js 11738a9d confirms filtered RGB and unchanged input alpha.
+        struct Sample { JSValue input; double intensity; std::array<int, 4> rgba; const char* label; };
+        const std::array<Sample, 4> samples{{
+            {base, 0, {64, 96, 159, 91}, "3D LUT at zero strength"},
+            {base, .5, {98, 72, 136, 91}, "3D LUT at half strength"},
+            {base, 1, {132, 48, 112, 91}, "3D LUT at full strength"},
+            {corner, 1, {192, 144, 64, 73}, "3D LUT at a volume corner"},
+        }};
+        for (const auto& sample : samples) {
+            auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+            material.set("blending", NoBlending);
+            material.set("fragmentNode", lut3D.call({}, {sample.input, lut, 2, sample.intensity}));
+            renderer.render(textureScene(material), camera);
+            const auto pixels = await(renderer.readRenderTargetPixelsAsync(target, size / 2, size / 2, 1, 1));
+            require(pixels.get("length").strictEquals(4), "Unexpected 3D LUT readback size");
+            for (unsigned channel = 0; channel < sample.rgba.size(); ++channel) {
+                const auto value = pixels.get(JSValue(channel)).toNumber();
+                if (std::abs(value - sample.rgba[channel]) > (channel == 3 ? 0 : 1)) {
+                    throw std::runtime_error(std::string(sample.label) + ", channel " + std::to_string(channel) +
+                                             " expected " + std::to_string(sample.rgba[channel]) + ", got " +
+                                             std::to_string(value));
+                }
+            }
+        }
+        renderer.setRenderTarget(nullptr);
     }
 
     // The top row of the quad samples row 1. The bottom row has no luminance.

@@ -665,6 +665,7 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/tsl/display/CRT.cpp
         examples/jsm/tsl/display/DotScreenNode.cpp
         examples/jsm/tsl/display/FilmNode.cpp
+        examples/jsm/tsl/display/Lut3DNode.cpp
         examples/jsm/tsl/display/RGBShiftNode.cpp
         examples/jsm/tsl/display/SharpenNode.cpp
         examples/jsm/tsl/display/SobelOperatorNode.cpp

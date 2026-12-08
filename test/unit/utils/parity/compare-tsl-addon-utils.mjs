@@ -18,7 +18,7 @@ const { StackNode } = tsl;
 const { getGroundProjectedNormal } = await load('examples/jsm/tsl/utils/GroundedSkybox.js');
 const { RaymarchingBox } = await load('examples/jsm/tsl/utils/Raymarching.js');
 const { softParticles } = await load('examples/jsm/tsl/utils/SoftParticles.js');
-const { Node, Texture, Vector2 } = await load('build/three.webgpu.js');
+const { Data3DTexture, Node, SampleNode, Texture, Vector2 } = await load('build/three.webgpu.js');
 const dots = await load('examples/jsm/tsl/display/DotScreenNode.js');
 assert.deepEqual(Object.keys(dots), ['default', 'dotScreen']);
 const shifts = await load('examples/jsm/tsl/display/RGBShiftNode.js');
@@ -30,6 +30,8 @@ const sharpenModule = await load('examples/jsm/tsl/display/SharpenNode.js');
 assert.deepEqual(Object.keys(sharpenModule), ['default', 'sharpen']);
 const films = await load('examples/jsm/tsl/display/FilmNode.js');
 assert.deepEqual(Object.keys(films), ['default', 'film']);
+const luts = await load('examples/jsm/tsl/display/Lut3DNode.js');
+assert.deepEqual(Object.keys(luts), ['default', 'lut3D']);
 const crt = await load('examples/jsm/tsl/display/CRT.js');
 assert.deepEqual(Object.keys(crt), ['barrelMask', 'barrelUV', 'colorBleeding', 'scanlines', 'vignette']);
 const transitions = await load('examples/jsm/tsl/display/TransitionNode.js');
@@ -398,6 +400,57 @@ function displayEffect(kind, mode) {
     return graph(output, true);
 }
 
+function lut3DEffect(mode) {
+    const {default: Lut3DNode, lut3D} = luts;
+    const base = tsl.vec4(.18, .39, .74, .61);
+    const intensity = tsl.float(.375);
+    const calls = [];
+    const sampled = name => {
+        const texture = new Data3DTexture(null, 4, 4, 4);
+        texture.name = name;
+        const source = tsl.texture3D(texture);
+        return new SampleNode(coord => {
+            calls.push([name, coord]);
+            return source.sample(coord);
+        });
+    };
+    const lut = sampled('lut');
+    const raw = mode === 'raw';
+    const changed = mode === 'changed';
+    const args = [base, lut, 4, raw || mode === 'numeric' ? 0 : intensity];
+    const effect = raw ? new Lut3DNode(...args) : lut3D(...args);
+    const out = {
+        classInfo: [Lut3DNode.type, Lut3DNode.length, lut3D.length, effect.setup.length,
+            effect instanceof Lut3DNode, effect instanceof Node, effect.nodeType],
+        properties: [effect.inputNode, effect.lutNode, effect.size, effect.intensityNode],
+        identity: [effect.inputNode === base, effect.lutNode === lut, effect.intensityNode === intensity]
+    };
+    const reads = [];
+    const values = {};
+    if (changed) {
+        for (const key of ['inputNode', 'lutNode', 'size', 'intensityNode']) {
+            values[key] = effect[key];
+            Object.defineProperty(effect, key, { configurable: true, get() {
+                reads.push(key);
+                return values[key];
+            } });
+        }
+    }
+    const invocation = effect.setup();
+    if (changed) {
+        values.inputNode = tsl.vec4(.62, .23, .48, .19);
+        values.lutNode = sampled('replacement');
+        values.size = tsl.uniform(8);
+        values.intensityNode = tsl.float(.875);
+    }
+    out.invocation = invocation;
+    out.result = stacked(() => invocation.node.shaderNode.jsFunc());
+    out.calls = calls;
+    out.reads = reads;
+    if (changed) out.argumentsAfterSetup = values;
+    return graph(out, true);
+}
+
 function filmEffect(mode) {
     const {default: FilmNode, film} = films;
     const input = tsl.vec4(.18, .39, .74, .61);
@@ -609,6 +662,7 @@ function evaluate({ kind, mode }) {
     case 'sobel': return sobelEffect(mode);
     case 'sharpen': return sharpenEffect(mode);
     case 'film': return filmEffect(mode);
+    case 'lut3D': return lut3DEffect(mode);
     case 'barrelMask': case 'barrelUV': case 'colorBleeding': case 'scanlines': case 'vignette': return crtEffect(kind, mode);
     case 'transition': return transitionEffect(mode);
     case 'circle': case 'motionBlur': case 'lensDirt': case 'hashBlur': case 'boxBlur': case 'radialBlur': return displayEffect(kind, mode);
@@ -632,6 +686,7 @@ const cases = [
     ...['hashBlur', 'boxBlur', 'radialBlur'].flatMap(kind =>
         ['default', 'explicit', 'premultiplied', 'zero', 'converted'].map(mode => ({ kind, mode }))),
     ...['default', 'nodes', 'raw', 'numeric', 'changed'].map(mode => ({kind: 'film', mode})),
+    ...['nodes', 'raw', 'numeric', 'changed'].map(mode => ({kind: 'lut3D', mode})),
     ...['barrelUV', 'scanlines', 'vignette'].flatMap(kind => ['default', 'explicit', 'zero'].map(mode => ({kind, mode}))),
     ...['interior', 'edge', 'outside'].map(mode => ({kind: 'barrelMask', mode})),
     ...['default', 'explicit', 'zero', 'converted', 'pass', 'sample'].map(mode => ({kind: 'colorBleeding', mode})),

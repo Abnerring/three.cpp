@@ -1,3 +1,9 @@
+# 2026-12-08 TSL Lut3DNode
+
+`Lut3DNode` 已接入 `threecpp::addons`，按固定版 three.js `11738a9d55e50` 的坐标换算和插值逻辑实现。91 个 TSL 扩展差分场景通过，其中新增四个场景覆盖构造与工厂、节点和值参数、运行时修改及采样调用顺序。
+
+Windows RelWithDebInfo 构建通过。现代 Vulkan 的 TSL 显示扩展在 Khronos 同步验证下通过。四组 WebGPU 与 Vulkan 像素对照使用 `RenderTarget3D` 的三维线性采样，覆盖零、半、全强度和体积角点。RGB 每通道相差不超过 1，alpha 完全一致。现代 Vulkan 普通 `Data3DTexture` 的上传另行验收。固定上游的 1,251 个模块审计通过。
+
 # 2026-12-08 现代 Vulkan 首次纹理绑定的回调顺序
 
 固定版 three.js `11738a9d55e50` 的 WebGPU 读回显示，首次创建绑定时，纹理的 `onUpdate` 与嵌套绘制先于 uniform 取值。已有绑定先读取 uniform，再处理本轮纹理更新。首次上传回调抛错后，同一个纹理版本可以重试。

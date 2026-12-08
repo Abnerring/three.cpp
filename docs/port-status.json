@@ -266,9 +266,9 @@
     "note": "Accepted port scope is src and examples/jsm, including tracked third-party dependencies. Editor/manual web applications are excluded from native application rewrites. Native host behavior, packaging and all three platforms require separate implementation and verification evidence."
   },
   "counts": {
-    "partial-unverified": 706,
+    "partial-unverified": 707,
     "vulkan-port-pending": 290,
-    "missing": 235,
+    "missing": 234,
     "dependency-unverified": 20
   },
   "scopeCounts": {
@@ -282,8 +282,8 @@
     "examples/jsm": {
       "modules": 496,
       "counts": {
-        "missing": 235,
-        "partial-unverified": 241,
+        "missing": 234,
+        "partial-unverified": 242,
         "dependency-unverified": 20
       }
     }
@@ -650,7 +650,7 @@
       "path": "examples/jsm/tsl/display",
       "upstreamFiles": 49,
       "moduleCount": 49,
-      "modulesWithCppFiles": 18,
+      "modulesWithCppFiles": 19,
       "verifiedComplete": 0
     },
     {
@@ -33924,11 +33924,11 @@
       "scope": "examples/jsm",
       "kind": "addon",
       "upstreamSha256": "0954a472a83f1a301fcc253897f2804c426588fc37841b941250db778287c512",
-      "header": null,
-      "implementation": null,
+      "header": "examples/jsm/tsl/display/Lut3DNode.h",
+      "implementation": "examples/jsm/tsl/display/Lut3DNode.cpp",
       "expectedHeader": "examples/jsm/tsl/display/Lut3DNode.h",
       "expectedImplementation": "examples/jsm/tsl/display/Lut3DNode.cpp",
-      "status": "missing",
+      "status": "partial-unverified",
       "verifiedComplete": false,
       "apiExtraction": "static-only",
       "verification": {

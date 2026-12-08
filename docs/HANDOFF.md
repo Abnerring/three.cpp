@@ -1,3 +1,7 @@
+# 2026-12-08 TSL Lut3DNode
+
+三维 LUT 调色节点已接入 `threecpp::addons`。固定版的 91 个 TSL 扩展差分场景和 Windows Vulkan 同步验证通过。像素回归覆盖 `RenderTarget3D` 的三维线性采样、强度和输入 alpha。自有扩展还缺 234 个对应 C++ 文件。详见 `docs/VALIDATION.md` 和 `docs/NEXT-STEPS.md`。
+
 # 2026-12-08 现代 Vulkan 首次纹理绑定的回调顺序
 
 可缓存的普通绘制在首次绑定时先处理纹理上传，再读取 uniform。后续绘制先读取 uniform。首次 getter 切换目标、嵌套绘制、抛错和重试符合固定版 WebGPU 像素。Windows Vulkan 同步验证的完整节点绘制和相关回归通过。分层和共享绑定的验收范围见 `docs/VALIDATION.md`。

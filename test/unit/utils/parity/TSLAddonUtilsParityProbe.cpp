@@ -3,6 +3,7 @@
 #include "nodes/accessors/Camera.h"
 #include "nodes/accessors/ModelNode.h"
 #include "nodes/accessors/Position.h"
+#include "nodes/accessors/Texture3DNode.h"
 #include "nodes/accessors/TextureNode.h"
 #include "nodes/core/Node.h"
 #include "nodes/core/StackNode.h"
@@ -11,6 +12,7 @@
 #include "nodes/tsl/TSLBase.h"
 #include "nodes/tsl/TSLFunctionRuntime.h"
 #include "nodes/utils/SampleNode.h"
+#include "textures/Data3DTexture.h"
 #include "textures/Texture.h"
 #include "tsl/display/MotionBlur.h"
 #include "tsl/display/DotScreenNode.h"
@@ -25,6 +27,7 @@
 #include "tsl/display/lensDirt.h"
 #include "tsl/display/radialBlur.h"
 #include "tsl/display/FilmNode.h"
+#include "tsl/display/Lut3DNode.h"
 #include "tsl/display/TransitionNode.h"
 #include "tsl/utils/GroundedSkybox.h"
 #include "tsl/utils/Raymarching.h"
@@ -690,6 +693,70 @@ JSValue displayEffect(const std::string& kind, const JSValue& mode) {
     return Graph(true)(out);
 }
 
+JSValue lut3DEffect(const JSValue& mode) {
+    const auto module = nativeLut3DNodeModule();
+    if (module.ownPropertyNames() != std::vector<std::string>{"default", "lut3D"})
+        throw std::runtime_error("Unexpected Lut3DNode exports");
+    const auto ctor = nativeLut3DNodeConstructor();
+    const auto factory = nativeLut3DNodeBinding("lut3D");
+    const auto base = node("vec4", {.18, .39, .74, .61});
+    const auto intensity = node("float", {.375});
+    const auto calls = JSValue::array();
+    const auto sampled = [&](const char* name) {
+        auto texture = nativeData3DTextureConstructor().construct({nullptr, 4, 4, 4});
+        texture.set("name", name);
+        const auto source = nativeTexture3DNodeBinding("texture3D").call({}, {texture});
+        const auto callback = JSValue::function([](const JSValue&, const Args& args, const Args& captures) {
+            auto coord = arg(args, 0);
+            push(captures[0], array({captures[1], coord}));
+            return invoke(captures[2], "sample")({coord});
+        }, {calls, name, source}, "", 1);
+        return nativeSampleNodeConstructor().construct({callback});
+    };
+    const auto lut = sampled("lut");
+    Args args{base, lut, 4, intensity};
+    const bool raw = mode.strictEquals("raw");
+    const bool changed = mode.strictEquals("changed");
+    if (raw || mode.strictEquals("numeric")) args[3] = 0.0;
+    auto effect = raw ? ctor.construct(args) : factory.call({}, args);
+    const auto setup = effect.get("setup");
+    const auto out = JSValue::object();
+    own(out, "classInfo", array({ctor.get("type"), ctor.get("length"), factory.get("length"), setup.get("length"),
+        effect.instanceOf(ctor), effect.instanceOf(nativeNodeConstructor()), effect.get("nodeType")}));
+    own(out, "properties", array({effect.get("inputNode"), effect.get("lutNode"), effect.get("size"), effect.get("intensityNode")}));
+    own(out, "identity", array({effect.get("inputNode").sameValue(base), effect.get("lutNode").sameValue(lut),
+        effect.get("intensityNode").sameValue(intensity)}));
+
+    const auto reads = JSValue::array();
+    auto values = JSValue::object();
+    if (changed) {
+        for (const auto* key : {"inputNode", "lutNode", "size", "intensityNode"}) {
+            own(values, key, effect.get(key));
+            JSPropertyDescriptor desc;
+            desc.configurable = true;
+            desc.getter = JSValue::function([](const JSValue&, const Args&, const Args& captures) {
+                push(captures[0], captures[2]);
+                return captures[1].get(captures[2]);
+            }, {reads, values, key}, "", 0);
+            effect.defineProperty(key, desc);
+        }
+    }
+    const auto invocation = setup.call(effect);
+    if (changed) {
+        values.set("inputNode", node("vec4", {.62, .23, .48, .19}));
+        values.set("lutNode", sampled("replacement"));
+        values.set("size", nativeUniformFactory().call({}, {8}));
+        values.set("intensityNode", node("float", {.875}));
+    }
+    const auto shader = invocation.get("node").get("shaderNode");
+    own(out, "invocation", invocation);
+    own(out, "result", stacked([&] { return invoke(shader, "jsFunc")(); }));
+    own(out, "calls", calls);
+    own(out, "reads", reads);
+    if (changed) own(out, "argumentsAfterSetup", values);
+    return Graph(true)(out);
+}
+
 JSValue filmEffect(const JSValue& mode) {
     const auto module = nativeFilmNodeModule();
     if (module.ownPropertyNames() != std::vector<std::string>{"default", "film"})
@@ -923,6 +990,7 @@ JSValue evaluate(const JSValue& request) {
     if (kind.strictEquals("sobel")) return sobelEffect(mode);
     if (kind.strictEquals("sharpen")) return sharpenEffect(mode);
     if (kind.strictEquals("film")) return filmEffect(mode);
+    if (kind.strictEquals("lut3D")) return lut3DEffect(mode);
     if (kind.strictEquals("barrelMask") || kind.strictEquals("barrelUV") || kind.strictEquals("colorBleeding") ||
         kind.strictEquals("scanlines") || kind.strictEquals("vignette")) return crtEffect(kind.toString(), mode);
     if (kind.strictEquals("transition")) return transitionEffect(mode);
