@@ -1,6 +1,7 @@
 #include "extras/ControlsHost.h"
 #include <array>
 #include <cmath>
+#include <deque>
 #include <span>
 #include <stdexcept>
 #include <thread>
@@ -13,6 +14,8 @@ struct NativeControlsInput::State {
     std::array<std::string,3> cursors;
     std::unordered_set<double> capturedPointers;
     bool surfaceFocusRequested = false;
+    bool pointerLocked = false;
+    std::deque<PointerLockRequest> pointerLockRequests;
     PointerEvent lastMouse;
     std::array<JSWeakValue,3> targets;
 };
@@ -20,6 +23,8 @@ struct NativeControlsBindingRegistry;
 struct NativeControlsInput::BindingOwner {
     JSValue realm;
     std::weak_ptr<BindingOwner> self;
+    std::weak_ptr<State> input;
+    std::shared_ptr<NativeControlsWin32PointerLockState> win32PointerLock;
     std::shared_ptr<NativeControlsBindingRegistry> registry;
     std::thread::id thread;
     bool active=false;
@@ -154,6 +159,34 @@ JSValue ownerDocument(const JSValue& self, const Args&, const Args&) {
     return self.getHostSlot("ownerDocument");
 }
 
+JSValue inputTarget(const std::shared_ptr<NativeControlsInput::State>& state, NativeControlsInput::Target which);
+
+JSValue pointerLockElement(const JSValue& self, const Args&, const Args&) {
+    const auto state = targetState(self)->input;
+    if (!state->pointerLocked) return nullptr;
+    auto element = self.getHostSlot("pointerLockElement");
+    if (element.isUndefined()) {
+        element = inputTarget(state, NativeControlsInput::Target::Surface);
+        auto owner = self;
+        owner.setHostSlot("pointerLockElement", element);
+    }
+    return element;
+}
+
+JSValue requestPointerLock(const JSValue& self, const Args& args, const Args&) {
+    const auto state = targetState(self)->input;
+    const auto options = argument(args, 0);
+    const bool unadjustedMovement = !options.isNull() && !options.isUndefined() &&
+                                    options.get("unadjustedMovement").toBoolean();
+    state->pointerLockRequests.push_back({true, unadjustedMovement});
+    return {};
+}
+
+JSValue exitPointerLock(const JSValue& self, const Args&, const Args&) {
+    targetState(self)->input->pointerLockRequests.push_back({false, false});
+    return {};
+}
+
 JSValue boundingRect(const JSValue& self, const Args&, const Args&) {
     const auto& data = *targetState(self)->input;
     auto rect = JSValue::object();
@@ -217,15 +250,14 @@ void releaseBinding(NativeControlsInput::BindingOwner& owner){
  }
  owner.active=false;owner.realm={};owner.registry.reset();
 }
-}
-NativeControlsInput::BindingOwner::~BindingOwner(){releaseBinding(*this);}
-NativeControlsInput::NativeControlsInput():state_(std::make_shared<State>()),binding_(std::make_shared<BindingOwner>()){binding_->self=binding_;}
-JSValue NativeControlsInput::target(Target which) const {
-    const auto index = static_cast<unsigned>(which);
-    if (index >= state_->targets.size()) throw std::invalid_argument("Unknown native controls target");
-    if (const auto value = state_->targets[index].lock(); value && value->isObject()) return *value;
 
-    auto payload = std::make_shared<TargetState>(TargetState{state_, index});
+JSValue inputTarget(const std::shared_ptr<NativeControlsInput::State>& state, NativeControlsInput::Target which) {
+    using Target = NativeControlsInput::Target;
+    const auto index = static_cast<unsigned>(which);
+    if (index >= state->targets.size()) throw std::invalid_argument("Unknown native controls target");
+    if (const auto value = state->targets[index].lock(); value && value->isObject()) return *value;
+
+    auto payload = std::make_shared<TargetState>(TargetState{state, index});
     auto result = JSValue::hostObject(payload, payload.get(), targetTag);
     auto hooks = std::make_shared<JSHostObjectHooks>();
     hooks->passiveFinalizer = true;
@@ -239,7 +271,7 @@ JSValue NativeControlsInput::target(Target which) const {
         result.defineProperty(key, d);
     }
     if (which == Target::Surface) {
-        result.setHostSlot("ownerDocument", document());
+        result.setHostSlot("ownerDocument", inputTarget(state, Target::Document));
         JSPropertyDescriptor d;
         d.getter = JSValue::function(ownerDocument, {}, "get ownerDocument", 0);
         d.enumerable = d.configurable = true;
@@ -250,8 +282,15 @@ JSValue NativeControlsInput::target(Target which) const {
         for (const auto* key : {"setPointerCapture", "releasePointerCapture", "hasPointerCapture"}) {
             own(result, key, JSValue::function(pointerCapture, {key}, key, 1));
         }
+        own(result, "requestPointerLock", JSValue::function(requestPointerLock, {}, "requestPointerLock", 0));
+    } else if (which == Target::Document) {
+        JSPropertyDescriptor d;
+        d.getter = JSValue::function(pointerLockElement, {}, "get pointerLockElement", 0);
+        d.enumerable = d.configurable = true;
+        result.defineProperty("pointerLockElement", d);
+        own(result, "exitPointerLock", JSValue::function(exitPointerLock, {}, "exitPointerLock", 0));
     }
-    auto stylePayload = std::make_shared<TargetState>(TargetState{state_, index});
+    auto stylePayload = std::make_shared<TargetState>(TargetState{state, index});
     auto style = JSValue::hostObject(stylePayload, stylePayload.get(), styleTag);
     style.setHostHooks(hooks);
     for (const auto* key : {"touchAction", "cursor"}) {
@@ -262,15 +301,65 @@ JSValue NativeControlsInput::target(Target which) const {
         style.defineProperty(key, d);
     }
     own(result, "style", style);
-    state_->targets[index] = JSWeakValue(result);
+    state->targets[index] = JSWeakValue(result);
     return result;
 }
+} // namespace
+
+NativeControlsInput::BindingOwner::~BindingOwner() {
+    if (win32PointerLock) {
+        win32PointerLock.reset();
+        if (const auto state = input.lock()) state->pointerLocked = false;
+    }
+    releaseBinding(*this);
+}
+
+NativeControlsInput::NativeControlsInput()
+    : state_(std::make_shared<State>()), binding_(std::make_shared<BindingOwner>()) {
+    binding_->self = binding_;
+    binding_->input = state_;
+}
+
+JSValue NativeControlsInput::target(Target which) const { return inputTarget(state_, which); }
+
+std::shared_ptr<NativeControlsWin32PointerLockState>& NativeControlsInput::win32PointerLockState() {
+    return binding_->win32PointerLock;
+}
+
 void NativeControlsInput::setWindowSize(double width,double height){state_->width=width;state_->height=height;}
 void NativeControlsInput::setSurfaceBounds(double left,double top,double width,double height){state_->left=left;state_->top=top;state_->surfaceWidth=width;state_->surfaceHeight=height;}
 std::string NativeControlsInput::touchAction(Target which) const { return state_->touch.at(static_cast<unsigned>(which)); }
 std::string NativeControlsInput::cursor(Target which) const { return state_->cursors.at(static_cast<unsigned>(which)); }
 bool NativeControlsInput::hasPointerCapture(int pointerId) const { return state_->capturedPointers.contains(pointerId); }
 bool NativeControlsInput::takeSurfaceFocusRequest() { return std::exchange(state_->surfaceFocusRequested, false); }
+
+std::optional<NativeControlsInput::PointerLockRequest> NativeControlsInput::takePointerLockRequest() {
+    auto& requests = state_->pointerLockRequests;
+    if (requests.empty()) return std::nullopt;
+    const auto request = requests.front();
+    requests.pop_front();
+    return request;
+}
+
+bool NativeControlsInput::hasPointerLock() const { return state_->pointerLocked; }
+
+void NativeControlsInput::setPointerLock(bool locked) const {
+    if (state_->pointerLocked == locked) return;
+    auto owner = document();
+    owner.setHostSlot("pointerLockElement", locked ? surface() : JSValue{});
+    state_->pointerLocked = locked;
+    dispatch(Target::Document, "pointerlockchange");
+}
+
+void NativeControlsInput::pointerLockError() const { dispatch(Target::Document, "pointerlockerror"); }
+
+void NativeControlsInput::relativeMouseMove(double movementX, double movementY) const {
+    if (!state_->pointerLocked) return;
+    auto event = JSValue::object();
+    event.set("movementX", movementX);
+    event.set("movementY", movementY);
+    dispatchFromSurface("mousemove", event);
+}
 
 bool NativeControlsInput::dispatch(Target which, const std::string& type, JSValue event) const {
     return dispatchEvent(std::array{target(which)}, type, std::move(event));

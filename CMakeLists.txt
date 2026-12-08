@@ -959,7 +959,8 @@ if(THREECPP_BUILD_ADDONS)
         examples/jsm/controls/FirstPersonControls.cpp
         examples/jsm/controls/FlyControls.cpp
         examples/jsm/controls/MapControls.cpp
-        examples/jsm/controls/OrbitControls.cpp)
+        examples/jsm/controls/OrbitControls.cpp
+        examples/jsm/controls/PointerLockControls.cpp)
 endif()
 
 # VulkanRenderer.cpp already belongs to threecpp_vulkan.

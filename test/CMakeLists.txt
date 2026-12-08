@@ -3455,7 +3455,7 @@ endif()
 
 # The controls probes link the addons and exercise the native input host.
 if(THREECPP_BUILD_ADDONS)
-    foreach(probe IN ITEMS FirstPersonControls FlyControls OrbitControls MapControls TypedControlsBridge NativeControlsHostOwner)
+    foreach(probe IN ITEMS FirstPersonControls FlyControls OrbitControls MapControls PointerLockControls TypedControlsBridge NativeControlsHostOwner)
         add_executable(ThreeJs${probe}ParityProbe unit/utils/parity/${probe}ParityProbe.cpp)
         target_link_libraries(ThreeJs${probe}ParityProbe PRIVATE threecpp::addons)
     endforeach()
@@ -3466,7 +3466,8 @@ if(THREECPP_BUILD_ADDONS)
         LABELS "native;alignment;addons" ENVIRONMENT "TEMP=D:/Temp/surui;TMP=D:/Temp/surui")
     add_test(NAME threecpp.fly-controls-lifetime COMMAND ThreeJsFlyControlsParityProbe --lifetime)
     add_test(NAME threecpp.first-person-controls-native-host COMMAND ThreeJsFirstPersonControlsParityProbe --native-host)
-    set_tests_properties(threecpp.first-person-controls-native-host PROPERTIES
+    add_test(NAME threecpp.pointer-lock-controls-native-host COMMAND ThreeJsPointerLockControlsParityProbe --native-host)
+    set_tests_properties(threecpp.first-person-controls-native-host threecpp.pointer-lock-controls-native-host PROPERTIES
         LABELS "native;alignment;addons" ENVIRONMENT "TEMP=D:/Temp/surui;TMP=D:/Temp/surui")
     add_test(NAME threecpp.typed-controls-bridge-lifetime COMMAND ThreeJsTypedControlsBridgeParityProbe --lifetime)
     add_test(NAME threecpp.native-controls-host-owner-lifetime COMMAND ThreeJsNativeControlsHostOwnerParityProbe --lifetime)
@@ -3477,10 +3478,11 @@ if(THREECPP_BUILD_ADDONS)
         threecpp_add_alignment_parity(first-person-controls-parity NAMED_UPSTREAM compare-first-person-controls.mjs ThreeJsFirstPersonControlsParityProbe)
         threecpp_add_alignment_parity(orbit-controls-parity NAMED_UPSTREAM compare-orbit-controls.mjs ThreeJsOrbitControlsParityProbe)
         threecpp_add_alignment_parity(map-controls-parity NAMED_UPSTREAM compare-map-controls.mjs ThreeJsMapControlsParityProbe)
+        threecpp_add_alignment_parity(pointer-lock-controls-parity NAMED_UPSTREAM compare-pointer-lock-controls.mjs ThreeJsPointerLockControlsParityProbe)
         threecpp_add_alignment_parity(typed-controls-bridge-parity NAMED_UPSTREAM compare-typed-controls-bridge.mjs ThreeJsTypedControlsBridgeParityProbe)
         threecpp_add_alignment_parity(native-controls-host-owner-parity NAMED_UPSTREAM compare-native-controls-host-owner.mjs ThreeJsNativeControlsHostOwnerParityProbe)
         set_tests_properties(threecpp.first-person-controls-parity threecpp.fly-controls-parity threecpp.orbit-controls-parity threecpp.map-controls-parity threecpp.typed-controls-bridge-parity
-            threecpp.native-controls-host-owner-parity PROPERTIES LABELS "native;alignment;addons")
+            threecpp.native-controls-host-owner-parity threecpp.pointer-lock-controls-parity PROPERTIES LABELS "native;alignment;addons")
     endif()
 endif()
 

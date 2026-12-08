@@ -1,3 +1,9 @@
+# 2026-12-08 原生 PointerLockControls
+
+`PointerLockControls` 按固定版 three.js `11738a9d55e50` 接入 `threecpp::addons`。托管相机与类型化 C++ 相机各通过 5 个场景、95 个动作的差分，覆盖锁定事件、鼠标旋转、俯仰范围、水平位移、断开和释放监听器。
+
+Windows MSVC RelWithDebInfo 的 13 个控制器和宿主测试全部通过。Win32 隐藏窗口用例验证锁定请求、拒绝、相对移动和解锁事件。前台窗口的物理鼠标输入和 Linux、macOS 窗口仍待实测。固定上游 1,251 个模块审计通过，自有扩展还缺 232 个对应文件。
+
 # 2026-12-08 现代 Vulkan 的普通三维数据纹理
 
 现代 Vulkan 可上传、更新和采样普通 `Data3DTexture`。Windows RelWithDebInfo 在 Khronos 同步验证下通过定向测试和节点绘制套件。和固定版 three.js `11738a9d55e50` 的 WebGPU 像素对照覆盖 RGBA8、RGBA32F、带偏移的 `ArrayBufferView`、三维线性过滤、数据未就绪、版本更新、`onUpdate` 读取的更新范围，以及 `dispose()` 后的同版本重传。手动 mipmap 数组只决定分配层数，普通三维上传仍将 `image` 写到第零级，高级保持零。二维部分 mipmap 翻转和 TSL 显示扩展回归通过。

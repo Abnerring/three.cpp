@@ -1,3 +1,7 @@
+# 2026-12-08 原生 PointerLockControls
+
+原生指针锁定控制器已接入两类 C++ 相机。固定版差分各通过 5 个场景、95 个动作，Windows 的 13 个控制器及宿主测试通过。扩展文件缺口降至 232 个。范围和估算见 `docs/VALIDATION.md` 和 `docs/NEXT-STEPS.md`。
+
 # 2026-12-08 现代 Vulkan 的普通三维数据纹理
 
 普通 `Data3DTexture` 的三维上传与像素采样已通过固定版 WebGPU 对照及 Windows Vulkan 同步验证。覆盖 RGBA8、RGBA32F、偏移视图、过滤、版本、释放和手动 mip 分配。版本零占位图在进入 Vulkan 前被拒绝，提高版本后可重试。加载器接入和验证错误时序仍待对齐。见 `docs/VALIDATION.md`。

@@ -684,7 +684,7 @@ JSValue mathPrototype(const char* tag,const char* components,const char* flag,bo
                 sourceProtocols(p, nativeVector3Constructor().get("prototype"), {"add", "distanceTo", "distanceToSquared"});
             if (std::string(tag) == "three.Quaternion")
                 sourceProtocols(p, nativeQuaternionConstructor().get("prototype"),
-                                {"multiply", "multiplyQuaternions", "premultiply", "setFromRotationMatrix"});
+                                {"multiply", "multiplyQuaternions", "premultiply", "setFromEuler", "setFromRotationMatrix"});
             return p;
         });
 }

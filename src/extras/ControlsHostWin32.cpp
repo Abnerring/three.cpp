@@ -11,6 +11,99 @@
 #include <windows.h>
 #include <windowsx.h>
 
+#include <atomic>
+#include <vector>
+
+namespace {
+// ClipCursor is shared by windows on the desktop. Only one adapter in this
+// process may hold it. Never dereference this pointer from another window thread.
+std::atomic<NativeControlsWin32PointerLockState*> clipOwner{nullptr};
+
+bool canTakePointerLock(HWND window) {
+    return window && GetFocus() == window && IsWindowVisible(window) &&
+           GetForegroundWindow() == GetAncestor(window, GA_ROOT) && !IsIconic(GetAncestor(window, GA_ROOT));
+}
+
+bool hasRawMouseRegistration(HWND window) {
+    UINT count = 0;
+    if (GetRegisteredRawInputDevices(nullptr, &count, sizeof(RAWINPUTDEVICE)) == static_cast<UINT>(-1) || count == 0) {
+        return false;
+    }
+    std::vector<RAWINPUTDEVICE> devices(count);
+    const UINT read = GetRegisteredRawInputDevices(devices.data(), &count, sizeof(RAWINPUTDEVICE));
+    if (read == static_cast<UINT>(-1)) return false;
+    for (UINT i = 0; i < read; ++i) {
+        const auto& device = devices[i];
+        if (device.usUsagePage != 1 || device.usUsage != 2 ||
+            (device.hwndTarget && device.hwndTarget != window)) continue;
+        return true;
+    }
+    return false;
+}
+} // namespace
+
+struct NativeControlsWin32PointerLockState {
+    HWND window = nullptr;
+    RECT clip{};
+    POINT center{};
+    POINT previousPosition{};
+    HCURSOR previousCursor = nullptr;
+    bool raw = false;
+
+    ~NativeControlsWin32PointerLockState() { release(); }
+
+    bool centerCursor() {
+        RECT client{};
+        if (!GetClientRect(window, &client) || IsRectEmpty(&client)) return false;
+        POINT topLeft{client.left, client.top};
+        POINT bottomRight{client.right, client.bottom};
+        if (!ClientToScreen(window, &topLeft) || !ClientToScreen(window, &bottomRight)) return false;
+        const RECT nextClip{topLeft.x, topLeft.y, bottomRight.x, bottomRight.y};
+        if (!EqualRect(&clip, &nextClip)) {
+            if (!ClipCursor(&nextClip)) return false;
+            clip = nextClip;
+        }
+        center = {(client.left + client.right) / 2, (client.top + client.bottom) / 2};
+        return SetCursorPos(topLeft.x + center.x - client.left, topLeft.y + center.y - client.top) != FALSE;
+    }
+
+    bool acquire(HWND requestedWindow, bool unadjustedMovement) {
+        if (!canTakePointerLock(requestedWindow) || (unadjustedMovement && !hasRawMouseRegistration(requestedWindow))) {
+            return false;
+        }
+        if (window) {
+            if (window != requestedWindow) return false;
+            raw = unadjustedMovement;
+            return true;
+        }
+        if (!GetCursorPos(&previousPosition)) return false;
+        auto* expected = static_cast<NativeControlsWin32PointerLockState*>(nullptr);
+        if (!clipOwner.compare_exchange_strong(expected, this)) return false;
+        window = requestedWindow;
+        previousCursor = GetCursor();
+        if (!centerCursor()) {
+            release();
+            return false;
+        }
+        raw = unadjustedMovement;
+        SetCursor(nullptr);
+        return true;
+    }
+
+    void release() noexcept {
+        if (!window) return;
+        const auto previousWindow = window;
+        window = nullptr;
+        if (!IsRectEmpty(&clip)) ClipCursor(nullptr);
+        clip = {};
+        if (GetForegroundWindow() == GetAncestor(previousWindow, GA_ROOT)) {
+            SetCursor(previousCursor);
+            SetCursorPos(previousPosition.x, previousPosition.y);
+        }
+        clipOwner.store(nullptr);
+    }
+};
+
 namespace {
 // PC set-1 scan positions correspond to physical KeyboardEvent.code values.
 // The extended bit distinguishes right Control and navigation from the keypad.
@@ -230,6 +323,54 @@ void forwardMouseWheel(NativeControlsInput& input, HWND window, WPARAM keys, LPA
                  .x = static_cast<double>(position.x), .y = static_cast<double>(position.y),
                  .deltaMode = byPage ? 2 : 1, .modifiers = mouseModifiers(keys)});
 }
+
+void leavePointerLock(NativeControlsInput& input, NativeControlsWin32PointerLockState& lock) {
+    lock.release();
+    input.setPointerLock(false);
+}
+
+bool pointerLockEnded(UINT message, WPARAM key) {
+    return message == WM_KILLFOCUS || message == WM_CANCELMODE || message == WM_DESTROY ||
+           message == WM_NCDESTROY || (message == WM_ACTIVATEAPP && !key) ||
+           (message == WM_ACTIVATE && LOWORD(key) == WA_INACTIVE) ||
+           (message == WM_SIZE && key == SIZE_MINIMIZED) ||
+           ((message == WM_KEYDOWN || message == WM_SYSKEYDOWN) && key == VK_ESCAPE);
+}
+
+void forwardLockedMouseMove(NativeControlsInput& input, NativeControlsWin32PointerLockState& lock,
+                            LONG x, LONG y) {
+    if (x == 0 && y == 0) return; // Ignore the synthetic move from recentering.
+    if (!lock.centerCursor()) {
+        leavePointerLock(input, lock);
+        return;
+    }
+    input.relativeMouseMove(x, y);
+}
+
+void forwardRawMouseMove(NativeControlsInput& input, NativeControlsWin32PointerLockState& lock, LPARAM detail) {
+    RAWINPUT data{};
+    UINT size = sizeof(data);
+    const UINT read = GetRawInputData(reinterpret_cast<HRAWINPUT>(detail), RID_INPUT, &data, &size, sizeof(RAWINPUTHEADER));
+    if (read < sizeof(RAWINPUTHEADER) + sizeof(RAWMOUSE) || read == static_cast<UINT>(-1) ||
+        data.header.dwType != RIM_TYPEMOUSE || (data.data.mouse.usFlags & MOUSE_MOVE_ABSOLUTE)) return;
+    forwardLockedMouseMove(input, lock, data.data.mouse.lLastX, data.data.mouse.lLastY);
+}
+} // namespace
+
+void syncNativeControlsWin32PointerLock(NativeControlsInput& input, void* handle) {
+    const auto window = static_cast<HWND>(handle);
+    auto& lock = input.win32PointerLockState();
+    if (lock && lock->window && !canTakePointerLock(lock->window)) leavePointerLock(input, *lock);
+    const auto request = input.takePointerLockRequest();
+    if (!request) return;
+    if (!request->lock) {
+        if (lock) lock->release();
+        input.setPointerLock(false);
+        return;
+    }
+    if (!lock) lock = std::make_shared<NativeControlsWin32PointerLockState>();
+    if (lock->acquire(window, request->unadjustedMovement)) input.setPointerLock(true);
+    else input.pointerLockError();
 }
 
 bool forwardNativeControlsWin32Message(NativeControlsInput& input, void* handle,
@@ -243,7 +384,30 @@ bool forwardNativeControlsWin32Message(NativeControlsInput& input, void* handle,
         input.setSurfaceBounds(0, 0, width, height);
     }
 
+    const auto lock = input.win32PointerLockState();
+    const bool ended = pointerLockEnded(message, key);
+    if (lock && lock->window && lock->window == window && (ended || !canTakePointerLock(window))) {
+        leavePointerLock(input, *lock);
+    }
+    if (message == WM_DESTROY || message == WM_NCDESTROY) {
+        while (input.takePointerLockRequest()) {} // Requests for the destroyed surface cannot complete.
+    }
+    const bool locked = lock && lock->window && lock->window == window;
+    bool handled = false;
     switch (message) {
+    case WM_SETCURSOR:
+        if (locked && LOWORD(detail) == HTCLIENT) {
+            SetCursor(nullptr);
+            handled = true;
+        }
+        break;
+    case WM_MOVE:
+    case WM_SIZE:
+        if (locked && !lock->centerCursor()) leavePointerLock(input, *lock);
+        break;
+    case WM_INPUT:
+        if (locked && lock->raw) forwardRawMouseMove(input, *lock, detail);
+        break;
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
         input.keyDown(sourceKey(key, detail), keyboardModifiers());
@@ -253,6 +417,14 @@ bool forwardNativeControlsWin32Message(NativeControlsInput& input, void* handle,
         input.keyUp(sourceKey(key, detail), keyboardModifiers());
         break;
     case WM_MOUSEMOVE:
+        if (locked) {
+            if (!lock->raw) {
+                forwardLockedMouseMove(input, *lock, GET_X_LPARAM(detail) - lock->center.x,
+                                       GET_Y_LPARAM(detail) - lock->center.y);
+            }
+            break;
+        }
+        [[fallthrough]];
     case WM_LBUTTONDOWN:
     case WM_LBUTTONDBLCLK:
     case WM_MBUTTONDOWN:
@@ -276,13 +448,21 @@ bool forwardNativeControlsWin32Message(NativeControlsInput& input, void* handle,
         forwardMouseWheel(input, window, key, detail);
         break;
     case WM_CONTEXTMENU:
-        return input.contextMenu();
+        handled = input.contextMenu();
+        break;
     default:
         break;
     }
-    return false;
+    // A listener can queue a request. Handle one at a time to avoid recursively
+    // draining requests created by lock/unlock callbacks.
+    if (!ended) syncNativeControlsWin32PointerLock(input, handle);
+    return handled;
 }
 #else
+void syncNativeControlsWin32PointerLock(NativeControlsInput&, void*) {
+    throw std::logic_error("Win32 controls input is unavailable on this platform");
+}
+
 bool forwardNativeControlsWin32Message(NativeControlsInput&, void*, std::uint32_t, std::uintptr_t, std::intptr_t) {
     throw std::logic_error("Win32 controls input is unavailable on this platform");
 }
