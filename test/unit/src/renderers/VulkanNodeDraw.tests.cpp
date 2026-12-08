@@ -54,6 +54,7 @@
 #include "utils.h"
 #ifdef THREECPP_TEST_DISPLAY_ADDONS
 #include "nodes/accessors/UV.h"
+#include "loaders/LUTCubeLoader.h"
 #include "tsl/display/ChromaticAberrationNode.h"
 #include "tsl/display/DotScreenNode.h"
 #include "tsl/display/Lut3DNode.h"
@@ -1376,10 +1377,10 @@ void runDisplayAddons(bool validation) {
             {base, 1, {132, 48, 112, 91}, "3D LUT at full strength"},
             {corner, 1, {192, 144, 64, 73}, "3D LUT at a volume corner"},
         }};
-        for (const auto& sample : samples) {
+        const auto expectLut = [&](const JSValue& lutNode, double lutSize, const Sample& sample) {
             auto material = nativeMeshBasicNodeMaterialConstructor().construct();
             material.set("blending", NoBlending);
-            material.set("fragmentNode", lut3D.call({}, {sample.input, lut, 2, sample.intensity}));
+            material.set("fragmentNode", lut3D.call({}, {sample.input, lutNode, lutSize, sample.intensity}));
             renderer.render(textureScene(material), camera);
             const auto pixels = await(renderer.readRenderTargetPixelsAsync(target, size / 2, size / 2, 1, 1));
             require(pixels.get("length").strictEquals(4), "Unexpected 3D LUT readback size");
@@ -1391,7 +1392,43 @@ void runDisplayAddons(bool validation) {
                                              std::to_string(value));
                 }
             }
-        }
+        };
+        for (const auto& sample : samples) expectLut(lut, 2, sample);
+
+        const char* cube = R"(TITLE "Color axes"
+LUT_3D_SIZE 2
+0.125 0.0625 0.25
+0.125 0.5625 0.25
+0.125 0.0625 0.75
+0.125 0.5625 0.75
+0.75 0.0625 0.25
+0.75 0.5625 0.25
+0.75 0.0625 0.75
+0.75 0.5625 0.75
+)";
+        const auto byte = LUTCubeLoader().parse(cube);
+        const auto byteLut = nativeTexture3DNodeBinding("texture3D").call({}, {nativeTexture(byte.texture3D)});
+        expectLut(byteLut, byte.size, {base, .5, {97, 71, 135, 91}, "Loaded byte LUT at half strength"});
+        expectLut(byteLut, byte.size, {base, 1, {131, 47, 111, 91}, "Loaded byte LUT at full strength"});
+
+        // These upstream float readbacks use a WebGPU device without float32-filterable.
+        const auto loaded = LUTCubeLoader().setType(FloatType).parse(cube);
+        const auto loadedLut = nativeTexture3DNodeBinding("texture3D").call({}, {nativeTexture(loaded.texture3D)});
+        const std::array<Sample, 4> loadedSamples{{
+            {base, 0, {64, 96, 159, 91}, "Loaded LUT at zero strength"},
+            {base, .5, {128, 56, 112, 91}, "Loaded float LUT at half strength"},
+            {base, 1, {191, 16, 64, 91}, "Loaded float LUT at full strength"},
+            {corner, 1, {191, 143, 64, 73}, "Loaded LUT at a volume corner"},
+        }};
+        for (const auto& sample : loadedSamples) expectLut(loadedLut, loaded.size, sample);
+
+        auto& texels = std::get<Float32Array>(loaded.texture3D->image->data);
+        texels[5 * 4] = .25;
+        loaded.texture3D->needsUpdate = true;
+        expectLut(loadedLut, loaded.size, {corner, 1, {64, 143, 64, 73}, "Updated loaded LUT"});
+        texels[5 * 4] = .5;
+        loaded.texture3D->dispose();
+        expectLut(loadedLut, loaded.size, {corner, 1, {128, 143, 64, 73}, "Reuploaded loaded LUT after dispose"});
         renderer.setRenderTarget(nullptr);
     }
 

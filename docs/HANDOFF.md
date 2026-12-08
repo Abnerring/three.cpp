@@ -1,3 +1,9 @@
+# 2026-12-08 LUTCubeLoader 与类型化 Data3DTexture
+
+修正 `.cube` 解析的字节与浮点转换和分行规则。用加载器返回的 C++ `Data3DTexture` 直接构建 TSL LUT，纹理对象、source 和像素视图在上传过程中保持身份。32 组固定版 three.js `11738a9d55e50` 解析差分、合并后的 5 个 CPU 用例和 Windows Vulkan 的显示扩展、三维及二维数组专项均通过。GPU 验证开启 Khronos 同步检查。
+
+解析和 WebGPU 对照在 `D:/Temp/surui/threecpp-lutcube-modern-11738a`，合并日志在 `D:/Temp/surui/threecpp-combine-array-lut-depth-2eafa951a624`。前一阶段数组绘制全套在 `D:/Temp/surui/threecpp-data-array-texture-11738a-6435585f/node-draw-full-array.log`。
+
 # 2026-12-08 现代 Vulkan 的普通二维数组数据纹理
 
 普通 `DataArrayTexture` 支持逐层上传、部分更新、自动 mipmap 和层内过滤。版本、上传回调、范围清理、局部翻转和释放后的重传通过固定版 WebGPU 对照与 Windows Vulkan 同步验证。详见 `docs/VALIDATION.md`。

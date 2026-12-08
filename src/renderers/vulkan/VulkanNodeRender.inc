@@ -2635,8 +2635,14 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::P
         if (value.isHostObject("three.Texture")) {
             if (binding->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
                 throw std::invalid_argument("A host texture cannot bind as a storage image");
-            typedTextures.push_back(&texture);
-            continue;
+            const auto hostTexture = std::static_pointer_cast<Texture>(value.hostPayload("three.Texture"));
+            // Native volumes expose the same source data as the managed Data3DTexture.
+            const bool sampledVolume = hostTexture->isData3DTexture && !hostTexture->isRenderTargetTexture &&
+                                       dynamic_cast<const Data3DTexture*>(hostTexture.get());
+            if (!sampledVolume) {
+                typedTextures.push_back(&texture);
+                continue;
+            }
         }
         if (binding->descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
             addStorageImage(texture, nodeTextureBinding(value, binding->descriptorType, textureResources));

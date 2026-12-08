@@ -1,3 +1,9 @@
+# 2026-12-08 LUTCubeLoader 与现代 Vulkan 的三维 LUT
+
+按固定版 three.js `11738a9d55e50` 修正 `.cube` 解析。`UnsignedByteType` 使用 `Uint8Array` 的取整和回绕规则，其余类型使用 `Float32Array`。32 组解析差分通过，覆盖默认值、域、行分隔符、特殊数值和异常。合并后的 Windows C++ 加载器测试通过 5 个用例、113 条断言。
+
+`texture3D()` 可以直接采样加载器返回的类型化 `Data3DTexture`。Vulkan 像素回归核对字节和浮点 LUT、插值强度、更新及 `dispose()` 后重传。合并构建在 Khronos 同步验证下通过 `--display-addons`、`--data-3d-texture` 和 `--data-array-texture`。前一阶段的二维数组节点绘制全套也已通过同步验证。
+
 # 2026-12-08 现代 Vulkan 的普通二维数组数据纹理
 
 固定版 three.js `11738a9d55e50` 在 Edge WebGPU 返回 23 组对照结果，覆盖 `DataArrayTexture` 的版本零占位图、按层更新、偏移的 `ArrayBufferView`、数据未就绪、同版本缓存、释放重传、过滤、局部 `flipY`、手动 mip 分配和逐层自动 mipmap。Vulkan 保留已分配的图像，更新选中的层。更新成功后先清空 `layerUpdates` 和 `updateRanges`，再读取自动 mipmap 设置，最后调用 `onUpdate`。多层局部翻转另测不相邻的两层，确认中间层保留原像素。

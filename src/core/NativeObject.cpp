@@ -45,6 +45,7 @@
 #include "scenes/Scene.h"
 #include "textures/Texture.h"
 #include "textures/DepthTexture.h"
+#include "textures/Data3DTexture.h"
 #include "extras/DataUtils.h"
 #include "math/MathUtils.h"
 #include "utils.h"
@@ -83,6 +84,8 @@ using Args = std::vector<JSValue>;
 constexpr const char* objectTag = "three.Object3D";
 constexpr const char* materialTag = "three.Material";
 constexpr const char* typedTag = "three.AnimationArray";
+constexpr const char* textureImageTag = "three.TextureImage";
+constexpr const char* textureSourceTag = "three.TextureSource";
 template <class T> std::shared_ptr<T> payload(const JSValue& self, const char* tag) {
     return std::static_pointer_cast<T>(self.hostPayload(tag));
 }
@@ -1945,6 +1948,15 @@ void traceNativeTexture(const JSValue& self, const std::shared_ptr<Texture>& tex
     for (const auto* vector : {&texture->offset, &texture->repeat, &texture->center}) cachedEdge(self, result, vector, "three.Vector2");
     cachedEdge(self,result,&texture->matrix,"three.Matrix3");
     cachedEdge(self,result,texture->matrix.elements().data(),"three.MatrixElements9",JSValue::Type::Array);
+    if (texture->isData3DTexture) {
+        if (const auto& source = texture->source) {
+            cachedEdge(self, result, source.get(), textureSourceTag);
+            if (source->data) cachedEdge(self, result, source->data.get(), textureImageTag);
+        }
+        if (texture->mipmaps) {
+            for (const auto& mip : *texture->mipmaps) cachedEdge(self, result, mip.get(), textureImageTag);
+        }
+    }
 }
 void traceNativeMaterial(const JSValue& self, const std::shared_ptr<Material>& material, std::vector<JSValue>& result) {
     if (!material) return;
@@ -2091,14 +2103,18 @@ struct NativeOwners {
         edge(node,value->texture); texture(value->texture);
         nodes.push_back(std::move(node));
     }
+    void source(const std::shared_ptr<TextureSource>& value) {
+        if (!enter(value)) return;
+        JSNativeOwnerNode node{value, {}, {}};
+        edge(node, value->data);
+        image(value->data);
+        nodes.push_back(std::move(node));
+    }
     void texture(const std::shared_ptr<Texture>& value) {
         if (!enter(value)) return;
         JSNativeOwnerNode node{value,{&value->userData},{}};
         edge(node,value->source);
-        if (enter(value->source)) {
-            JSNativeOwnerNode source{value->source,{},{}};
-            edge(source,value->source->data); image(value->source->data); nodes.push_back(std::move(source));
-        }
+        source(value->source);
         edge(node,value->mipmaps);
         if (enter(value->mipmaps)) {
             JSNativeOwnerNode mipmaps{value->mipmaps,{},{}};
@@ -2682,6 +2698,156 @@ JSValue nativeMaterial(const std::shared_ptr<Material>& material) {
     }
     return result;
 }
+namespace {
+JSValue nativeVolumeImage(const TextureImage::Ptr& image) {
+    if (!image) return nullptr;
+    auto result = JSValue::hostObject(image, image.get(), textureImageTag);
+    if (initialize(result)) {
+        static const auto hooks = [] {
+            auto value = std::make_shared<JSHostObjectHooks>();
+            value->nativeOwnership = [](const JSValue& self) {
+                NativeOwners owners;
+                owners.image(payload<TextureImage>(self, textureImageTag));
+                return std::move(owners.nodes);
+            };
+            return value;
+        }();
+        result.setHostHooks(hooks);
+        accessor(result, "data", [](const JSValue& self, const Args&, const Args&) {
+            return std::visit([](const auto& data) { return nativeArray(AnimationArray(data)); },
+                              payload<TextureImage>(self, textureImageTag)->data);
+        }, [](const JSValue& self, const Args& args, const Args&) -> JSValue {
+            const auto value = argument(args, 0);
+            auto image = payload<TextureImage>(self, textureImageTag);
+            if (value.isNull()) image->data = nullptr;
+            else {
+                const auto array = animationArray(value);
+                std::visit([&](const auto& data) { image->data = data; }, array.storage());
+            }
+            return {};
+        });
+        for (const auto* name : {"width", "height", "depth"}) {
+            accessor(result, name, [](const JSValue& self, const Args&, const Args& keys) -> JSValue {
+                const auto image = payload<TextureImage>(self, textureImageTag);
+                const auto& key = keys[0].string();
+                return key == "width" ? image->width : key == "height" ? image->height : image->depth;
+            });
+        }
+    }
+    return result;
+}
+
+JSValue nativeVolumeSource(const std::shared_ptr<TextureSource>& source) {
+    if (!source) return nullptr;
+    auto result = JSValue::hostObject(source, source.get(), textureSourceTag);
+    if (initialize(result)) {
+        static const auto hooks = [] {
+            auto value = std::make_shared<JSHostObjectHooks>();
+            value->nativeOwnership = [](const JSValue& self) {
+                NativeOwners owners;
+                owners.source(payload<TextureSource>(self, textureSourceTag));
+                return std::move(owners.nodes);
+            };
+            value->trace = [](const JSValue& self) {
+                std::vector<JSValue> values;
+                cachedEdge(self, values, payload<TextureSource>(self, textureSourceTag)->data.get(), textureImageTag);
+                return values;
+            };
+            return value;
+        }();
+        result.setHostHooks(hooks);
+        accessor(result, "data", [](const JSValue& self, const Args&, const Args&) {
+            return nativeVolumeImage(payload<TextureSource>(self, textureSourceTag)->data);
+        });
+        accessor(result, "version", [](const JSValue& self, const Args&, const Args&) -> JSValue {
+            return payload<TextureSource>(self, textureSourceTag)->version;
+        });
+        accessor(result, "dataReady", [](const JSValue& self, const Args&, const Args&) -> JSValue {
+            return payload<TextureSource>(self, textureSourceTag)->dataReady;
+        }, [](const JSValue& self, const Args& args, const Args&) -> JSValue {
+            payload<TextureSource>(self, textureSourceTag)->dataReady = argument(args, 0).toBoolean();
+            return {};
+        });
+    }
+    return result;
+}
+
+struct VolumeDisposeSubscription {
+    std::weak_ptr<Texture> texture;
+    EventDispatcher::Listener listener;
+    ~VolumeDisposeSubscription() {
+        if (auto value = texture.lock(); value && listener) value->removeEventListener("dispose", listener);
+    }
+};
+
+void attachNativeVolume(JSValue object, const std::shared_ptr<Texture>& texture) {
+    static thread_local JSWeakValue cachedPrototype;
+    object.setPrototype(cachedModuleValue(cachedPrototype, [&] {
+        auto prototype = JSValue::object(object.getPrototype());
+        const auto eventPrototype = EventDispatcher::runtimePrototype();
+        for (const auto* key : {"addEventListener", "removeEventListener", "hasEventListener", "dispatchEvent"})
+            prototype.defineProperty(key, *eventPrototype.getOwnPropertyDescriptor(key));
+        method(prototype, "clearUpdateRanges", [](const JSValue& self, const Args&, const Args&) -> JSValue {
+            payload<Texture>(self, "three.Texture")->clearUpdateRanges();
+            return {};
+        }, "three.Data3DTexture");
+        method(prototype, "dispose", [](const JSValue& self, const Args&, const Args&) -> JSValue {
+            payload<Texture>(self, "three.Texture")->dispose();
+            return {};
+        }, "three.Data3DTexture");
+        return prototype;
+    }));
+    accessor(object, "image", [](const JSValue& self, const Args&, const Args&) {
+        return nativeVolumeImage(payload<Texture>(self, "three.Texture")->image.get());
+    });
+    accessor(object, "source", [](const JSValue& self, const Args&, const Args&) {
+        return nativeVolumeSource(payload<Texture>(self, "three.Texture")->source);
+    });
+    accessor(object, "mipmaps", [](const JSValue& self, const Args&, const Args&) -> JSValue {
+        const auto mipmaps = payload<Texture>(self, "three.Texture")->mipmaps;
+        if (!mipmaps) return nullptr;
+        auto values = JSValue::array();
+        for (std::size_t i = 0; i < mipmaps->size(); ++i)
+            values.set(std::to_string(i), nativeVolumeImage((*mipmaps)[i]));
+        return values;
+    });
+    for (const auto* key : {"width", "height", "depth", "wrapR", "mipmapsAutoUpdate", "unpackAlignment"}) {
+        accessor(object, key, [](const JSValue& self, const Args&, const Args& keys) -> JSValue {
+            const auto texture = payload<Texture>(self, "three.Texture");
+            const auto& key = keys[0].string();
+            if (key == "width") return double(texture->width);
+            if (key == "height") return double(texture->height);
+            if (key == "depth") return double(texture->depth);
+            if (key == "wrapR") return static_cast<const Data3DTexture&>(*texture).wrapR;
+            if (key == "mipmapsAutoUpdate") return texture->mipmapsAutoUpdate;
+            return texture->unpackAlignment;
+        });
+    }
+    accessor(object, "onUpdate", [](const JSValue& self, const Args&, const Args&) -> JSValue {
+        const auto texture = payload<Texture>(self, "three.Texture");
+        if (!texture->onUpdate) return nullptr;
+        return JSValue::function([](const JSValue& receiver, const Args&, const Args&) -> JSValue {
+            const auto texture = payload<Texture>(receiver, "three.Texture");
+            texture->onUpdate(*texture);
+            return {};
+        });
+    });
+
+    // Keep the renderer's disposal listener tied to the same wrapper as its cache key.
+    const auto subscription = std::make_shared<VolumeDisposeSubscription>();
+    subscription->texture = texture;
+    subscription->listener = texture->addEventListener("dispose", [owner = JSWeakValue(object)](Event&) {
+        if (const auto value = owner.lock()) {
+            auto event = JSValue::object();
+            event.set("type", "dispose");
+            value->get("dispatchEvent").call(*value, {event});
+        }
+    });
+    object.setHostSlot("volumeDisposeSubscription", JSValue::hostObject(subscription, subscription.get(),
+                                                                        "three.Data3DTextureDisposeSubscription"));
+}
+}
+
 JSValue nativeTexture(const std::shared_ptr<Texture>& texture) {
     if (!texture) return nullptr;
     auto result = JSValue::hostObject(texture, texture.get(), "three.Texture");
@@ -2714,6 +2880,7 @@ JSValue nativeTexture(const std::shared_ptr<Texture>& texture) {
         for (const auto& [name,enabled]:std::initializer_list<std::pair<const char*,bool>>{{"isDataArrayTexture",texture->isDataArrayTexture},{"isData3DTexture",texture->isData3DTexture},{"isCubeTexture",texture->isCubeTexture},{"isDepthTexture",texture->isDepthTexture},{"isCubeDepthTexture",texture->isCubeDepthTexture}})
             if(enabled)accessor(result,name,textureRead,textureWrite);
         if(std::dynamic_pointer_cast<DepthTexture>(texture))accessor(result,"compareFunction",textureRead,textureWrite);
+        if (std::dynamic_pointer_cast<Data3DTexture>(texture)) attachNativeVolume(result, texture);
 
     }
     return result;

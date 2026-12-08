@@ -1,74 +1,73 @@
 ﻿#include "loaders/LUTCubeLoader.h"
 
 #include "constants.h"
+#include "math/JSNumberMath.h"
 
-#include <cstdint>
 #include <regex>
 #include <stdexcept>
-#include <vector>
+#include <variant>
+
+namespace {
+
+template <class Array>
+void parseTexels(const std::string& input, Array& data, double scale) {
+    static const std::regex lineEnd("\r\n?|\n|\xe2\x80[\xa8\xa9]");
+    static const std::regex row(R"(^([\d.e+-]+) +([\d.e+-]+) +([\d.e+-]+) *$)");
+    std::size_t offset = 0;
+    std::smatch match;
+    for (std::sregex_token_iterator line(input.begin(), input.end(), lineEnd, -1), end;
+         line != end && offset < data.size(); ++line) {
+        if (!std::regex_match(line->first, line->second, match, row)) continue;
+        for (int channel = 1; channel <= 3; ++channel)
+            data[offset++] = JSValue(match[channel].str()).toNumber() * scale;
+        data[offset++] = scale;
+    }
+}
+
+}
 
 LUTCubeLoader::Result LUTCubeLoader::parse(const std::string& input) const {
     static const std::regex regExpTitle("TITLE +\"([^\"]*)\"");
-    static const std::regex regExpSize("LUT_3D_SIZE +(\\d+)");
-    static const std::regex regExpDomainMin(
-        "DOMAIN_MIN +([\\d.e+-]+) +([\\d.e+-]+) +([\\d.e+-]+)");
-    static const std::regex regExpDomainMax(
-        "DOMAIN_MAX +([\\d.e+-]+) +([\\d.e+-]+) +([\\d.e+-]+)");
-    // Upstream runs this with the m flag, so ^ and $ anchor per line rather than per string.
-    static const std::regex regExpDataPoints(
-        "^([\\d.e+-]+) +([\\d.e+-]+) +([\\d.e+-]+) *$", std::regex::multiline);
+    static const std::regex regExpSize(R"(LUT_3D_SIZE +(\d+))");
+    static const std::regex regExpDomainMin(R"(DOMAIN_MIN +([\d.e+-]+) +([\d.e+-]+) +([\d.e+-]+))");
+    static const std::regex regExpDomainMax(R"(DOMAIN_MAX +([\d.e+-]+) +([\d.e+-]+) +([\d.e+-]+))");
 
     Result result;
     std::smatch match;
-
     if (std::regex_search(input, match, regExpTitle)) result.title = match[1].str();
 
     if (!std::regex_search(input, match, regExpSize))
         throw std::runtime_error("THREE.LUTCubeLoader: Missing LUT_3D_SIZE information");
-    result.size = std::stod(match[1].str());
+    result.size = JSValue(match[1].str()).toNumber();
+    const auto length = JSNumberMath::pow(result.size, 3) * 4;
+    const bool isByteType = _type == UnsignedByteType;
+    using Texels = std::variant<Uint8Array, Float32Array>;
+    auto data = isByteType ? Texels(std::in_place_type<Uint8Array>, length)
+                           : Texels(std::in_place_type<Float32Array>, length);
 
     if (std::regex_search(input, match, regExpDomainMin))
-        result.domainMin.set(std::stod(match[1].str()), std::stod(match[2].str()),
-                             std::stod(match[3].str()));
+        result.domainMin.set(JSValue(match[1].str()).toNumber(), JSValue(match[2].str()).toNumber(),
+                             JSValue(match[3].str()).toNumber());
     if (std::regex_search(input, match, regExpDomainMax))
-        result.domainMax.set(std::stod(match[1].str()), std::stod(match[2].str()),
-                             std::stod(match[3].str()));
+        result.domainMax.set(JSValue(match[1].str()).toNumber(), JSValue(match[2].str()).toNumber(),
+                             JSValue(match[3].str()).toNumber());
 
     if (result.domainMin.x > result.domainMax.x || result.domainMin.y > result.domainMax.y ||
         result.domainMin.z > result.domainMax.z)
         throw std::runtime_error("THREE.LUTCubeLoader: Invalid input domain");
 
-    const std::size_t size = static_cast<std::size_t>(result.size);
-    const std::size_t length = size * size * size * 4;
-    std::vector<std::uint8_t> bytes(length, 0);
-
-    const bool isByteType = _type == UnsignedByteType;
-    const double scale = isByteType ? 255.0 : 1.0;
-
-    std::size_t i = 0;
-    for (std::sregex_iterator it(input.begin(), input.end(), regExpDataPoints), end; it != end;
-         ++it) {
-        if (i + 3 >= bytes.size()) break;
-        const auto byteOf = [&](int group) {
-            return static_cast<std::uint8_t>(std::stod((*it)[group].str()) * scale);
-        };
-        bytes[i++] = byteOf(1);
-        bytes[i++] = byteOf(2);
-        bytes[i++] = byteOf(3);
-        // The alpha channel is the scale itself, as upstream writes it.
-        bytes[i++] = static_cast<std::uint8_t>(scale);
-    }
-
-    auto texture = std::make_shared<Data3DTexture>(Uint8Array(bytes), result.size, result.size,
-                                                   result.size);
-    texture->type = _type;
-    texture->magFilter = LinearFilter;
-    texture->minFilter = LinearFilter;
-    texture->wrapS = ClampToEdgeWrapping;
-    texture->wrapT = ClampToEdgeWrapping;
-    texture->wrapR = ClampToEdgeWrapping;
-    texture->generateMipmaps = false;
-    texture->needsUpdate = true;
-    result.texture3D = texture;
+    result.texture3D = std::visit([&](auto& texels) {
+        parseTexels(input, texels, isByteType ? 255 : 1);
+        return std::make_shared<Data3DTexture>(std::move(texels), result.size, result.size, result.size);
+    }, data);
+    auto& texture = *result.texture3D;
+    texture.type = _type;
+    texture.magFilter = LinearFilter;
+    texture.minFilter = LinearFilter;
+    texture.wrapS = ClampToEdgeWrapping;
+    texture.wrapT = ClampToEdgeWrapping;
+    texture.wrapR = ClampToEdgeWrapping;
+    texture.generateMipmaps = false;
+    texture.needsUpdate = true;
     return result;
 }

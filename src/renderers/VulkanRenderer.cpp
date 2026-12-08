@@ -58,6 +58,7 @@
 #include "core/InstancedBufferGeometry.h"
 #include "core/ArraySort.h"
 #include "core/NativeObject.h"
+#include "textures/Data3DTexture.h"
 #include "renderers/webgl/WebGLAttributes.h"
 #include "renderers/webgl/WebGLInfo.h"
 #include "renderers/webgl/WebGLGeometries.h"
