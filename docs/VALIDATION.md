@@ -1,3 +1,9 @@
+# 2026-12-08 现代 Vulkan 的普通二维数组数据纹理
+
+固定版 three.js `11738a9d55e50` 在 Edge WebGPU 返回 23 组对照结果，覆盖 `DataArrayTexture` 的版本零占位图、按层更新、偏移的 `ArrayBufferView`、数据未就绪、同版本缓存、释放重传、过滤、局部 `flipY`、手动 mip 分配和逐层自动 mipmap。Vulkan 保留已分配的图像，更新选中的层。更新成功后先清空 `layerUpdates` 和 `updateRanges`，再读取自动 mipmap 设置，最后调用 `onUpdate`。多层局部翻转另测不相邻的两层，确认中间层保留原像素。
+
+Windows MSVC RelWithDebInfo 开启 Khronos 同步验证通过二维数组、普通三维数据和手动 mipmap 局部翻转三个专项。二维数组覆盖公开构造器的 RGBA8 路径。类型化 C++ 纹理的原生数据接入还需验收。固定上游 1,251 个模块审计通过。
+
 # 2026-12-08 原生 PointerLockControls
 
 `PointerLockControls` 按固定版 three.js `11738a9d55e50` 接入 `threecpp::addons`。托管相机与类型化 C++ 相机各通过 5 个场景、95 个动作的差分，覆盖锁定事件、鼠标旋转、俯仰范围、水平位移、断开和释放监听器。

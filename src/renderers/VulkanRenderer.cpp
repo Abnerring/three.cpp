@@ -39,6 +39,7 @@
 #include "core/NativeArray.h"
 #include "core/JSGlobal.h"
 #include "core/JSJobs.h"
+#include "core/JSSymbol.h"
 #include "core/JSWeakMap.h"
 #include "core/JSPromise.h"
 #include "core/InterleavedBufferAttribute.h"
@@ -1006,6 +1007,7 @@ struct VulkanRenderer::Impl {
         std::vector<std::byte> pixels;
         bool flipBaseLevel = false;
         std::uint32_t depth = 1;
+        std::uint32_t arrayLayer = 0;
     };
     struct TextureEntry {
         TextureRef resource;
@@ -2228,39 +2230,51 @@ struct VulkanRenderer::Impl {
         auto& image = resource.image;
         std::vector<std::byte> pixels;
         std::vector<VkBufferImageCopy> copies;
-        bool flipRetainedBaseLevel = false;
+        std::vector<std::uint32_t> retainedFlippedLayers;
         const std::size_t alignment = std::max(4u, config.components * config.componentBytes);
         for (const auto& upload : uploads) {
             pixels.resize((pixels.size() + alignment - 1) / alignment * alignment);
             VkBufferImageCopy copy{}; copy.bufferOffset = pixels.size();
-            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, upload.level, 0, 1};
+            copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, upload.level, upload.arrayLayer, 1};
             if (upload.flipBaseLevel) {
                 copy.imageOffset.y = int(config.height - upload.height);
-                flipRetainedBaseLevel = upload.width < config.width || upload.height < config.height;
+                if (inPlace && (upload.width < config.width || upload.height < config.height))
+                    retainedFlippedLayers.push_back(upload.arrayLayer);
             }
             copy.imageExtent = {upload.width, upload.height, upload.depth}; copies.push_back(copy);
             pixels.insert(pixels.end(), upload.pixels.begin(), upload.pixels.end());
         }
         const auto staging = pixels.empty() ? BufferRef{} : sharedBuffer(pixels.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, pixels.data());
-        const bool flipResident = inPlace && flipRetainedBaseLevel;
+        const bool flipResident = !retainedFlippedLayers.empty();
         struct ScratchImage {
             Impl& owner;
             Image image;
             ~ScratchImage() { owner.destroyImage(image); }
         } scratch{*this};
-        std::vector<VkImageCopy> flippedRows;
+        std::vector<VkImageCopy> retainedCopies, flippedRows;
         if (flipResident) {
-            // Keep the sampled image bound while flipping its resident base level.
+            // Preserve only the layers whose resident base level must be flipped.
+            const auto layerCount = std::uint32_t(retainedFlippedLayers.size());
             createImage(scratch.image, config.format, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-                        VK_IMAGE_ASPECT_COLOR_BIT, 1, config.width, config.height, VK_SAMPLE_COUNT_1_BIT, false);
-            flippedRows.reserve(config.height);
-            VkImageCopy copy{};
-            copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            copy.extent = {config.width, 1, 1};
-            for (std::uint32_t row = 0; row < config.height; ++row) {
-                copy.srcOffset.y = int(row);
-                copy.dstOffset.y = int(config.height - row - 1);
-                flippedRows.push_back(copy);
+                        VK_IMAGE_ASPECT_COLOR_BIT, layerCount, config.width, config.height, VK_SAMPLE_COUNT_1_BIT, false);
+            retainedCopies.reserve(layerCount);
+            flippedRows.reserve(std::size_t(config.height) * layerCount);
+            for (std::uint32_t slot = 0; slot < layerCount; ++slot) {
+                const VkImageSubresourceLayers resident{VK_IMAGE_ASPECT_COLOR_BIT, 0, retainedFlippedLayers[slot], 1};
+                const VkImageSubresourceLayers temporary{VK_IMAGE_ASPECT_COLOR_BIT, 0, slot, 1};
+                VkImageCopy copy{};
+                copy.srcSubresource = resident;
+                copy.dstSubresource = temporary;
+                copy.extent = {config.width, config.height, 1};
+                retainedCopies.push_back(copy);
+                copy.srcSubresource = temporary;
+                copy.dstSubresource = resident;
+                copy.extent.height = 1;
+                for (std::uint32_t row = 0; row < config.height; ++row) {
+                    copy.srcOffset.y = int(row);
+                    copy.dstOffset.y = int(config.height - row - 1);
+                    flippedRows.push_back(copy);
+                }
             }
         }
         check(api.vkResetCommandBuffer(textureCommandBuffer, 0), "vkResetCommandBuffer(texture)");
@@ -2277,7 +2291,7 @@ struct VulkanRenderer::Impl {
             transition.oldLayout = oldLayout; transition.newLayout = newLayout;
             transition.srcQueueFamilyIndex = transition.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
             transition.image = target ? target : image.image;
-            transition.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, first, levels, 0, config.arrayLayers};
+            transition.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, first, levels, 0, VK_REMAINING_ARRAY_LAYERS};
             api.vkCmdPipelineBarrier(textureCommandBuffer, sourceStage, destinationStage, 0, 0, nullptr,
                                      0, nullptr, 1, &transition);
         };
@@ -2295,11 +2309,9 @@ struct VulkanRenderer::Impl {
             barrier(0, 1, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
                     0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
                     scratch.image.image);
-            VkImageCopy copy{};
-            copy.srcSubresource = copy.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-            copy.extent = {config.width, config.height, 1};
             api.vkCmdCopyImage(textureCommandBuffer, image.image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-                               scratch.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+                               scratch.image.image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                               std::uint32_t(retainedCopies.size()), retainedCopies.data());
             barrier(0, 1, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
                     VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
                     VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, scratch.image.image);
@@ -3021,7 +3033,7 @@ struct VulkanRenderer::Impl {
         create.usage = usage;
         create.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         create.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-        if (layers > 1) create.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+        if (createView && layers > 1) create.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
         check(api.vkCreateImage(device, &create, nullptr, &result.image), "vkCreateImage");
         VkMemoryRequirements requirements{};
         api.vkGetImageMemoryRequirements(device, result.image, &requirements);

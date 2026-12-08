@@ -1,3 +1,7 @@
+# 2026-12-08 现代 Vulkan 的普通二维数组数据纹理
+
+普通 `DataArrayTexture` 支持逐层上传、部分更新、自动 mipmap 和层内过滤。版本、上传回调、范围清理、局部翻转和释放后的重传通过固定版 WebGPU 对照与 Windows Vulkan 同步验证。详见 `docs/VALIDATION.md`。
+
 # 2026-12-08 原生 PointerLockControls
 
 原生指针锁定控制器已接入两类 C++ 相机。固定版差分各通过 5 个场景、95 个动作，Windows 的 13 个控制器及宿主测试通过。扩展文件缺口降至 232 个。范围和估算见 `docs/VALIDATION.md` 和 `docs/NEXT-STEPS.md`。

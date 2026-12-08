@@ -221,7 +221,7 @@ struct NodeDataTexture {
     }
 };
 std::vector<std::shared_ptr<NodeDataTexture>> nodeDataTextures;
-std::map<VkFormat, TextureRef> nodeDefaultImages;
+std::map<std::pair<VkFormat, VkImageViewType>, TextureRef> nodeDefaultImages;
 
 struct NodeRenderTarget {
     using Subresource = std::pair<std::uint32_t, std::uint32_t>;
@@ -1443,12 +1443,14 @@ static std::uint32_t nodeTextureDimension(const JSValue& value, std::uint32_t li
     return std::uint32_t(number);
 }
 
-TextureUpload nodeDataUpload(const JSValue& image, const TextureConfig& config, std::uint32_t level, bool flipY) {
+TextureUpload nodeDataUpload(const JSValue& image, const TextureConfig& config, std::uint32_t level,
+                             bool flipY, std::uint32_t arrayLayer = 0) {
     const auto width = nodeTextureDimension(image.get("width"), maxTextureSize);
     const auto height = nodeTextureDimension(image.get("height"), maxTextureSize);
     const auto depth = config.viewType == VK_IMAGE_VIEW_TYPE_3D ? nodeTextureDimension(image.get("depth"), config.imageDepth) : 1u;
     if (level >= config.levels || width > std::max(1u, config.width >> level) ||
-        height > std::max(1u, config.height >> level) || depth > std::max(1u, config.imageDepth >> level))
+        height > std::max(1u, config.height >> level) || depth > std::max(1u, config.imageDepth >> level) ||
+        arrayLayer >= config.arrayLayers)
         throw std::out_of_range("Vulkan node data texture upload exceeds its allocated level");
     const auto rowBytes = std::size_t(width) * config.components * config.componentBytes;
     const auto bytes = NativeArray_detail::unwrap(image.get("data"));
@@ -1457,16 +1459,16 @@ TextureUpload nodeDataUpload(const JSValue& image, const TextureConfig& config, 
         if constexpr (std::is_same_v<T, JSValue>) {
             throw JSTypeError("Vulkan node DataTexture requires a native ArrayBufferView");
         } else {
-            if (std::size_t(values.byteLength) / rowBytes / height < depth)
+            if (std::size_t(values.byteLength) / rowBytes / height < std::size_t(arrayLayer) + depth)
                 throw std::out_of_range("Vulkan node data texture pixel view is too short");
             const Uint8Array raw(values.buffer, double(std::size_t(values.byteOffset)), double(std::size_t(values.byteLength)));
             const auto sliceBytes = height * rowBytes;
             std::vector<std::byte> data(depth * sliceBytes);
             for (std::size_t slice = 0; slice < depth; ++slice) {
-                const auto start = slice * sliceBytes;
+                const auto firstByte = (arrayLayer + slice) * sliceBytes;
                 for (std::size_t row = 0; row < height; ++row) {
-                    const auto source = start + (flipY ? height - row - 1 : row) * rowBytes;
-                    const auto destination = start + row * rowBytes;
+                    const auto source = firstByte + (flipY ? height - row - 1 : row) * rowBytes;
+                    const auto destination = slice * sliceBytes + row * rowBytes;
                     for (std::size_t column = 0; column < rowBytes; ++column)
                         data[destination + column] = std::byte(std::uint8_t(raw[source + column]));
                 }
@@ -1474,7 +1476,7 @@ TextureUpload nodeDataUpload(const JSValue& image, const TextureConfig& config, 
             return data;
         }
     }, bytes.storage());
-    return {level, width, height, std::move(pixels), false, depth};
+    return {level, width, height, std::move(pixels), false, depth, arrayLayer};
 }
 
 // WebGPU's copyExternalImageToTexture converts decoded RGBA into the requested
@@ -1594,9 +1596,11 @@ TextureRef nodeDataTextureImage(const JSValue& texture, const std::shared_ptr<No
         return current == nodeDataTextures.end() ? TextureRef{} : (*current)->image;
     };
     const auto size = VulkanNodeRender::getTextureSize(texture);
+    const bool array = texture.get("isDataArrayTexture").strictEquals(true);
     if (!(texture.get("version").toNumber() > 0)) {
-        const auto config = managedTextureFormat(nodeColorTextureFormat(texture));
-        auto& fallback = nodeDefaultImages[config.format];
+        auto config = managedTextureFormat(nodeColorTextureFormat(texture));
+        if (array) config.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
+        auto& fallback = nodeDefaultImages[{config.format, config.viewType}];
         if (!fallback) fallback = createTextureResource(config, {}, {}, false, false);
         entry.image = fallback;
         entry.placeholder = true;
@@ -1624,6 +1628,9 @@ TextureRef nodeDataTextureImage(const JSValue& texture, const std::shared_ptr<No
         if (volume) {
             config.imageDepth = nodeTextureDimension(size.depth, UINT32_MAX);
             config.viewType = VK_IMAGE_VIEW_TYPE_3D;
+        } else if (array) {
+            config.arrayLayers = nodeTextureDimension(size.depth, UINT32_MAX);
+            config.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY;
         }
         const auto limit = std::bit_width(std::max({config.width, config.height, config.imageDepth}));
         if (mipCount > limit) throw std::out_of_range("Vulkan node DataTexture has too many mip levels");
@@ -1631,20 +1638,39 @@ TextureRef nodeDataTextureImage(const JSValue& texture, const std::shared_ptr<No
         const auto inferredLevels = std::bit_width(std::max(config.width, config.height));
         config.levels = mipCount ? mipCount : generate ? inferredLevels : 1;
     }
-    config.generateMipmaps = config.levels > 1 && !mipCount && generate &&
+    config.generateMipmaps = !array && config.levels > 1 && !mipCount && generate &&
         texture.get("mipmapsAutoUpdate").strictEquals(true);
     // The WebGPU transfer passes use 2D-array views, which cannot bind a 3D image.
     if (volume && config.generateMipmaps)
         throw std::invalid_argument("Cannot generate mipmaps for a WebGPU Data3DTexture");
-    validateManagedTexture(config, volume ? ManagedTextureShape{0x806f, config.imageDepth} : ManagedTextureShape{},
-                           config.generateMipmaps, false);
+    validateManagedTexture(config, nodeTextureShape(config), config.generateMipmaps, false);
     const bool ready = texture.get("source").get("dataReady").strictEquals(true);
     std::vector<TextureUpload> uploads;
+    bool clearLayerUpdates = false;
     if (ready && volume) {
         if (texture.get("flipY").strictEquals(true))
             throw std::invalid_argument("Cannot flip a WebGPU Data3DTexture along Y");
         // The volume upload reads image at mip zero even if mipmaps allocates more levels.
         uploads.push_back(nodeDataUpload(image, config, 0, false));
+    } else if (ready && array) {
+        const bool flipY = texture.get("flipY").strictEquals(true);
+        const auto uploadLayer = [&](std::uint32_t layer) {
+            auto pixels = nodeDataUpload(image, config, 0, flipY, layer);
+            pixels.flipBaseLevel = flipY;
+            uploads.push_back(std::move(pixels));
+        };
+        // As with a volume, manual mip entries allocate levels but uploads read image at level zero.
+        const auto layers = texture.get("layerUpdates");
+        if (layers.get("size").toBoolean()) {
+            const auto iterator = layers.get(JSSymbol::iterator()).call(layers);
+            const auto next = iterator.get("next");
+            for (auto step = next.call(iterator); !step.get("done").toBoolean(); step = next.call(iterator))
+                uploadLayer(nodeInputInteger(step.get("value"), "texture array layer index"));
+            clearLayerUpdates = true;
+        } else {
+            const auto depth = nodeTextureDimension(image.get("depth"), config.arrayLayers);
+            for (std::uint32_t layer = 0; layer < depth; ++layer) uploadLayer(layer);
+        }
     } else if (ready) {
         const bool flipY = texture.get("flipY").strictEquals(true);
         const bool raw = texture.get("isDataTexture").strictEquals(true);
@@ -1676,7 +1702,13 @@ TextureRef nodeDataTextureImage(const JSValue& texture, const std::shared_ptr<No
         }
         if (ready) ++info.textureUploads;
     }
+    if (clearLayerUpdates) texture.get("clearLayerUpdates").call(texture);
     if (ready) texture.get("clearUpdateRanges").call(texture);
+    // The range cleanup can change the texture's mipmap settings for this upload.
+    if (array && (generate || mipCount) && !texture.get("mipmaps").get("length").toBoolean() &&
+        texture.get("mipmapsAutoUpdate").strictEquals(true)) {
+        generateNodeMipmaps(*entry.image, nodeTextureShape(config), 0);
+    }
     const auto onUpdate = texture.get("onUpdate");
     if (onUpdate.toBoolean()) withNodeBindingCallback([&] { onUpdate.call(texture, {texture}); });
     return finishUpdate(true);
@@ -1687,7 +1719,7 @@ VkPipelineStageFlags nodeTextureShaderStages() const {
         (queueSupportsCompute ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0);
 }
 
-ManagedTextureShape nodeStorageTextureShape(const TextureConfig& config) {
+ManagedTextureShape nodeTextureShape(const TextureConfig& config) {
     if (config.viewType == VK_IMAGE_VIEW_TYPE_3D) return {0x806f, config.imageDepth};
     if (config.viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY) return {0x8c1a, config.arrayLayers};
     return {};
@@ -1778,7 +1810,7 @@ void generateNodeMipmaps(TextureResource& texture, const ManagedTextureShape& sh
 void generateNodeStorageMipmaps(TextureResource& texture) {
     if (texture.config.viewType == VK_IMAGE_VIEW_TYPE_3D)
         throw std::invalid_argument("Automatic mipmap generation is unsupported for Storage3DTexture");
-    generateNodeMipmaps(texture, nodeStorageTextureShape(texture.config), VK_IMAGE_USAGE_STORAGE_BIT);
+    generateNodeMipmaps(texture, nodeTextureShape(texture.config), VK_IMAGE_USAGE_STORAGE_BIT);
     texture.storageMipmapsDirty = false;
 }
 
@@ -2142,7 +2174,7 @@ TextureRef nodeStorageTextureImage(const JSValue& texture, NodeDataTexture& entr
         // Three.js Textures.getMipLevels uses the width and height for inferred levels.
         const auto inferredLevels = std::bit_width(std::max(config.width, config.height));
         config.levels = mipCount ? mipCount : texture.get("generateMipmaps").strictEquals(true) ? inferredLevels : 1;
-        validateManagedTexture(config, nodeStorageTextureShape(config), false, false, VK_IMAGE_USAGE_STORAGE_BIT);
+        validateManagedTexture(config, nodeTextureShape(config), false, false, VK_IMAGE_USAGE_STORAGE_BIT);
         entry.image = createTextureResource(config, {}, {}, true, false, true);
         entry.version = version;
     }
@@ -2256,11 +2288,12 @@ TextureRef nodeTextureBinding(const JSValue& value, VkDescriptorType kind,
         const bool depth = texture.get("isDepthTexture").strictEquals(true);
         if (!storage) {
             const bool managed = texture.get("isDataTexture").strictEquals(true) ||
-                texture.get("isData3DTexture").strictEquals(true) || renderTargetColor || framebuffer || depth;
+                texture.get("isData3DTexture").strictEquals(true) || texture.get("isDataArrayTexture").strictEquals(true) ||
+                renderTargetColor || framebuffer || depth;
             if (!managed) {
                 if (!texture.get("isTexture").strictEquals(true))
                     throw std::invalid_argument("Vulkan sampling requires a Texture");
-                for (const auto flag : {"isCubeTexture", "isDataArrayTexture", "isCompressedTexture",
+                for (const auto flag : {"isCubeTexture", "isCompressedTexture",
                                         "isExternalTexture", "isVideoTexture", "isHTMLTexture"}) {
                     if (texture.get(flag).strictEquals(true))
                         throw std::invalid_argument(std::string("Unsupported Vulkan node texture kind: ") + flag);

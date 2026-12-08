@@ -48,6 +48,7 @@
 #include "textures/Texture.h"
 #include "textures/DataTexture.h"
 #include "textures/Data3DTexture.h"
+#include "textures/DataArrayTexture.h"
 #include "textures/DepthTexture.h"
 #include "textures/FramebufferTexture.h"
 #include "utils.h"
@@ -5287,6 +5288,187 @@ void runTextureGather(WebGPURenderer& renderer) {
     expectGather(call(texture.call({}, {color, center}), "gather", {1}), {112, 176, 80, 16}, "RGBA8 green channel gather");
 }
 
+void runDataArrayTexture(WebGPURenderer& renderer, const JSValue& camera) {
+    const auto target = nativeRenderTargetConstructor().construct({8, 8});
+    renderer.setRenderTarget(target);
+    auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+    material.set("blending", NoBlending);
+    const auto scene = textureScene(material);
+    const auto ivec2 = nativeTSLBaseBinding("ivec2");
+    const auto vec2 = nativeTSLBaseBinding("vec2");
+    const auto integer = nativeTSLBaseBinding("int");
+    const auto load = nativeTextureNodeBinding("textureLoad");
+    const auto sample = nativeTextureNodeBinding("texture");
+    using RGBA = std::array<int, 4>;
+    const auto expect = [&](const JSValue& array, int layer, const RGBA& expected, const char* message,
+                            int x = 0, int y = 0, int mip = 0, bool filter = false) {
+        const auto node = filter ? sample.call({}, {array, vec2.call({}, {.5})}) :
+            load.call({}, {array, ivec2.call({}, {x, y}), integer.call({}, {mip})});
+        material.set("fragmentNode", call(node, "depth", {integer.call({}, {layer})}));
+        call(material, "dispose");
+        renderer.render(scene, camera);
+        const auto pixel = await(renderer.readRenderTargetPixelsAsync(target, 4, 4, 1, 1));
+        require(pixel.get("length").strictEquals(4), "Array texture pixel readback is not RGBA");
+        for (std::size_t channel = 0; channel < expected.size(); ++channel) {
+            const auto actual = int(pixel.get(JSValue(channel)).toNumber());
+            if (std::abs(actual - expected[channel]) > (filter || mip > 0 ? 1 : 0))
+                throw std::runtime_error(std::string(message) + " channel " + std::to_string(channel) +
+                    " expected " + std::to_string(expected[channel]) + ", got " + std::to_string(actual));
+        }
+    };
+
+    // Reference pixels from WebGPU with the pinned three.js revision 11738a9d55e50.
+    const auto uint8 = nativeGlobalBinding("Uint8Array");
+    const auto backing = uint8.construct({56});
+    call(backing, "fill", {233});
+    auto bytes = call(backing, "subarray", {4, 52});
+    const auto write = [](JSValue data, std::size_t index, const RGBA& texel) {
+        for (std::size_t channel = 0; channel < texel.size(); ++channel)
+            data.set(JSValue(index * 4 + channel), texel[channel]);
+    };
+    for (int z = 0; z < 3; ++z) {
+        for (int y = 0; y < 2; ++y) {
+            for (int x = 0; x < 2; ++x) {
+                write(bytes, x + 2 * (y + 2 * z), {12 + x * 40 + y * 16 + z * 8, 24 + x * 12 + y * 48 + z * 4,
+                    36 + x * 8 + y * 4 + z * 56, 48 + x * 4 + y * 8 + z * 20});
+            }
+        }
+    }
+    const auto image = [](const JSValue& data, int size) {
+        auto result = JSValue::object();
+        result.set("data", data);
+        result.set("width", size);
+        result.set("height", size);
+        result.set("depth", 3);
+        return result;
+    };
+    const auto constructor = nativeDataArrayTextureConstructor();
+    auto array = constructor.construct({bytes, 2, 2, 3});
+    const auto observed = JSValue::array();
+    array.set("onUpdate", JSValue::function(+[](const JSValue& receiver, const Args& args, const Args& captures) -> JSValue {
+        require(receiver.strictEquals(captures[0]) && args.size() == 1 && args[0].strictEquals(receiver),
+            "DataArrayTexture.onUpdate receives the original texture as its receiver and argument");
+        const auto layers = receiver.get("layerUpdates");
+        auto state = JSValue::array();
+        call(state, "push", {layers.get("size"), receiver.get("updateRanges").get("length"), call(layers, "has", {1})});
+        call(captures[1], "push", {state});
+        return {};
+    }, {array, observed}));
+    const auto assertUpdate = [&](std::size_t count, bool pending) {
+        require(observed.length() == count, "Unexpected DataArrayTexture onUpdate count");
+        const int size = pending ? 1 : 0;
+        require(array.get("layerUpdates").get("size").strictEquals(size) &&
+            array.get("updateRanges").get("length").strictEquals(size), "Unexpected pending DataArrayTexture updates");
+        if (!count) return;
+        const auto state = observed.get(JSValue(count - 1));
+        require(state.get(JSValue(0)).strictEquals(size) && state.get(JSValue(1)).strictEquals(size) &&
+            state.get(JSValue(2)).strictEquals(pending), "DataArrayTexture ranges have the wrong state in onUpdate");
+    };
+    expect(array, 0, {0, 0, 0, 0}, "Version-zero array has a transparent one-layer image");
+    assertUpdate(0, false);
+    call(array, "addLayerUpdate", {2});
+    call(array, "addLayerUpdate", {2});
+    call(array, "addUpdateRange", {0, 4});
+    array.set("needsUpdate", true);
+    expect(array, 2, {84, 92, 160, 100}, "Sparse upload reads the entire selected layer from the offset view", 1, 1);
+    expect(array, 0, {0, 0, 0, 0}, "Untouched layer after first sparse upload");
+    assertUpdate(1, false);
+    write(bytes, 4, {9, 88, 129, 32});
+    write(bytes, 11, {17, 19, 21, 23});
+    call(array, "addLayerUpdate", {1});
+    call(array, "addUpdateRange", {0, 4});
+    auto source = array.get("source");
+    source.set("dataReady", false);
+    array.set("needsUpdate", true);
+    expect(array, 1, {0, 0, 0, 0}, "Unready source skips the selected layer upload");
+    assertUpdate(2, true);
+    source.set("dataReady", true);
+    expect(array, 1, {0, 0, 0, 0}, "Data readiness does not invalidate the current version");
+    assertUpdate(2, true);
+    array.set("needsUpdate", true);
+    expect(array, 1, {9, 88, 129, 32}, "A later version uploads the retained selection");
+    expect(array, 2, {84, 92, 160, 100}, "Sparse upload keeps other layers", 1, 1);
+    assertUpdate(3, false);
+    call(array, "dispose");
+    expect(array, 2, {17, 19, 21, 23}, "Dispose triggers an upload at the existing version", 1, 1);
+    expect(array, 0, {12, 24, 36, 48}, "Cleared selection uploads all layers after disposal");
+    assertUpdate(4, false);
+    array.set("magFilter", LinearFilter);
+    array.set("minFilter", LinearFilter);
+    expect(array, 0, {40, 54, 42, 54}, "Linear filtering stays within the chosen layer", 0, 0, 0, true);
+    assertUpdate(4, false);
+
+    auto flipped = constructor.construct({bytes, 2, 2, 3});
+    flipped.set("flipY", true);
+    flipped.set("needsUpdate", true);
+    expect(flipped, 0, {28, 72, 40, 56}, "A full array upload flips each layer");
+    const auto positions = uint8.construct({12});
+    write(positions, 0, {71, 83, 95, 107});
+    write(positions, 1, {102, 91, 80, 69});
+    write(positions, 2, {61, 72, 83, 94});
+    flipped.set("image", image(positions, 1));
+    call(flipped, "addLayerUpdate", {1});
+    flipped.set("needsUpdate", true);
+    expect(flipped, 1, {102, 91, 80, 69}, "A partial layer write flips to the bottom of the allocated layer", 0, 1);
+    expect(flipped, 1, {9, 88, 129, 32}, "A partial flip reverses the retained rows in the selected layer");
+    expect(flipped, 0, {28, 72, 40, 56}, "A partial flip preserves unselected layers");
+    call(flipped, "addLayerUpdate", {2});
+    call(flipped, "addLayerUpdate", {0});
+    flipped.set("needsUpdate", true);
+    expect(flipped, 0, {71, 83, 95, 107}, "A partial flip of multiple layers writes layer zero", 0, 1);
+    expect(flipped, 2, {61, 72, 83, 94}, "A partial flip of multiple layers writes layer two", 0, 1);
+    expect(flipped, 1, {9, 88, 129, 32}, "A partial flip of multiple layers preserves the gap");
+
+    auto manual = constructor.construct({bytes, 2, 2, 3});
+    auto mipmaps = JSValue::array();
+    for (const int size : {2, 1}) {
+        const auto data = uint8.construct({size * size * 12});
+        call(data, "fill", {size == 2 ? 33 : 255});
+        call(mipmaps, "push", {image(data, size)});
+    }
+    manual.set("mipmaps", mipmaps);
+    manual.set("minFilter", NearestMipmapNearestFilter);
+    manual.set("needsUpdate", true);
+    expect(manual, 2, {28, 32, 148, 88}, "Manual mips do not replace the array's base image");
+    expect(manual, 2, {0, 0, 0, 0}, "Manual mips allocate levels without writing their texels", 0, 0, 1);
+
+    auto generated = constructor.construct({bytes, 2, 2, 3});
+    generated.set("generateMipmaps", true);
+    generated.set("minFilter", NearestMipmapNearestFilter);
+    generated.set("needsUpdate", true);
+    expect(generated, 0, {40, 54, 42, 54}, "Generate array mipmaps for layer zero", 0, 0, 1);
+    expect(generated, 2, {39, 44, 119, 75}, "Generate array mipmaps independently for layer two", 0, 0, 1);
+
+    const auto replacement = uint8.construct({48});
+    for (int texel = 0; texel < 4; ++texel) write(replacement, texel, {201, 113, 71, 239});
+    generated.set("image", image(replacement, 2));
+    generated.set("clearLayerUpdates", JSValue::function(+[](const JSValue& self, const Args&, const Args& captures) -> JSValue {
+        captures[0].call(self);
+        auto texture = self;
+        texture.set("mipmapsAutoUpdate", false);
+        return {};
+    }, {generated.get("clearLayerUpdates")}));
+    call(generated, "addLayerUpdate", {0});
+    generated.set("needsUpdate", true);
+    expect(generated, 0, {201, 113, 71, 239}, "Layer cleanup follows the base upload");
+    expect(generated, 0, {40, 54, 42, 54}, "Layer cleanup can suppress mipmap regeneration", 0, 0, 1);
+    generated.set("clearUpdateRanges", JSValue::function(+[](const JSValue& self, const Args&, const Args& captures) -> JSValue {
+        captures[0].call(self);
+        auto texture = self;
+        texture.set("mipmapsAutoUpdate", true);
+        return {};
+    }, {generated.get("clearUpdateRanges")}));
+    call(generated, "addLayerUpdate", {0});
+    generated.set("needsUpdate", true);
+    expect(generated, 0, {201, 113, 71, 239}, "Range cleanup can re-enable mipmap regeneration", 0, 0, 1);
+    expect(generated, 2, {39, 44, 119, 75}, "Regenerated array mipmaps preserve unmodified layers", 0, 0, 1);
+
+    auto single = constructor.construct({call(bytes, "subarray", {0, 16}), 2, 2, 1});
+    single.set("needsUpdate", true);
+    expect(single, 0, {52, 36, 44, 52}, "A one-layer texture keeps its array view", 1);
+    renderer.setRenderTarget(nullptr);
+}
+
 void runData3DTexture(WebGPURenderer& renderer, const JSValue& camera) {
     const auto target = nativeRenderTargetConstructor().construct({8, 8});
     renderer.setRenderTarget(target);
@@ -6113,6 +6295,7 @@ void run(bool validation, bool textureFilterChangeOnly = false) {
     runLayeredRenderTargets(renderer, camera, 4);
     runVolumeRenderTargets(renderer, camera);
     runData3DTexture(renderer, camera);
+    runDataArrayTexture(renderer, camera);
     runFramebufferCopies(renderer, camera);
     runDefaultDepthFramebufferCopies(renderer);
     runColdDefaultFramebufferDepthCopy(validation);
@@ -6145,6 +6328,7 @@ int main(int argc, char** argv) {
         bool textureImageReadiness = false;
         bool texturePartialMipFlipY = false;
         bool data3DTexture = false;
+        bool dataArrayTexture = false;
         bool textureUpdateReentry = false;
         bool coldDepthTexture = false;
         bool coldRenderTargetTexture = false;
@@ -6169,6 +6353,7 @@ int main(int argc, char** argv) {
             else if (option == "--texture-image-readiness") textureImageReadiness = true;
             else if (option == "--texture-partial-mip-flip-y") texturePartialMipFlipY = true;
             else if (option == "--data-3d-texture") data3DTexture = true;
+            else if (option == "--data-array-texture") dataArrayTexture = true;
             else if (option == "--texture-update-reentry") textureUpdateReentry = true;
             else if (option == "--cold-depth-texture") coldDepthTexture = true;
             else if (option == "--cold-render-target-texture") coldRenderTargetTexture = true;
@@ -6211,7 +6396,7 @@ int main(int argc, char** argv) {
             std::cout << "Shared Vulkan backend loader texture pixels passed\n";
             return 0;
         }
-        if (data3DTexture) {
+        if (data3DTexture || dataArrayTexture) {
             WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
             renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
             await(renderer.init());
@@ -6219,9 +6404,10 @@ int main(int argc, char** argv) {
             require(!validation || backend.getInfo().validationEnabled, "Khronos validation is inactive");
             const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
             call(camera.get("position"), "set", {0, 0, 3});
-            runData3DTexture(renderer, camera);
+            if (data3DTexture) runData3DTexture(renderer, camera);
+            if (dataArrayTexture) runDataArrayTexture(renderer, camera);
             for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
-            std::cout << "Data3DTexture Vulkan pixels and lifecycle passed\n";
+            std::cout << "Vulkan data texture pixels and lifecycle passed\n";
             return 0;
         }
         if (texturePartialMipFlipY) {
