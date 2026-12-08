@@ -213,6 +213,7 @@ struct NodeDataTexture {
     std::optional<double> unattachedColorVersion;
     bool placeholder = true;
     bool initialized = false;
+    bool depthAttachmentInitialized = false;
 
     ~NodeDataTexture() {
         if (const auto dispatcher = typedDisposals.lock())
@@ -359,8 +360,10 @@ void listenNodeDataTexture(const JSValue& texture, const std::shared_ptr<NodeDat
 std::shared_ptr<NodeDataTexture> nodeDataTexture(const JSValue& texture, bool listenImmediately = true) {
     const auto found = findNodeDataTexture(texture);
     if (found != nodeDataTextures.end()) {
-        (*found)->users.retain();
-        return *found;
+        const auto entry = *found;
+        entry->users.retain();
+        if (listenImmediately && !entry->initialized) listenNodeDataTexture(texture, entry);
+        return entry;
     }
     const auto entry = std::make_shared<NodeDataTexture>();
     entry->owner = JSWeakValue(texture);
@@ -1114,6 +1117,7 @@ void setNodeRenderTarget(const JSValue& target, std::uint32_t face, std::uint32_
             depthData->placeholder = false;
         }
     }
+    if (depthData) depthData->depthAttachmentInitialized = true;
     current->requestedSamples = requestedSamples;
     current->resolveColor = resolveColor;
     current->users.retain();
@@ -2170,6 +2174,46 @@ TextureRef nodeRenderTargetColorImage(const JSValue& texture, NodeDataTexture& e
     return entry.image;
 }
 
+TextureRef nodeDepthTextureImage(const JSValue& texture, const std::shared_ptr<NodeDataTexture>& data,
+                                 const JSValue& commonRenderer) {
+    auto& entry = *data;
+    if (entry.image) {
+        // An initialized attachment still uses its existing framebuffer lifecycle.
+        if (entry.depthAttachmentInitialized || entry.image->samples != VK_SAMPLE_COUNT_1_BIT ||
+            entry.image->config.viewType != VK_IMAGE_VIEW_TYPE_2D || entry.image->config.levels != 1 ||
+            entry.version == texture.get("version").toNumber()) return entry.image;
+    }
+    const auto previousImage = entry.image;
+    TextureConfig config;
+    withNodeBindingCallback([&] {
+        const auto size = VulkanNodeRender::getTextureSize(texture);
+        config.width = nodeTextureDimension(size.width, maxTextureSize);
+        config.height = nodeTextureDimension(size.height, maxTextureSize);
+        const auto target = texture.get("renderTarget");
+        const auto samples = target.toBoolean() ? target.get("samples") :
+            commonRenderer.isObject() ? commonRenderer.get("currentSamples") : JSValue(1);
+        if (samples.toNumber() >= 4 || nodeInputInteger(size.depth, "depth texture layers") != 1 ||
+            texture.get("isArrayTexture").strictEquals(true) || texture.get("isCubeTexture").strictEquals(true) ||
+            texture.get("isData3DTexture").strictEquals(true) || texture.get("is3DTexture").strictEquals(true) ||
+            nodeColorTextureMipLevels(texture, config.width, config.height) != 1)
+            throw std::invalid_argument("Cold Vulkan depth textures require one 2D layer, one sample and one mip level");
+        const auto depth = nodeDepthTextureConfig(nodeDepthAttachmentFormat(texture));
+        config.format = depth.format;
+        config.type = depth.type;
+    });
+    // A descriptor getter can initialize the same texture by rendering its owner.
+    if (entry.image && entry.image != previousImage)
+        throw std::runtime_error("THREE.WebGPUTextureUtils: Texture already initialized.");
+    auto handle = createNodeDepthTexture(config, VK_SAMPLE_COUNT_1_BIT, {});
+    const auto storage = std::static_pointer_cast<ManagedTextureStorage>(managedTextureCommands->storage(handle));
+    entry.depthImage = std::move(handle);
+    entry.image = storage->resource;
+    entry.placeholder = false;
+    if (!entry.initialized) withNodeBindingCallback([&] { listenNodeDataTexture(texture, data); });
+    entry.version = texture.get("version").toNumber();
+    return entry.image;
+}
+
 struct NodeTextureSnapshot {
     JSValue texture;
     std::shared_ptr<NodeDataTexture> entry;
@@ -2178,17 +2222,18 @@ struct NodeTextureSnapshot {
 };
 
 TextureRef nodeTextureBinding(const JSValue& value, VkDescriptorType kind,
-                             std::vector<NodeTextureSnapshot>& snapshots, bool comparisonSampler = false) {
+                             std::vector<NodeTextureSnapshot>& snapshots, bool comparisonSampler = false,
+                             const JSValue& commonRenderer = {}) {
     const auto texture = nodeTextureValue(value);
     auto found = std::ranges::find_if(snapshots, [&](const auto& item) { return item.texture.strictEquals(texture); });
     if (found == snapshots.end()) {
         if (!texture.isObject()) throw std::invalid_argument("Missing Vulkan node texture");
         const bool storage = isNodeStorageTexture(texture);
         const bool renderTargetColor = texture.get("isRenderTargetTexture").strictEquals(true);
-        const bool attachment = texture.get("isFramebufferTexture").strictEquals(true) ||
-            texture.get("isDepthTexture").strictEquals(true);
+        const bool framebuffer = texture.get("isFramebufferTexture").strictEquals(true);
+        const bool depth = texture.get("isDepthTexture").strictEquals(true);
         if (!storage) {
-            const bool managed = texture.get("isDataTexture").strictEquals(true) || renderTargetColor || attachment;
+            const bool managed = texture.get("isDataTexture").strictEquals(true) || renderTargetColor || framebuffer || depth;
             if (!managed) {
                 if (!texture.get("isTexture").strictEquals(true))
                     throw std::invalid_argument("Vulkan sampling requires a Texture");
@@ -2199,7 +2244,7 @@ TextureRef nodeTextureBinding(const JSValue& value, VkDescriptorType kind,
                 }
             }
         }
-        snapshots.push_back({texture, nodeDataTexture(texture, storage || attachment), {}, storage});
+        snapshots.push_back({texture, nodeDataTexture(texture, storage || framebuffer), {}, storage});
         found = std::prev(snapshots.end());
     }
     auto& state = *found;
@@ -2209,9 +2254,10 @@ TextureRef nodeTextureBinding(const JSValue& value, VkDescriptorType kind,
         if (!state.sampled) {
             if (state.storage) {
                 state.image = nodeStorageTextureImage(texture, *state.entry, true);
+            } else if (texture.get("isDepthTexture").strictEquals(true)) {
+                state.image = nodeDepthTextureImage(texture, state.entry, commonRenderer);
             } else if (texture.get("isRenderTargetTexture").strictEquals(true) ||
-                       texture.get("isFramebufferTexture").strictEquals(true) ||
-                       texture.get("isDepthTexture").strictEquals(true)) {
+                       texture.get("isFramebufferTexture").strictEquals(true)) {
                 state.image = texture.get("isRenderTargetTexture").strictEquals(true) ?
                     nodeRenderTargetColorImage(texture, *state.entry) : state.entry->image;
                 if (!state.image)
@@ -2362,7 +2408,9 @@ void submitNodeDraw(const PreparedNodeDraw& prepared, VulkanNodeRender::PassStat
     }
 }
 
-void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::PassState& pass, const JSValue& info) {
+void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::PassState& pass,
+                      const JSValue& commonRenderer) {
+    const auto info = commonRenderer.get("info");
     if (!command.instanceCount) return;
     if (rendering || recording || computing || disposing)
         throw std::logic_error("Cannot interrupt a Vulkan pass to draw a node program");
@@ -2537,7 +2585,7 @@ void drawNodeGraphics(const VulkanNodeRender::Draw& command, VulkanNodeRender::P
         } else if (binding->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER ||
                    binding->descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
             addTexture(texture, nodeTextureBinding(value, binding->descriptorType, textureResources,
-                                                   texture.comparisonSampler));
+                                                   texture.comparisonSampler, commonRenderer));
         } else {
             throw std::invalid_argument("Node Vulkan textures require separate image and sampler bindings");
         }

@@ -3964,7 +3964,7 @@ struct VulkanRenderer::Impl {
 };
 
 void VulkanNodeRender::draw(VulkanRenderer& renderer, const Draw& command, PassState& pass, const JSValue& commonRenderer) {
-    renderer.impl->drawNodeGraphics(command, pass, commonRenderer.get("info"));
+    renderer.impl->drawNodeGraphics(command, pass, commonRenderer);
 }
 
 static std::shared_ptr<const VulkanXRImage> nodeExternalImage(VulkanRenderer& renderer, const JSValue& texture) {

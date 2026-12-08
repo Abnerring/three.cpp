@@ -3801,6 +3801,125 @@ void runSharedTextureVersionUpdate(bool validation) {
     for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
 }
 
+void runColdDepthTexture(bool validation) {
+    WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
+    renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
+    await(renderer.init());
+    const auto& backend = renderer.vulkanBackend();
+    require(!validation || backend.getInfo().validationEnabled, "Khronos validation is inactive");
+
+    const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+    call(camera.get("position"), "set", {0, 0, 3});
+    auto outputOptions = JSValue::object();
+    outputOptions.set("depthBuffer", false);
+    const auto output = nativeRenderTargetConstructor().construct({16, 12, outputOptions});
+    const auto tsl = nativeTSLBase();
+    const auto sceneFor = [&](const JSValue& depth, bool comparison = false) {
+        const auto sample = nativeTextureNodeBinding("texture").call({}, {depth, tsl.get("vec2").call({}, {.5})});
+        const auto extent = nativeTextureSizeNodeBinding("textureSize").call({}, {sample});
+        const auto normalize = [&](const char* axis) {
+            return call(tsl.get("float").call({}, {extent.get(axis)}), "div", {255});
+        };
+        const auto value = comparison ? call(sample, "compare", {.25}) : sample;
+        auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+        material.set("fragmentNode", tsl.get("vec4").call({}, {value, normalize("x"), normalize("y"), 1}));
+        return textureScene(material);
+    };
+    const auto expect = [&](const JSValue& scene, RGB expected, const char* message) {
+        renderer.setRenderTarget(output);
+        renderer.render(scene, camera);
+        const auto bytes = await(renderer.readRenderTargetPixelsAsync(output, 7, 5, 1, 1));
+        require(bytes.get("length").strictEquals(4), "Unexpected depth sampling readback length");
+        const auto depth = bytes.get("0").toNumber();
+        const auto width = bytes.get("1").toNumber();
+        const auto height = bytes.get("2").toNumber();
+        if (std::abs(depth - expected[0]) > 1 || width != expected[1] || height != expected[2] ||
+            !bytes.get("3").strictEquals(255))
+            throw std::runtime_error(std::string(message) + ": got depth/width/height " +
+                                     std::to_string(depth) + "/" + std::to_string(width) + "/" + std::to_string(height));
+    };
+    auto standalone = nativeDepthTextureConstructor().construct({5, 7, FloatType});
+    auto standaloneImage = standalone.get("image");
+    auto updates = JSValue::object();
+    updates.set("value", 0);
+    standalone.set("onUpdate", JSValue::function(+[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+        auto count = captures[0];
+        count.set("value", count.get("value").toNumber() + 1);
+        return {};
+    }, {updates}));
+    call(standalone, "addUpdateRange", {0, 1});
+    const auto ranges = standalone.get("updateRanges");
+    const auto standaloneScene = sceneFor(standalone);
+    expect(standaloneScene, {0, 5, 7}, "A standalone depth texture starts at zero depth");
+    standaloneImage.set("width", 6);
+    expect(standaloneScene, {0, 5, 7}, "The same version reuses the original depth dimensions");
+    standalone.set("needsUpdate", true);
+    expect(standaloneScene, {0, 6, 7}, "A pending version recreates the standalone depth image");
+    standaloneImage.set("width", 8);
+    call(standalone, "dispose");
+    expect(standaloneScene, {0, 8, 7}, "Disposal recreates standalone depth at the same version");
+    require(updates.get("value").strictEquals(0) && standalone.get("updateRanges").strictEquals(ranges) &&
+            ranges.get("length").strictEquals(1), "Depth allocation does not upload texels or clear update ranges");
+
+    for (bool comparison : {false, true}) {
+        auto depth = nativeDepthTextureConstructor().construct({3, 4, FloatType});
+        if (comparison) depth.set("compareFunction", GreaterCompare);
+        auto options = JSValue::object();
+        options.set("depthTexture", depth);
+        const auto target = nativeRenderTargetConstructor().construct({5, 6, options});
+        const auto scene = sceneFor(depth, comparison);
+        const auto initialVersion = depth.get("version").toNumber();
+        const auto cold = comparison ? std::uint8_t(255) : std::uint8_t(0);
+        const auto written = comparison ? std::uint8_t(0) : std::uint8_t(191);
+        expect(scene, {cold, 3, 4}, "A cold owned depth texture uses its own initial dimensions and zero depth");
+        depth.get("image").set("width", 4);
+        call(target, "dispose");
+        expect(scene, {cold, 3, 4}, "Disposing a still cold target retains the texture's allocation");
+        require(depth.get("version").strictEquals(initialVersion), "Cold sampling leaves the public version unchanged");
+        auto depthDisposals = JSValue::object();
+        depthDisposals.set("value", 0);
+        call(depth, "addEventListener", {"dispose", JSValue::function(
+            +[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+                auto count = captures[0];
+                count.set("value", count.get("value").toNumber() + 1);
+                return {};
+            }, {depthDisposals})});
+        renderer.setRenderTarget(target);
+        renderer.setClearDepth(.75);
+        renderer.clearDepth();
+        require(depth.get("version").strictEquals(initialVersion + 2),
+                "First target use still updates the owned depth texture for size and samples");
+        expect(scene, {written, 5, 6}, "Sampling sees depth written into the first bound attachment");
+        expect(scene, {written, 5, 6}, "Repeated sampling keeps the initialized attachment's depth");
+        call(target, "dispose");
+        expect(scene, {cold, 5, 6}, "Disposing an initialized target releases the depth image and restores zero");
+        require(depthDisposals.get("value").strictEquals(0), "Target disposal does not dispatch the depth texture's event");
+    }
+
+    auto getterDepth = nativeDepthTextureConstructor().construct({3, 4, FloatType});
+    auto getterState = JSValue::object();
+    getterState.set("width", 3);
+    getterState.set("first", true);
+    JSPropertyDescriptor width;
+    width.getter = JSValue::function(+[](const JSValue&, const Args&, const Args& captures) -> JSValue {
+        auto state = captures[0];
+        if (state.get("first").strictEquals(true)) {
+            state.set("first", false);
+            call(captures[1], "dispose");
+        }
+        return state.get("width");
+    }, {getterState, getterDepth});
+    getterDepth.get("image").defineProperty("width", width);
+    const auto getterScene = sceneFor(getterDepth);
+    expect(getterScene, {0, 3, 4}, "Disposal in the first size getter precedes GPU texture tracking");
+    getterState.set("width", 7);
+    expect(getterScene, {0, 3, 4}, "First live allocation remains cached after getter disposal");
+    call(getterDepth, "dispose");
+    expect(getterScene, {0, 7, 4}, "Direct disposal after initialization retires that allocation");
+
+    for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
+}
+
 void runColdRenderTargetTexture(bool validation) {
     WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
     renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
@@ -5899,6 +6018,7 @@ int main(int argc, char** argv) {
         bool textureImageReadiness = false;
         bool texturePartialMipFlipY = false;
         bool textureUpdateReentry = false;
+        bool coldDepthTexture = false;
         bool coldRenderTargetTexture = false;
         bool sharedTextureVersionUpdate = false;
         bool deferredAutoClear = false;
@@ -5921,6 +6041,7 @@ int main(int argc, char** argv) {
             else if (option == "--texture-image-readiness") textureImageReadiness = true;
             else if (option == "--texture-partial-mip-flip-y") texturePartialMipFlipY = true;
             else if (option == "--texture-update-reentry") textureUpdateReentry = true;
+            else if (option == "--cold-depth-texture") coldDepthTexture = true;
             else if (option == "--cold-render-target-texture") coldRenderTargetTexture = true;
             else if (option == "--shared-texture-version-update") sharedTextureVersionUpdate = true;
             else if (option == "--deferred-auto-clear") deferredAutoClear = true;
@@ -5974,6 +6095,11 @@ int main(int argc, char** argv) {
         if (sharedTextureVersionUpdate) {
             runSharedTextureVersionUpdate(validation);
             std::cout << "Shared texture version update Vulkan pixels passed\n";
+            return 0;
+        }
+        if (coldDepthTexture) {
+            runColdDepthTexture(validation);
+            std::cout << "Cold depth texture Vulkan pixels passed\n";
             return 0;
         }
         if (coldRenderTargetTexture) {
@@ -6039,6 +6165,7 @@ int main(int argc, char** argv) {
         runTextureImageReadiness(validation);
         runSharedTextureVersionUpdate(validation);
         runTextureUpdateReentry(validation);
+        runColdDepthTexture(validation);
         runColdRenderTargetTexture(validation);
         runDeferredAutoClear(validation);
         runNestedSharedVertexAttribute(validation);

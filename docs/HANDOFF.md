@@ -1,3 +1,7 @@
+# 2026-12-08 现代 Vulkan 显式二维深度纹理首用
+
+显式 `DepthTexture` 可在写入前作为二维纹理采样。固定版 WebGPU 和 Windows Vulkan 验证覆盖清零、缓存、版本、释放、附件写入与比较采样。已初始化附件的版本更新与提交时序仍待移植。范围见 `docs/VALIDATION.md`。
+
 # 2026-12-08 TSL Lut3DNode
 
 三维 LUT 调色节点已接入 `threecpp::addons`。固定版的 91 个 TSL 扩展差分场景和 Windows Vulkan 同步验证通过。像素回归覆盖 `RenderTarget3D` 的三维线性采样、强度和输入 alpha。自有扩展还缺 234 个对应 C++ 文件。详见 `docs/VALIDATION.md` 和 `docs/NEXT-STEPS.md`。
