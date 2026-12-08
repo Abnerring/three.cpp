@@ -47,6 +47,7 @@
 #include "loaders/TextureLoader.h"
 #include "textures/Texture.h"
 #include "textures/DataTexture.h"
+#include "textures/Data3DTexture.h"
 #include "textures/DepthTexture.h"
 #include "textures/FramebufferTexture.h"
 #include "utils.h"
@@ -5286,6 +5287,131 @@ void runTextureGather(WebGPURenderer& renderer) {
     expectGather(call(texture.call({}, {color, center}), "gather", {1}), {112, 176, 80, 16}, "RGBA8 green channel gather");
 }
 
+void runData3DTexture(WebGPURenderer& renderer, const JSValue& camera) {
+    const auto target = nativeRenderTargetConstructor().construct({8, 8});
+    renderer.setRenderTarget(target);
+    auto material = nativeMeshBasicNodeMaterialConstructor().construct();
+    material.set("blending", NoBlending);
+    const auto scene = textureScene(material);
+    const auto vec3 = nativeTSLBaseBinding("vec3");
+    const auto sample = nativeTexture3DNodeBinding("texture3D");
+    const auto sampleLevel = nativeTexture3DNodeBinding("texture3DLevel");
+    using RGBA = std::array<int, 4>;
+    const auto expect = [&](const JSValue& fragment, const RGBA& expected, const char* message, int tolerance = 0) {
+        material.set("fragmentNode", fragment);
+        call(material, "dispose");
+        renderer.render(scene, camera);
+        const auto pixel = await(renderer.readRenderTargetPixelsAsync(target, 4, 4, 1, 1));
+        require(pixel.get("length").strictEquals(4), "Volume texture pixel readback is not RGBA");
+        for (std::size_t channel = 0; channel < expected.size(); ++channel) {
+            const auto actual = int(pixel.get(JSValue(channel)).toNumber());
+            if (std::abs(actual - expected[channel]) > tolerance)
+                throw std::runtime_error(std::string(message) + " channel " + std::to_string(channel) +
+                    " expected " + std::to_string(expected[channel]) + ", got " + std::to_string(actual));
+        }
+    };
+
+    // Fixed upstream WebGPU fixture. Prefix and suffix bytes remain outside the texture view.
+    const auto uint8 = nativeGlobalBinding("Uint8Array");
+    const auto backing = uint8.construct({56});
+    call(backing, "fill", {233});
+    auto bytes = call(backing, "subarray", {4, 52});
+    const auto write = [&](std::size_t index, const RGBA& texel) {
+        for (std::size_t channel = 0; channel < texel.size(); ++channel)
+            bytes.set(JSValue(index * 4 + channel), texel[channel]);
+    };
+    for (int z = 0; z < 2; ++z) {
+        for (int y = 0; y < 2; ++y) {
+            for (int x = 0; x < 3; ++x) {
+                write(x + 3 * (y + 2 * z), {17 + 41 * x + 3 * y + 6 * z, 23 + 7 * x + 53 * y + 14 * z,
+                    31 + 11 * x + 13 * y + 67 * z, 59 + 5 * x + 9 * y + 17 * z});
+            }
+        }
+    }
+    const auto constructor = nativeData3DTextureConstructor();
+    auto volume = constructor.construct({bytes, 3, 2, 2});
+    const auto uv0 = vec3.call({}, {1. / 6, .25, .25});
+    const auto uv1 = vec3.call({}, {5. / 6, .75, .75});
+    const auto center = vec3.call({}, {.5});
+    const auto first = sample.call({}, {volume, uv0});
+    const auto last = sample.call({}, {volume, uv1});
+    auto observed = JSValue::array();
+    volume.set("onUpdate", JSValue::function(+[](const JSValue& receiver, const Args& args, const Args& captures) -> JSValue {
+        require(receiver.strictEquals(captures[0]) && args.size() == 1 && args[0].strictEquals(receiver),
+            "Data3DTexture.onUpdate receives the original texture as its receiver and argument");
+        call(captures[1], "push", {receiver.get("updateRanges").get("length")});
+        return {};
+    }, {volume, observed}));
+    volume.set("needsUpdate", true);
+    expect(first, {17, 23, 31, 59}, "First voxel of the native ArrayBufferView");
+    expect(last, {108, 104, 133, 95}, "Last voxel of the native ArrayBufferView");
+    volume.set("magFilter", LinearFilter);
+    volume.set("minFilter", LinearFilter);
+    expect(sample.call({}, {volume, center}), {62, 63, 82, 77}, "Linearly filtered volume center", 1);
+    require(observed.length() == 1 && observed.get(JSValue(0)).strictEquals(0), "Sampler changes preserve the Data3DTexture version");
+
+    call(volume, "addUpdateRange", {0, 4});
+    write(11, {108, 49, 201, 73});
+    auto textureSource = volume.get("source");
+    textureSource.set("dataReady", false);
+    volume.set("needsUpdate", true);
+    expect(last, {108, 104, 133, 95}, "An unready source preserves the existing volume pixels");
+    require(observed.length() == 2 && observed.get(JSValue(1)).strictEquals(1), "An unready source calls onUpdate before clearing any ranges");
+    textureSource.set("dataReady", true);
+    expect(last, {108, 104, 133, 95}, "Data readiness alone does not invalidate the volume version");
+    require(observed.length() == 2, "An unchanged volume version skips onUpdate");
+    volume.set("needsUpdate", true);
+    expect(last, {108, 49, 201, 73}, "Data3DTexture upload includes voxels outside updateRanges");
+    require(observed.length() == 3 && observed.get(JSValue(2)).strictEquals(0), "Volume upload clears ranges before onUpdate");
+    call(volume, "dispose");
+    write(11, {28, 177, 132, 124});
+    expect(last, {28, 177, 132, 124}, "Disposed Data3DTexture uploads at its existing version");
+    require(observed.length() == 4 && observed.get(JSValue(3)).strictEquals(0), "A reuploaded volume fires onUpdate again");
+    volume.set("onUpdate", nullptr);
+
+    auto floatBacking = nativeGlobalBinding("Float32Array").construct({6});
+    const std::array floatTexels{55., -.25, .375, 1.25, .625, 33.};
+    for (std::size_t i = 0; i < floatTexels.size(); ++i) floatBacking.set(JSValue(i), floatTexels[i]);
+    auto floatVolume = constructor.construct({call(floatBacking, "subarray", {1, 5}), 1, 1, 1});
+    floatVolume.set("type", FloatType);
+    floatVolume.set("needsUpdate", true);
+    const auto floatSample = sampleLevel.call({}, {floatVolume, center, 0});
+    expect(call(call(floatSample, "mul", {.5}), "add", {.25}), {32, 112, 223, 143}, "RGBA32F volume preserves all four components");
+
+    // Fixed WebGPU rejects its 2D default view when the shader expects a 3D image.
+    auto coldVolume = constructor.construct({bytes, 3, 2, 2});
+    const auto coldSample = sample.call({}, {coldVolume, uv0});
+    bool rejectedDefault = false;
+    try {
+        expect(coldSample, {17, 23, 31, 59}, "A version-zero Data3DTexture should be rejected");
+    } catch (const std::invalid_argument& error) {
+        rejectedDefault = std::string_view(error.what()) == "A WebGPU Data3DTexture requires needsUpdate before sampling";
+    }
+    require(rejectedDefault, "Vulkan must reject the 2D placeholder before binding it as a 3D texture");
+    coldVolume.set("needsUpdate", true);
+    expect(coldSample, {17, 23, 31, 59}, "Data3DTexture can upload after rejecting its 2D placeholder");
+
+    auto manual = constructor.construct({bytes, 3, 2, 2});
+    auto mipmaps = JSValue::array();
+    for (const int count : {48, 4}) {
+        auto mip = JSValue::object();
+        const auto data = uint8.construct({count});
+        call(data, "fill", {255});
+        mip.set("data", data);
+        mip.set("width", count == 48 ? 3 : 1);
+        mip.set("height", count == 48 ? 2 : 1);
+        mip.set("depth", count == 48 ? 2 : 1);
+        call(mipmaps, "push", {mip});
+    }
+    manual.set("mipmaps", mipmaps);
+    manual.set("minFilter", NearestMipmapNearestFilter);
+    manual.set("needsUpdate", true);
+    expect(sampleLevel.call({}, {manual, uv0, 0}), {17, 23, 31, 59}, "Manual mip levels do not replace Data3DTexture.image");
+    expect(sampleLevel.call({}, {manual, uv0, 1}), {0, 0, 0, 0}, "Higher Data3DTexture mip levels remain zero");
+
+    renderer.setRenderTarget(nullptr);
+}
+
 void runVolumeRenderTargets(WebGPURenderer& renderer, const JSValue& camera) {
     const auto tsl = nativeTSLBase();
     const auto vec4 = tsl.get("vec4");
@@ -5986,6 +6112,7 @@ void run(bool validation, bool textureFilterChangeOnly = false) {
     runLayeredRenderTargets(renderer, camera, 0);
     runLayeredRenderTargets(renderer, camera, 4);
     runVolumeRenderTargets(renderer, camera);
+    runData3DTexture(renderer, camera);
     runFramebufferCopies(renderer, camera);
     runDefaultDepthFramebufferCopies(renderer);
     runColdDefaultFramebufferDepthCopy(validation);
@@ -6017,6 +6144,7 @@ int main(int argc, char** argv) {
         bool sharedLoaderTexture = false;
         bool textureImageReadiness = false;
         bool texturePartialMipFlipY = false;
+        bool data3DTexture = false;
         bool textureUpdateReentry = false;
         bool coldDepthTexture = false;
         bool coldRenderTargetTexture = false;
@@ -6040,6 +6168,7 @@ int main(int argc, char** argv) {
             else if (option == "--shared-loader-texture") sharedLoaderTexture = true;
             else if (option == "--texture-image-readiness") textureImageReadiness = true;
             else if (option == "--texture-partial-mip-flip-y") texturePartialMipFlipY = true;
+            else if (option == "--data-3d-texture") data3DTexture = true;
             else if (option == "--texture-update-reentry") textureUpdateReentry = true;
             else if (option == "--cold-depth-texture") coldDepthTexture = true;
             else if (option == "--cold-render-target-texture") coldRenderTargetTexture = true;
@@ -6080,6 +6209,19 @@ int main(int argc, char** argv) {
         if (sharedLoaderTexture) {
             runSharedLoaderTexture(validation);
             std::cout << "Shared Vulkan backend loader texture pixels passed\n";
+            return 0;
+        }
+        if (data3DTexture) {
+            WebGPURenderer renderer(VulkanRendererParameters{size, size, validation});
+            renderer.object().set("outputColorSpace", LinearSRGBColorSpace);
+            await(renderer.init());
+            auto& backend = renderer.vulkanBackend();
+            require(!validation || backend.getInfo().validationEnabled, "Khronos validation is inactive");
+            const auto camera = nativeOrthographicCameraConstructor().construct({-1, 1, 1, -1, .1, 10});
+            call(camera.get("position"), "set", {0, 0, 3});
+            runData3DTexture(renderer, camera);
+            for (const auto& message : backend.getValidationMessages()) throw std::runtime_error(message);
+            std::cout << "Data3DTexture Vulkan pixels and lifecycle passed\n";
             return 0;
         }
         if (texturePartialMipFlipY) {

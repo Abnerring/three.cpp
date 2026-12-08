@@ -158,8 +158,9 @@ std::string_view requireTexture(const JSValue& builder, const JSValue& texture, 
     const auto dimension = textureDimension(texture);
     const bool renderTargetTexture = texture.get("isRenderTargetTexture").strictEquals(true);
     if (texture.get("isFramebufferTexture").strictEquals(true) && dimension == TextureDimension::TwoD) return {};
-    if (dimension != TextureDimension::TwoD && !renderTargetTexture)
-        throw std::invalid_argument("WGSLNodeBuilder: ordinary sampled color textures must be 2D");
+    const bool dataVolume = dimension == TextureDimension::ThreeD && texture.get("isData3DTexture").strictEquals(true);
+    if (dimension != TextureDimension::TwoD && !renderTargetTexture && !dataVolume)
+        throw std::invalid_argument("WGSLNodeBuilder: unsupported sampled color texture dimension");
     const auto type = texture.get("type");
     const auto format = texture.get("format");
     if (!(type.strictEquals(UnsignedByteType) || type.strictEquals(HalfFloatType) || type.strictEquals(FloatType)) ||

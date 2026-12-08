@@ -1,3 +1,7 @@
+# 2026-12-08 现代 Vulkan 的普通三维数据纹理
+
+普通 `Data3DTexture` 的三维上传与像素采样已通过固定版 WebGPU 对照及 Windows Vulkan 同步验证。覆盖 RGBA8、RGBA32F、偏移视图、过滤、版本、释放和手动 mip 分配。版本零占位图在进入 Vulkan 前被拒绝，提高版本后可重试。加载器接入和验证错误时序仍待对齐。见 `docs/VALIDATION.md`。
+
 # 2026-12-08 原生 FirstPersonControls
 
 第一人称控制器已接入两类 C++ 相机。固定版差分各通过 6 个场景、112 个操作，Windows 上 11 个控制器和宿主测试通过。自有扩展还缺 233 个对应 C++ 文件。详见 `docs/VALIDATION.md` 和 `docs/NEXT-STEPS.md`。

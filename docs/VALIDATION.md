@@ -1,3 +1,9 @@
+# 2026-12-08 现代 Vulkan 的普通三维数据纹理
+
+现代 Vulkan 可上传、更新和采样普通 `Data3DTexture`。Windows RelWithDebInfo 在 Khronos 同步验证下通过定向测试和节点绘制套件。和固定版 three.js `11738a9d55e50` 的 WebGPU 像素对照覆盖 RGBA8、RGBA32F、带偏移的 `ArrayBufferView`、三维线性过滤、数据未就绪、版本更新、`onUpdate` 读取的更新范围，以及 `dispose()` 后的同版本重传。手动 mipmap 数组只决定分配层数，普通三维上传仍将 `image` 写到第零级，高级保持零。二维部分 mipmap 翻转和 TSL 显示扩展回归通过。
+
+固定版 WebGPU 对版本零的二维占位图、三维 `flipY` 和自动生成多级 mipmap 报告纹理视图验证错误。C++ 同步抛出异常，版本零的纹理在 `needsUpdate` 后仍可上传。加载器返回的类型化 C++ 纹理还需接入此路径。
+
 # 2026-12-08 原生 FirstPersonControls
 
 `FirstPersonControls` 按固定版 three.js `11738a9d55e50` 接入 `threecpp::addons`。托管相机和类型化 C++ 相机各通过 6 个场景、112 个操作的差分。覆盖初始默认值、鼠标与触摸、键盘移动、大小变化、俯仰限制、`lookAt()`、重新连接与释放。两种相机的差分结果均为空。

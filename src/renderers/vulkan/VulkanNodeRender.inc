@@ -1446,9 +1446,10 @@ static std::uint32_t nodeTextureDimension(const JSValue& value, std::uint32_t li
 TextureUpload nodeDataUpload(const JSValue& image, const TextureConfig& config, std::uint32_t level, bool flipY) {
     const auto width = nodeTextureDimension(image.get("width"), maxTextureSize);
     const auto height = nodeTextureDimension(image.get("height"), maxTextureSize);
+    const auto depth = config.viewType == VK_IMAGE_VIEW_TYPE_3D ? nodeTextureDimension(image.get("depth"), config.imageDepth) : 1u;
     if (level >= config.levels || width > std::max(1u, config.width >> level) ||
-        height > std::max(1u, config.height >> level))
-        throw std::out_of_range("Vulkan node DataTexture upload exceeds its allocated level");
+        height > std::max(1u, config.height >> level) || depth > std::max(1u, config.imageDepth >> level))
+        throw std::out_of_range("Vulkan node data texture upload exceeds its allocated level");
     const auto rowBytes = std::size_t(width) * config.components * config.componentBytes;
     const auto bytes = NativeArray_detail::unwrap(image.get("data"));
     auto pixels = std::visit([&](const auto& values) -> std::vector<std::byte> {
@@ -1456,19 +1457,24 @@ TextureUpload nodeDataUpload(const JSValue& image, const TextureConfig& config, 
         if constexpr (std::is_same_v<T, JSValue>) {
             throw JSTypeError("Vulkan node DataTexture requires a native ArrayBufferView");
         } else {
-            if (std::size_t(values.byteLength) / rowBytes < height)
-                throw std::out_of_range("Vulkan node DataTexture pixel view is too short");
+            if (std::size_t(values.byteLength) / rowBytes / height < depth)
+                throw std::out_of_range("Vulkan node data texture pixel view is too short");
             const Uint8Array raw(values.buffer, double(std::size_t(values.byteOffset)), double(std::size_t(values.byteLength)));
-            std::vector<std::byte> data(height * rowBytes);
-            for (std::size_t row = 0; row < height; ++row) {
-                const std::size_t source = (flipY ? height - row - 1 : row) * rowBytes;
-                for (std::size_t column = 0; column < rowBytes; ++column)
-                    data[row * rowBytes + column] = std::byte(std::uint8_t(raw[source + column]));
+            const auto sliceBytes = height * rowBytes;
+            std::vector<std::byte> data(depth * sliceBytes);
+            for (std::size_t slice = 0; slice < depth; ++slice) {
+                const auto start = slice * sliceBytes;
+                for (std::size_t row = 0; row < height; ++row) {
+                    const auto source = start + (flipY ? height - row - 1 : row) * rowBytes;
+                    const auto destination = start + row * rowBytes;
+                    for (std::size_t column = 0; column < rowBytes; ++column)
+                        data[destination + column] = std::byte(std::uint8_t(raw[source + column]));
+                }
             }
             return data;
         }
     }, bytes.storage());
-    return {level, width, height, std::move(pixels)};
+    return {level, width, height, std::move(pixels), false, depth};
 }
 
 // WebGPU's copyExternalImageToTexture converts decoded RGBA into the requested
@@ -1610,20 +1616,36 @@ TextureRef nodeDataTextureImage(const JSValue& texture, const std::shared_ptr<No
     const auto mipmaps = texture.get("mipmaps");
     const auto mipCount = nodeInputInteger(mipmaps.get("length"), "DataTexture mip count");
     const bool generate = texture.get("generateMipmaps").strictEquals(true);
+    const bool volume = texture.get("isData3DTexture").strictEquals(true);
     auto config = entry.placeholder ? managedTextureFormat(nodeColorTextureFormat(texture)) : entry.image->config;
     if (entry.placeholder) {
         config.width = nodeTextureDimension(size.width, maxTextureSize);
         config.height = nodeTextureDimension(size.height, maxTextureSize);
-        const auto limit = std::uint32_t(std::floor(std::log2(std::max(config.width, config.height)))) + 1;
+        if (volume) {
+            config.imageDepth = nodeTextureDimension(size.depth, UINT32_MAX);
+            config.viewType = VK_IMAGE_VIEW_TYPE_3D;
+        }
+        const auto limit = std::bit_width(std::max({config.width, config.height, config.imageDepth}));
         if (mipCount > limit) throw std::out_of_range("Vulkan node DataTexture has too many mip levels");
-        config.levels = mipCount ? mipCount : generate ? limit : 1;
+        // Common Textures infers the mip count from width and height, including for a volume.
+        const auto inferredLevels = std::bit_width(std::max(config.width, config.height));
+        config.levels = mipCount ? mipCount : generate ? inferredLevels : 1;
     }
     config.generateMipmaps = config.levels > 1 && !mipCount && generate &&
         texture.get("mipmapsAutoUpdate").strictEquals(true);
-    validateManagedTexture(config, {}, config.generateMipmaps, false);
+    // The WebGPU transfer passes use 2D-array views, which cannot bind a 3D image.
+    if (volume && config.generateMipmaps)
+        throw std::invalid_argument("Cannot generate mipmaps for a WebGPU Data3DTexture");
+    validateManagedTexture(config, volume ? ManagedTextureShape{0x806f, config.imageDepth} : ManagedTextureShape{},
+                           config.generateMipmaps, false);
     const bool ready = texture.get("source").get("dataReady").strictEquals(true);
     std::vector<TextureUpload> uploads;
-    if (ready) {
+    if (ready && volume) {
+        if (texture.get("flipY").strictEquals(true))
+            throw std::invalid_argument("Cannot flip a WebGPU Data3DTexture along Y");
+        // The volume upload reads image at mip zero even if mipmaps allocates more levels.
+        uploads.push_back(nodeDataUpload(image, config, 0, false));
+    } else if (ready) {
         const bool flipY = texture.get("flipY").strictEquals(true);
         const bool raw = texture.get("isDataTexture").strictEquals(true);
         const bool premultiply = texture.get("premultiplyAlpha").strictEquals(true);
@@ -2233,11 +2255,12 @@ TextureRef nodeTextureBinding(const JSValue& value, VkDescriptorType kind,
         const bool framebuffer = texture.get("isFramebufferTexture").strictEquals(true);
         const bool depth = texture.get("isDepthTexture").strictEquals(true);
         if (!storage) {
-            const bool managed = texture.get("isDataTexture").strictEquals(true) || renderTargetColor || framebuffer || depth;
+            const bool managed = texture.get("isDataTexture").strictEquals(true) ||
+                texture.get("isData3DTexture").strictEquals(true) || renderTargetColor || framebuffer || depth;
             if (!managed) {
                 if (!texture.get("isTexture").strictEquals(true))
                     throw std::invalid_argument("Vulkan sampling requires a Texture");
-                for (const auto flag : {"isCubeTexture", "isDataArrayTexture", "isData3DTexture", "isCompressedTexture",
+                for (const auto flag : {"isCubeTexture", "isDataArrayTexture", "isCompressedTexture",
                                         "isExternalTexture", "isVideoTexture", "isHTMLTexture"}) {
                     if (texture.get(flag).strictEquals(true))
                         throw std::invalid_argument(std::string("Unsupported Vulkan node texture kind: ") + flag);
@@ -2267,6 +2290,8 @@ TextureRef nodeTextureBinding(const JSValue& value, VkDescriptorType kind,
             } else {
                 state.image = nodeDataTextureImage(texture, state.entry);
                 if (!state.image) throw JSTypeError("Cannot read properties of undefined (reading 'mipLevelCount')");
+                if (state.entry->placeholder && texture.get("isData3DTexture").strictEquals(true))
+                    throw std::invalid_argument("A WebGPU Data3DTexture requires needsUpdate before sampling");
             }
             state.sampled = true;
         }

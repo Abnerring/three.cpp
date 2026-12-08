@@ -1005,6 +1005,7 @@ struct VulkanRenderer::Impl {
         std::uint32_t level, width, height;
         std::vector<std::byte> pixels;
         bool flipBaseLevel = false;
+        std::uint32_t depth = 1;
     };
     struct TextureEntry {
         TextureRef resource;
@@ -2237,7 +2238,7 @@ struct VulkanRenderer::Impl {
                 copy.imageOffset.y = int(config.height - upload.height);
                 flipRetainedBaseLevel = upload.width < config.width || upload.height < config.height;
             }
-            copy.imageExtent = {upload.width, upload.height, 1}; copies.push_back(copy);
+            copy.imageExtent = {upload.width, upload.height, upload.depth}; copies.push_back(copy);
             pixels.insert(pixels.end(), upload.pixels.begin(), upload.pixels.end());
         }
         const auto staging = pixels.empty() ? BufferRef{} : sharedBuffer(pixels.size(), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, pixels.data());
